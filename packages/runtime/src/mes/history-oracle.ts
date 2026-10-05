@@ -2,7 +2,9 @@
  * @proofloop/runtime — MES invalid immutable history oracle (S06-R-C-T01).
  *
  * Read-only classification seam for durable, immutable, readable, auditable
- * facts whose binding-critical identity is relation-invalid (contracts.md
+ * facts whose binding-critical identity is relation-invalid, relation-
+ * superseded (legitimate Work/generation succession provenance) or
+ * relation-unverifiable (contracts.md
  * §2.1.4 / architecture.md #/entities/mes-invalid-history-oracle, acceptance
  * E2E-24 / E2E-25 / STATIC-32).
  *
@@ -24,6 +26,17 @@
  *     support) is `relation-unverifiable` — readable/auditable fail-closed
  *     history, distinct from the incident's misbound set and never counted
  *     as `relation-invalid`.
+ *   - A fact bound to a PROVABLY NON-CURRENT (superseded) accepted-Plan
+ *     generation of its own (stage, cycle), or to a PROVABLY NON-CURRENT
+ *     Work attempt of its own Work lineage, is `relation-superseded` —
+ *     legitimate succession provenance, never misbound/forged (contracts
+ *     §2.1.4: a fact superseded only by Work/generation succession is NOT
+ *     relation-invalid; §2.1.3 / §2.1.6). It stays readable/auditable and
+ *     permanently non-authorizing (its old token never authorizes a new
+ *     submission; it never supports current Work/Task/Slice completion,
+ *     Integration, `STAGE_ACCEPTED`, terminal support closure or
+ *     continuation), while its outcome stays VALID for reuse per §2.0 and is
+ *     never silently reclassified as misbound.
  *   - A fact with a candidate binding or no plan_binding is
  *     `not-binding-critical` (its own kind rules apply elsewhere).
  *   - A fact whose identity exactly matches the resolved canonical relation
@@ -43,6 +56,7 @@ import { resolveCanonicalAcceptanceRelation, resolvePlanAcceptanceGenerationTips
 export type MesRelationValidity =
   | 'relation-valid'
   | 'relation-invalid'
+  | 'relation-superseded'
   | 'relation-unverifiable'
   | 'not-binding-critical';
 
@@ -51,7 +65,7 @@ export interface MesInvalidHistoryFact {
   readonly fact_id: string;
   readonly fact_kind: MesFactKind;
   readonly status: MesRelationValidity;
-  /** Non-empty fail-closed reason for relation-invalid / relation-unverifiable. */
+  /** Non-empty fail-closed reason for relation-invalid / relation-superseded / relation-unverifiable. */
   readonly reason?: string;
 }
 
@@ -59,8 +73,18 @@ export interface MesInvalidHistoryFact {
 export interface MesInvalidHistoryClassification {
   /** Every classified fact, ascending by fact_id (stable across restart). */
   readonly facts: readonly MesInvalidHistoryFact[];
-  /** Ascending fact_ids classified relation-invalid (the misbound set). */
+  /**
+   * Ascending fact_ids of the NON-AUTHORIZING binding-critical cohort:
+   * `relation-invalid` (real misbound / forged / unprovable relation) UNION
+   * `relation-superseded` (legitimate succession provenance that is still
+   * permanently non-authorizing). The read-only authorization projections
+   * (status / terminal) exclude exactly this cohort, so the aggregate keeps
+   * its historical content. Use `misboundFactIds` for the true misbound set
+   * and `supersededFactIds` for provable succession.
+   */
   readonly invalidFactIds: readonly string[];
+  /** Ascending fact_ids classified `relation-invalid` — the true misbound / forged / unprovable-relation set. */
+  readonly misboundFactIds: readonly string[];
   /** Ascending fact_ids classified relation-unverifiable. */
   readonly unverifiableFactIds: readonly string[];
   /**
@@ -72,7 +96,11 @@ export interface MesInvalidHistoryClassification {
    * architecture #/entities/planning-acceptance-succession).
    */
   readonly supersededFactIds: readonly string[];
-  /** True iff at least one relation-invalid fact exists. */
+  /**
+   * True iff at least one fact is `relation-invalid` — a real misbound /
+   * forged / unprovable relation. Legitimate Work/generation succession alone
+   * is NOT invalid history (contracts §2.1.4).
+   */
   readonly hasInvalidHistory: boolean;
 }
 
@@ -198,24 +226,27 @@ function classifyOne(
   if (!binding || binding.binding_stage !== 'accepted') {
     return { fact_id: fact.fact_id, fact_kind: fact.fact_kind, status: 'not-binding-critical' };
   }
-  // Non-current (superseded) accepted generation → non-authorizing history.
+  // Non-current (superseded) accepted generation → legitimate succession
+  // provenance: non-authorizing, but NOT relation-invalid (contracts §2.1.4).
   const superseded = resolveSupersededGenerationBinding(facts, fact);
   if (superseded !== undefined) {
     return {
       fact_id: fact.fact_id,
       fact_kind: fact.fact_kind,
-      status: 'relation-invalid',
-      reason: `fact ${JSON.stringify(fact.fact_id)} is bound to a NON-CURRENT accepted generation ${JSON.stringify(superseded.boundGenerationFactId)} of (stage ${JSON.stringify(fact.scope?.stage_id)}, cycle ${JSON.stringify(binding.delivery_cycle_id)}) — the current chain tip is ${JSON.stringify(superseded.tipFactId)}（superseded generation → non-authorizing history，no-write）`,
+      status: 'relation-superseded',
+      reason: `fact ${JSON.stringify(fact.fact_id)} is bound to a PROVABLY NON-CURRENT (superseded) accepted generation ${JSON.stringify(superseded.boundGenerationFactId)} of (stage ${JSON.stringify(fact.scope?.stage_id)}, cycle ${JSON.stringify(binding.delivery_cycle_id)}) — the current chain tip is ${JSON.stringify(superseded.tipFactId)}（legitimate succession provenance → non-authorizing history，not relation-invalid；reuse per contracts §2.0，no new write under the old token）`,
     };
   }
-  // (Change C) Non-current (superseded) Work attempt → non-authorizing history.
+  // (Change C) Non-current (superseded) Work attempt → legitimate succession
+  // provenance: non-authorizing, but NOT relation-invalid (contracts §2.1.4 /
+  // §2.1.6).
   const supersededAttempt = resolveSupersededWorkAttemptBinding(facts, fact);
   if (supersededAttempt !== undefined) {
     return {
       fact_id: fact.fact_id,
       fact_kind: fact.fact_kind,
-      status: 'relation-invalid',
-      reason: `fact ${JSON.stringify(fact.fact_id)} is bound to a NON-CURRENT Work attempt ${JSON.stringify(supersededAttempt.boundWorkFactId)} — the current Work-attempt tip is ${JSON.stringify(supersededAttempt.tipWorkId)}（superseded work attempt → non-authorizing history，no-write）`,
+      status: 'relation-superseded',
+      reason: `fact ${JSON.stringify(fact.fact_id)} is bound to a PROVABLY NON-CURRENT (superseded) Work attempt ${JSON.stringify(supersededAttempt.boundWorkFactId)} — the current Work-attempt tip is ${JSON.stringify(supersededAttempt.tipWorkId)}（legitimate succession provenance → non-authorizing history，not relation-invalid；reuse per contracts §2.0，no new write under the old token）`,
     };
   }
   // The canonical relation must RESOLVE uniquely from the durable set. A
@@ -280,7 +311,8 @@ function classifyOne(
 
 /**
  * Classify every fact of a validated durable fact set into relation-valid /
- * relation-invalid / relation-unverifiable / not-binding-critical.
+ * relation-invalid / relation-superseded / relation-unverifiable /
+ * not-binding-critical.
  *
  * Pure and deterministic: the output is a function of the fact SET only
  * (sorted ascending by fact_id), so restart/rehydrate of the same bytes and
@@ -322,26 +354,33 @@ export function classifyInvalidHistory(facts: readonly MesFactEnvelope[]): MesIn
   const canonical = ordered.map((fact) => classifyOne(ordered, fact));
   // Deterministic ordering: ascending fact_id — never insertion order.
   const sorted = [...canonical].sort((a, b) => (a.fact_id < b.fact_id ? -1 : a.fact_id > b.fact_id ? 1 : 0));
-  const invalidFactIds = sorted.filter((f) => f.status === 'relation-invalid').map((f) => f.fact_id);
+  // Classification cohorts derive from the SINGLE per-fact status
+  // (`classifyOne`), so there is exactly one currentness/misbinding inference
+  // per fact and the aggregates can never drift from the per-fact verdict.
+  //   - `misboundFactIds`   = relation-invalid only (real misbound / forged /
+  //                           unprovable relation);
+  //   - `supersededFactIds` = relation-superseded only (provable succession
+  //                           provenance: non-current generation / Work
+  //                           attempt) — legitimate history, NOT invalid;
+  //   - `invalidFactIds`    = the NON-AUTHORIZING cohort (misbound ∪
+  //                           superseded). It keeps its historical content
+  //                           because the read-only authorization projections
+  //                           (status / terminal) exclude exactly this cohort;
+  //                           classification-wise the two subsets stay
+  //                           distinct (contracts §2.1.4).
+  // STATIC-36 phase filtering excludes exactly the PROVABLY-superseded class
+  // (superseded facts never drive current phase), while plain misbound (typo)
+  // facts keep the stage in-flight.
+  const misboundFactIds = sorted.filter((f) => f.status === 'relation-invalid').map((f) => f.fact_id);
   const unverifiableFactIds = sorted.filter((f) => f.status === 'relation-unverifiable').map((f) => f.fact_id);
-  // Superseded (non-current generation / non-current Work attempt) subset,
-  // from the SAME canonical predicates `classifyOne` uses — never a second
-  // currentness inference. STATIC-36 phase filtering excludes exactly this
-  // PROVABLY-superseded class (superseded facts never drive current phase),
-  // while plain misbound (typo) facts keep the stage in-flight.
-  const supersededFactIds = ordered
-    .filter(
-      (fact) =>
-        resolveSupersededGenerationBinding(ordered, fact) !== undefined ||
-        resolveSupersededWorkAttemptBinding(ordered, fact) !== undefined,
-    )
-    .map((fact) => fact.fact_id)
-    .sort();
+  const supersededFactIds = sorted.filter((f) => f.status === 'relation-superseded').map((f) => f.fact_id);
+  const invalidFactIds = [...misboundFactIds, ...supersededFactIds].sort();
   return {
     facts: sorted,
     invalidFactIds,
+    misboundFactIds,
     unverifiableFactIds,
     supersededFactIds,
-    hasInvalidHistory: invalidFactIds.length > 0,
+    hasInvalidHistory: misboundFactIds.length > 0,
   };
 }

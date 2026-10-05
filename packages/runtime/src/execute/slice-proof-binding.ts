@@ -57,6 +57,16 @@
  * with RESULT_BINDING_MISMATCH. The disposition snapshot_digest is the 40-hex
  * git-basis head of that binding.
  *
+ * Reliable acceptance evidence (§2.0 impact basis / FR-013 / E2E-35 /
+ * E2E-38): `ClassifySliceProofImpactInput.accepted_outcomes` is REQUIRED at
+ * this public owner. It carries the re-readable accepted Result ref + payload
+ * digest + original producer Work/Plan/Git/evidence provenance per completed
+ * predecessor Task. A Task that would otherwise carry forward without a
+ * matching entry fails closed as `EVIDENCE_INSUFFICIENT` (never auto
+ * carry_forward). Carried Tasks echo that provenance in
+ * `carry_forward_provenance` — reuse preserves the producer ownership instead
+ * of copying a completion fact onto the consumer Work.
+ *
  * Pure seam: reads no MES, writes no store, runs no Git commands. Tests live in
  * packages/runtime/test/slice-proof-binding.test.ts (PO-S03-F-01 / F-02).
  */
@@ -74,6 +84,7 @@ import {
 } from '../vnext/stage-map';
 import {
   classifyReplanImpact,
+  type ReplanAcceptedOutcomeInput,
   type ReplanExecutionBindingGitBasis,
   type ReplanExecutionBindingInput,
   type ReplanPlanSnapshotInput,
@@ -81,6 +92,7 @@ import {
   type ReplanRiskBindingInput,
   type ReplanSliceContractInput,
   type ReplanTaskContractInput,
+  type ReplanStageContractInput,
 } from '../vnext/replan-impact';
 
 /** Closed execution binding: accepted Plan ref + MES work identity + Git basis. */
@@ -170,6 +182,14 @@ export interface ClassifySliceProofImpactInput {
   readonly previous: SliceProofProjectionInput;
   readonly candidate: SliceProofProjectionInput;
   readonly completed_task_ids: readonly string[];
+  /**
+   * Reliable accepted-outcome evidence index (§2.0 impact basis). REQUIRED at
+   * this public owner: a Task that would carry forward without a matching
+   * re-readable acceptance conclusion fails closed as EVIDENCE_INSUFFICIENT
+   * (never auto carry_forward). Legacy raw-engine fixtures may omit it; the
+   * production projection owner does not.
+   */
+  readonly accepted_outcomes: readonly ReplanAcceptedOutcomeInput[];
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +407,21 @@ export function projectSliceProofSnapshot(
   };
   const stageContractDigest = computeDigest(stageContractFields);
 
+  // Re-readable stage-global semantics behind the digest (HP-002 / E2E-38):
+  // the classifier attributes a stage_contract_digest delta through these
+  // facts instead of the opaque hash — Map-entry Authority refs by owner,
+  // stage-global requirement/execution fields to the whole Stage boundary, and
+  // an identity-only Map-source re-spelling to nothing.
+  const stageContractSemantics: ReplanStageContractInput = {
+    project_stage_map_ref: side.project_stage_map_ref,
+    goal_digest: computeDigest(entry.goal),
+    entry_criteria_digest: computeDigest(entry.entry_criteria),
+    stage_depends_on: entry.depends_on,
+    map_authority_refs: mapEntryFacts.authority_refs,
+    shared_forbidden_paths: [...side.shared_forbidden_paths],
+    default_required_skills: [...side.default_required_skills],
+  };
+
   // --- per-slice contract blocks + deterministic ref mapping ---
   const sliceById = new Map(side.slices.map((s) => [s.slice_id, s]));
   const tasksBySlice = new Map<string, TaskFacts[]>();
@@ -568,6 +603,7 @@ export function projectSliceProofSnapshot(
     plan_ref: side.plan_ref,
     plan_digest: side.plan_digest,
     stage_contract_digest: stageContractDigest,
+    stage_contract_semantics: stageContractSemantics,
     snapshot_digest: side.git_basis.head,
     authority_ref_ids: uniqueSorted([...stageCanonical.keys()]),
     reference_index: referenceIndex,
@@ -630,6 +666,14 @@ export function classifySliceProofImpact(
   input: ClassifySliceProofImpactInput,
 ): ReturnType<typeof classifyReplanImpact> {
   assertBindingShape(input.execution_binding);
+  // The public owner REQUIRES the reliable accepted-outcome evidence index; a
+  // JS caller omitting it would otherwise bypass the §2.0 gate. Fail closed.
+  if (!Array.isArray(input.accepted_outcomes)) {
+    throw new SliceProofBindingError(
+      'REPLAN.IMPACT_INPUT_INVALID',
+      'accepted_outcomes is required at the public slice-proof classification owner',
+    );
+  }
   const binding = input.execution_binding;
   // Candidate is the current execution binding: exact equality enforced.
   if (binding.plan_ref !== input.candidate.plan_ref) {
@@ -661,5 +705,6 @@ export function classifySliceProofImpact(
     previous: previousSnapshot,
     candidate: candidateSnapshot,
     completed_task_ids: [...input.completed_task_ids],
+    accepted_outcomes: [...input.accepted_outcomes],
   });
 }

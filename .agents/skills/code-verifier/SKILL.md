@@ -24,10 +24,10 @@ Code Verifier (CV) 是只读、独立的 Slice 反驳者，不是 Evidence 审�
 
 - packet 携带可验证的 Slice Goal、Technical Authority/Acceptance refs（tech-spec-only，不包含 PRD）、对应模式的 Plan binding、candidate Git ref/diff、real code/tests、当前 Git HEAD；`MES_MAINTENANCE` 另需 frozen/forensic/audit exact tuple 与 quarantine evidence。
 - packet 携带 `execution_mode`（`NORMAL | MES_MAINTENANCE`）与 `actionToken`，并按对应模式完成 binding 校验。
-- `NORMAL` 的 Plan binding 是 accepted Thin Plan，且 packet 还需 MES work identity/resultRef；`MES_MAINTENANCE` 仅对 Authority-defined S06 hard-freeze branch 合法，Plan binding 是 recovery candidate Thin Plan，且使用 current Technical Authority、live maintenance Git basis、frozen/forensic/audit exact tuple、quarantine 与 Brain bounded authorization，不要求或产生 MES status/work identity/resultRef；packet 必须能支撑对应 Worker→CV→Integration→maintenance Review 链路。
+- `NORMAL` 的 Plan binding 是 accepted Thin Plan，且 packet 还需 current authorized execution identity/resultRef；`MES_MAINTENANCE` 仅对 Authority-defined unsafe shared MES writer incident branch 合法，Plan binding 是 recovery candidate Thin Plan，且使用 current Technical Authority、live maintenance Git basis、frozen/forensic/audit exact tuple、quarantine 与 Brain bounded authorization，不要求或产生 MES status/work identity/resultRef；packet 必须能支撑对应 Worker→CV→Integration→maintenance Review 链路。
 - Worker Result refs / Worker Link evidence 仅作 supporting evidence，不替代独立验证；
 - read-only 约束与 expected result 明确。
-- S06 integrity hard-freeze 时，public `status` 只作 observation；CV 不接受新的 NORMAL dispatch/recheck。仅在 `MES_MAINTENANCE` packet entry tuple fresh-valid 时执行 evidence-only CV；否则返回 typed `BLOCKED`/recovery evidence，不触碰真实 MES。
+- MES writer incident 时先读 `tech-spec/contracts.md` §2.0「故障影响」，按 template「必需输入」核对当前 mode；输入闭合且操作安全可独立确认时，按下列初审 / recheck 方法继续只读独立反驳。输入无法闭合时按 template 返回阻塞结果，不触碰真实 MES。
 
 ## 独立初审顺序
 
@@ -44,7 +44,7 @@ Slice Goal/Authority/Plan/candidate basis 时返回 `BLOCKED`，不猜字段、�
 
 ## Mode / 分支
 
-`execution_mode` 判别叠加在独立反驳顺序之上：`NORMAL` 使用 accepted Thin Plan + candidate Git ref/diff + MES work identity，verdict 是由 Brain 接纳并授权、再由 MES operational transaction layer materialize 的正式 CV semantic event input；`MES_MAINTENANCE` 仅对 Authority-defined S06 hard-freeze branch 合法，使用 recovery candidate Plan + canonical Authority refs + live maintenance Git basis + frozen/forensic/audit binding + Brain bounded authorization；后者是结构化 Link evidence，不写 MES、不指向 MES resultRef。各 mode 下 CV 都全程 read-only、独立反驳，并保留 review-loop 语义。
+`execution_mode` 判别叠加在独立反驳顺序之上：`NORMAL` 使用 accepted Thin Plan + candidate Git ref/diff + current authorized execution identity，verdict 是由 Brain 接纳并授权、再由 MES operational transaction layer materialize 的正式 CV semantic event input；`MES_MAINTENANCE` 仅对 Authority-defined unsafe shared MES writer incident branch 合法，使用 recovery candidate Plan + canonical Authority refs + live maintenance Git basis + frozen/forensic/audit binding + Brain bounded authorization；后者是结构化 Link evidence，不写 MES、不指向 MES resultRef。各 mode 下 CV 都全程 read-only、独立反驳，并保留 review-loop 语义。
 - `verification_type: initial`：独立初审，创建 fresh CV session，完整执行上述独立反驳顺序。
 - `verification_type: recheck`：Worker repair 完成后，Brain 重读 durable facts，默认派发同一 CV
   continuation 做 bounded incremental 复查。recheck 只覆盖前次 failed criterion、concrete

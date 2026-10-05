@@ -236,13 +236,32 @@ export interface MesFactEnvelope {
   readonly result_id?: string;
   readonly result_payload_digest?: string;
 
+  // `changed_files` (Framework Maintenance C2): the producer's ACTUAL output
+  // record — the canonical root-relative paths the Worker produced. Carried by
+  // an accepted `result` fact (Task output) and by a candidate / integration
+  // `git` fact (Slice published output). It is the physical basis a consumer
+  // execution basis must CONTAIN; it is not a reuse license, and an absent
+  // field keeps retained/legacy facts rehydrating.
+  readonly changed_files?: string[];
+  // `changed_file_digests` (Framework Maintenance C2 ② / ④): the Runtime-observed
+  // CONTENT anchors for the `changed_files` produced by a Worker Task. Carried
+  // by an accepted `result` fact ONLY, parallel (same length / same order) to
+  // `changed_files`; each entry is the 64-char lowercase hex SHA-256 of the
+  // file's exact bytes as the Runtime actually read them from the real lane
+  // worktree at acceptance time, or `null` for a legally DELETED output (the path
+  // was ABSENT from the real lane worktree). It is a Runtime-observed fact (never
+  // caller-supplied) and the physical proof a consumer re-reads: a file whose
+  // current bytes no longer hash to this anchor, whose lane worktree is not at the
+  // recorded basis, or whose recorded deletion is contradicted by a present file,
+  // is NOT available. Absent on legacy facts → the output is never assumed proven;
+  // the digest is not a reuse license and not a second store.
+  readonly changed_file_digests?: (string | null)[];
   // `git` kind (S03-A-T01): closed execute payload consumed by ACK replay
   // and INTEGRATED / cleanup fact projection.
   readonly git_subkind?: MesGitSubkind;
   readonly candidate_ref?: string;
   readonly candidate_base_ref?: string;
   readonly commit_sha?: string;
-  readonly changed_files?: string[];
 
   // `finding` kind (contracts.md §2.2.3): verifier closed verdict + claim.
   readonly verifier_verdict?: MesVerifierVerdict;

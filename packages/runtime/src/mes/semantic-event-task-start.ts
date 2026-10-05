@@ -16,10 +16,15 @@
  *   - requested task belongs to the current accepted Plan graph;
  *   - requested task belongs to the current Slice (derived from the
  *     canonical task id);
- *   - requested task is dependency-ready in the current stable order
- *     (every dependency edge target has a durable `TASK_COMPLETE` of the
- *     current Work attempt);
- *   - current durable Task status = `PLANNED`;
+ *   - requested task is the first dependency-ready Task of the current stable
+ *     order (the successor-barrier seam is the ONE dependency-satisfaction
+ *     owner: a reliably accepted predecessor outcome, or an accepted Plan
+ *     `EXISTING_SEAM`, actually available in the consumer execution basis);
+ *   - the requested task is an `IMPLEMENTATION_MISSING` obligation (an
+ *     `EXISTING_SEAM` obligation is proven on the code reality, never started);
+ *   - a durable `PLANNED` predecessor is NOT required (§2.0 / §4.3): a
+ *     record-gap Task starts directly and the missing middle states are never
+ *     fabricated;
  *   - lane `actionToken` current (re-derived deterministically from the
  *     caller token against the current Work identity — the token itself is
  *     NOT durable, contracts.md §4.3);
@@ -46,6 +51,7 @@ import { verifyProjectReadySupportError } from './terminal';
 import { materializeFail } from './materialization-error';
 import { readAcceptedPlanExecutionGraph } from './accepted-plan-reader';
 import { selectNextReadyTask } from '../execute/successor-barrier';
+import type { ClassifySliceProofImpactInput } from '../execute/slice-proof-binding';
 import { buildTaskFact, TASK_STATUSES } from '../execute/lane';
 import { MES_TASK_ID_RE } from './types';
 import type {
@@ -309,6 +315,17 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     );
   }
 
+  // (contracts.md §4.1.1 / §4.3) an EXISTING_SEAM obligation is already
+  // satisfied by the current code reality: it is never a new implementation
+  // start, and starting it would fabricate Work/Task/Result history.
+  if (graph.task_obligations[taskId]?.obligation_state === 'EXISTING_SEAM') {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} task ${JSON.stringify(taskId)} is an EXISTING_SEAM obligation proven on the current code reality — no implementation start is opened, no-write`,
+      eventKind,
+    );
+  }
+
   const acceptedBindingTyped = acceptedBinding as unknown as MesPlanBinding & { accepted_plan_ref: string; plan_digest: string };
   const workTip = resolveCurrentWorkTip(eventKind, context.current, stageId, sliceId, acceptedBindingTyped);
   const workId = workTip.work_id as string;
@@ -342,23 +359,13 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     );
   }
 
-  // Dependency-ready in the current stable order: every dependency edge
-  // target must have a durable accepted predecessor (`TASK_COMPLETE`) of the
-  // current Work attempt (successor consumes only durable accepted
-  // predecessor output; §4.3).
+  // Dependency readiness is NOT re-derived here (no second dependency owner):
+  // the ONE successor-barrier seam below (§4.3) enforces the stable ready order
+  // from the durable relation. The materialized fact records the accepted-Plan
+  // dependency edge set of the requested Task.
   const dependencies = graph.edges
     .filter((edge) => edge.kind === 'dependency' && edge.from === taskId)
     .map((edge) => edge.to);
-  for (const dep of dependencies) {
-    const depStatus = resolveCurrentTaskStatus(eventKind, context.current, dep, workId);
-    if (depStatus === undefined || depStatus.task_status !== 'TASK_COMPLETE') {
-      materializeFail(
-        'binding-mismatch',
-        `semantic event ${eventKind} task ${JSON.stringify(taskId)} is not dependency-ready: predecessor ${JSON.stringify(dep)} has no durable TASK_COMPLETE in the current Work attempt — no-write`,
-        eventKind,
-      );
-    }
-  }
 
   // Deterministic, replay-stable IN_PROGRESS identity.
   const identity = sourceIdentityDigest([stageId, sliceId, cycle, verification_result_ref, taskId, laneActionToken]);
@@ -377,6 +384,13 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   // (same Slice, both dependency-ready) is typed no-write. Reuses the
   // existing successor-barrier oracle (no reinvented selection rules).
   let firstReady: string[] = [];
+  // (Framework Maintenance C2 ①) Optional RAW reliable-impact facts for an
+  // older accepted-Plan generation: the successor barrier re-closes them against
+  // its own CURRENT accepted binding and delegates the carry/invalidate decision
+  // to the ONE impact owner (`classifySliceProofImpact`). It is never a caller
+  // carry-list / boolean; an absent value leaves an older-generation outcome
+  // explicitly `unknown` (typed no-write), never an automatic redo.
+  const rawReplanImpact: unknown = event.payload.replan_impact;
   try {
     firstReady = selectNextReadyTask({
       sliceId,
@@ -393,6 +407,9 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
         work_id: workId,
         git_basis: workBasis,
       },
+      taskObligations: graph.task_obligations,
+      gitRoot,
+      replanImpact: rawReplanImpact as ClassifySliceProofImpactInput | undefined,
     });
   } catch (error) {
     materializeFail(
@@ -410,19 +427,19 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   }
 
 
-  // Fresh start: the current durable Task status must be PLANNED.
+  // Record-gap tolerant start (contracts.md §2.0 / §4.3 / §5.1): the durable
+  // Task process enum is a real-event record, NOT an independent permission
+  // chain. `execute.task.start` does not require a durable `PLANNED`
+  // predecessor — a Task with no durable process fact of the current attempt
+  // starts directly, and the missing middle states are never fabricated. A Task
+  // already past the start (IN_PROGRESS / TASK_RESULT_SUBMITTED / TASK_COMPLETE)
+  // is a typed no-write; a byte-identical replay was returned above from its
+  // durable IN_PROGRESS fact.
   const currentTask = resolveCurrentTaskStatus(eventKind, context.current, taskId, workId);
-  if (currentTask === undefined) {
+  if (currentTask !== undefined && currentTask.task_status !== 'PLANNED') {
     materializeFail(
       'binding-mismatch',
-      `semantic event ${eventKind} finds no durable Task ${JSON.stringify(taskId)} in the current Work attempt — lane start must precede task start, no-write`,
-      eventKind,
-    );
-  }
-  if (currentTask.task_status !== 'PLANNED') {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is at ${JSON.stringify(currentTask.task_status)} — task.start requires the durable status PLANNED, no-write`,
+      `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is already at ${JSON.stringify(currentTask.task_status)} in the current Work attempt — task.start is not re-materialized, no-write`,
       eventKind,
     );
   }
@@ -459,7 +476,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
  */
 export const TASK_START_ENTRY: MesSemanticEventCatalogEntry = {
   event_kind: TASK_START_EVENT_KIND,
-  caller_fields: ['task_id', 'lane_action_token'],
+  caller_fields: ['task_id', 'lane_action_token', 'replan_impact'],
   required_caller_fields: ['task_id', 'lane_action_token'],
   runtime_derived_fields: [
     'fact_id',
@@ -521,7 +538,8 @@ export const TASK_START_ENTRY: MesSemanticEventCatalogEntry = {
     'work_id re-derived from the caller lane token must equal the current Work lineage tip (stale token → no-write)',
     'event Git basis must equal the current Work lane basis (relation owner: event → current Work, §5.3)',
     'task_status = IN_PROGRESS; depends_on_task_ids EXACTLY the accepted-Plan dependency edge set of the task',
-    'dependency-ready: every dependency edge target has a durable TASK_COMPLETE of the current Work attempt',
+    'dependency-ready (single owner = successor-barrier): a reliably accepted predecessor outcome or an accepted Plan EXISTING_SEAM, producer-provenance verified and ACTUALLY AVAILABLE in the consumer execution basis — same-lane recorded output physically present in the lane worktree (an EXPLICITLY recorded legal zero-file accepted outcome satisfies on the reliable acceptance itself, after the real canonical lane-basis / actual-HEAD proof still passes — same-lane AND cross-lane: a cross-lane consumer proves its OWN consumer basis and needs no published Slice output for an empty declared file set, and the producer\'s old worktree may be gone after a real cleanup; a legacy record without its output set and a bare TASK_COMPLETE never do), or the producer Slice\'s contained published output unchanged at the consumer basis, or an EXISTING_SEAM whose anchored refs resolve there; an EXISTING_SEAM Task is never started',
+    'no durable PLANNED predecessor is required (record-gap start); a byte-identical replay returns the durable IN_PROGRESS fact and no second start history is minted',
     'accepted binding + plan_digest + Git basis copied from the current accepted generation fact',
     'task.start never selects next Task / routes / dispatches / mutates the dependency graph',
   ],

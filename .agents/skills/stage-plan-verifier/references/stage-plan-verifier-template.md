@@ -62,7 +62,7 @@ binding 按 `execution_mode` 判别，三种 mode 都验证 pre-accept candidate
 - Result binding 按 mode 显式：`NORMAL` 是 pre-accept `PLANNING_VERIFICATION_RESULT` Link reply，由 Brain 接纳/授权并交 MES transaction layer materialize；`RECOVERY_REBASELINE` 是结构化 Link evidence，`PLAN_READY` 在 maintenance/recovery closure 前不写 MES。各 mode 下 SPV 都全程 read-only。
 - 本模型无 Manifest/Evidence skeleton/Receipt/admission；SPV 输入不需要任何 digest helper 或
   Runtime admission Receipt。缺任一输入、ref 无法解析或 scope 不闭合时返回 `BLOCKED`，不降级为猜测。
-- S06 integrity hard-freeze 时，public status 不授权 NORMAL planning verification；SPV 只可在 Authority-defined remediation candidate 已具备 current maintenance/recovery basis 后验证，并不写 NORMAL MES facts。
+- MES writer incident 的 packet / mode entry 判据读 `tech-spec/contracts.md` §2.0「故障影响」及 §3.1「MES integrity recovery branch（非 phase）」；public status 不能作为 authorization / binding 来源。Authority-defined remediation/recovery candidate 输入须具备 current maintenance/recovery exact tuple（current Authority + exact Git basis + frozen snapshot SHA-256/fact count + forensic/audit refs）；缺失、过期或 binding 不一致返回 `BLOCKED`。
 
 ## 验证（只读、独立）
 

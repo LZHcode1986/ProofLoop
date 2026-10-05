@@ -7,7 +7,7 @@
 ## 1. 进入与退出
 
 - **进入**：`NORMAL` 下 Brain 已完成 `PLAN_ACCEPTANCE`、accepted Plan binding current 且存在 dependency-ready Slice（`PLAN_READY` 仍为必要前置，但不构成完整 NORMAL Execute authorization）。
-- **退出**：全部计划内 Slice 或已 `INTEGRATED`、或由 Plan 声明为 `EXISTING_SEAM`-only 且 seam 已由 pre-accept SPV 复核 → `EXECUTION_READY_FOR_REVIEW`，随后交给 `stage-reviewer`（Stage Review 由 `stage-review.md` / `stage-reviewer` Role Skill 拥有）。`MES_MAINTENANCE` 不形成 `EXECUTION_READY_FOR_REVIEW`。
+- **退出**：Brain 按 §2.7 对完整 accepted Stage 取得 `EXECUTION_READY_FOR_REVIEW`，随后交给 `stage-reviewer` 独立审查。`MES_MAINTENANCE` 不形成 `EXECUTION_READY_FOR_REVIEW`。
 
 ## 2. Event → Transition
 
@@ -15,7 +15,7 @@
 
 ### 2.1 EXECUTE_ENTRY
 
-- Brain 解析 dependency-ready Slice（accepted Plan binding + bound normative refs + current MES/Git/operational basis）；缺口返回 `PLAN_GAP` / `TECHNICAL_UNKNOWN` / `EVIDENCE_GAP` / `RUNTIME_BLOCKER`（不直接 claim Product→Technical `AUTHORITY_GAP`）。
+- Brain 解析 dependency-ready Slice（accepted Plan binding + bound normative refs + 已可靠接纳的 predecessor outcome/evidence（或已验证 `EXISTING_SEAM`）+ current operational/Git basis；可信 MES facts 参与追溯）；缺口返回 `PLAN_GAP` / `TECHNICAL_UNKNOWN` / `EVIDENCE_GAP` / `RUNTIME_BLOCKER`（不直接 claim Product→Technical `AUTHORITY_GAP`）。
 - 确认 lane 输入闭合（dependency outputs 就绪、Git basis 有效、required skills 明确）后，经 public mechanical worktree seam 发起 closed `worktree create` request（`--json` / `--request <root-relative-json>`，必填 `stage` / `slice` / `base_ref`；CLI envelope schema 唯一属于 `.agents/contracts/brain/commit-boundary.md`，本文件不复制第二套格式）create / reuse Slice lane；Runtime 返回 canonical `relative_path`（`.proofloop/worktrees/<stage>-<slice>`），Brain 原样使用该 identity 作为 Worker cwd 并一路绑定 CV basis：`start(name, config_agent="worker", cwd=<Runtime-returned relative_path>)`。
 - Brain 投影 Slice Work Packet（accepted Thin Plan + MES/Git/current dependency outputs → execution input）；由 plugin `worker` Role Skill 启动 lane；Brain 提供 binding/refs/mutation boundary，不提供 rewrite 后的 semantic implementation instructions。
 - 不变式：one Slice = one Worker lifecycle = one isolated worktree = one Herdr tab。
@@ -25,7 +25,8 @@
 - Worker 逐 Task fresh-read 当前 Projected JIT Read Set / bound normative refs / code anchors / dependency outputs，在 bounded execution scope（`code_paths`/`test_paths`）内决定 HOW 并实现；`NORMAL` Task Result 作为 semantic event 经 MES transaction layer materialize，`MES_MAINTENANCE` 返回结构化 Link evidence。
 - Brain 校验 Result binding/schema/Git basis 后返回 closed `TASK_RESULT_ACK`（`ACCEPTED|REJECTED` × `CONTINUE|PAUSE`）。
 - Task Result acceptance 按共享 Result interface 校验：Brain 只按 `worker/references/worker-template.md` 的 Result envelope schema（`outcome`/`changedFiles`/`verificationRuns`/`actionToken`/`resultId` 等闭集字段）与 `tech-spec/contracts.md` §4.3 barrier 校验 attachment 与证据字段，不加载 `worker/SKILL.md` 方法正文决定接纳；producer-proof 的产生语义（如何跑通 verification seam、如何记录证据）由 `worker/SKILL.md` 持有，本 Contract 只按 interface validation 接纳。
-- `ACCEPTED + CONTINUE` 后，Brain 按 Execute Flow Contract 从稳定 task order 选择下一 dependency-ready Task 并只把该 Task 的 JIT input 投影给同一 Worker；ACK 不携带 successor 指令；Worker 不自行选择 successor、不接收 future Task body。
+- 接纳或重放 Task Result 时读取 `tech-spec/contracts.md` §4.3 acceptance barrier；记录缺口或写入故障另读 §2.0。Brain 首次接纳时按当前 mode 保存依据，重放时核对已有可靠接纳依据，再返回等价 ACK；binding 无法证明则 no-write。
+- `ACCEPTED + CONTINUE` 后，Brain 按 Execute Flow Contract 从稳定 task order 选择下一 dependency-ready Task 并只把该 Task 的 JIT input 投影给同一 Worker；依赖判定按 `tech-spec/contracts.md` §4.3，由现有 `successor-barrier` 机械 seam 核对 consumer basis。ACK 不携带 successor 指令；Worker 不自行选择 successor、不接收 future Task body。
 
 ### 2.3 SLICE_CANDIDATE_READY
 
@@ -60,12 +61,14 @@
 
 - Integration 成功 → `INTEGRATED`；conflict/composition failure 形成 durable finding 回 Brain，不直接回滚整个 Stage；仅纯机械且无语义选择的冲突可 bounded resolve。
 - `INTEGRATED` → `CLEANUP_PENDING` → Brain 经 public mechanical worktree seam 发起 closed `worktree remove` request（`--json` / `--request <root-relative-json>`，必填 `stage` / `slice`；CLI envelope schema 唯一属于 `.agents/contracts/brain/commit-boundary.md`）清理 Slice worktree（Runtime clean-only remove + postcondition）→ `CLEANED`；cleanup failure 不回退 `INTEGRATED`。
-- 全部 planned Slices `INTEGRATED`（或 `EXISTING_SEAM`-only 且 seam 已由 pre-accept SPV 复核）→ Brain 重新读取 Git 与 MES facts → `EXECUTION_READY_FOR_REVIEW`。
+- 准备 Stage Review 时，Brain fresh-read current accepted Plan，重建该 Stage 的完整 planned Slice / obligation 集合；通过 public `readAcceptedPlanExecutionGraph` 取得 exact accepted Plan blob / digest 对应的 reader graph，不以 Brain 记忆或 caller 提供的子集代替。
+- 将该 reader graph、完整 planned Slice 集合及既有接口所需的 current integrated basis、可靠事实 / evidence / impact 输入交给 Runtime 的 `assertExecutionReadyForReview`（owner：`packages/runtime/src/execute/lane.ts`）。readiness 语义只按 `tech-spec/contracts.md` §5.1；本 Flow 不重写分类算法，也不从缺失证明猜 carry-forward。
+- 完成条件：现有 readiness owner 对完整 Stage 返回 `EXECUTION_READY_FOR_REVIEW`，Brain 才交接 `stage-reviewer`；集合不可证明、输入缺失、任一义务未闭合或 typed gap 均沿既有 blocker / recovery 路线处理。Stage Review 继续在该 integrated snapshot 上独立重证全部 planned obligations。
 
-## 3. MES_MAINTENANCE branch override（仅 S06 hard-freeze）
+## 3. MES_MAINTENANCE branch override（仅 unsafe shared MES writer incident）
 
-- integrity hard-freeze 优先于 normal Stage lane：public `status` `EXECUTE` projection 只是 observation；freeze NORMAL dispatch/continuation，保留 worktree 与 MES facts，返回 typed recovery/integrity blocker。
-- 该 branch 只有在 exact entry tuple（recovery candidate Plan + current Technical Authority + Git/branch/worktree + frozen snapshot exact SHA/count + root-bound forensic/audit refs + physical quarantine + Brain bounded authorization）全部 fresh 有效时进入。
+- 遇到 shared MES writer incident，先读 `tech-spec/contracts.md` §2.0「故障影响」判定当前 Execute 操作；受影响 lane 保留 worktree 与 MES facts，返回 typed recovery/integrity blocker，public `status` projection 不授权 lane。
+- writer 修复进入本 branch 前，fresh-read `mes.md` 的 `mes-maintenance-recovery-boundary` 核对 entry basis，并确认 recovery candidate、fresh SPV `PLAN_READY` 与 Brain bounded authorization current。
 - Worker/CV/Integration/Review 由 packet 的 `execution_mode: MES_MAINTENANCE` 与 `cwd` 指向 isolated maintenance worktree/evidence root；只交付 Git/Link evidence，不写 MES；`slice-output`/Integration/cleanup 仅建立与重读 Git/Plan evidence。
 - 全部 maintenance Slice Git evidence 可重读后由 `stage-reviewer` `review_scope: maintenance` 做三轴审查（PASS 仅是 evidence closure，不写 `STAGE_ACCEPTED`/`PROJECT_READY`）；通过后 Brain 才可按 recovery Contract 进入一次 controlled recovery transaction，transaction 后立即 re-quarantine、rehydrate/audit/restart。
 - 该 branch 不新增 fallback、不降级 NORMAL、不复活 `PRE_MES_BOOTSTRAP`。

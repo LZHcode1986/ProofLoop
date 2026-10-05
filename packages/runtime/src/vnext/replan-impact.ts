@@ -10,9 +10,22 @@
  *   - slice-wide      PRECISE: target Slices + transitive downstream Slices
  *                     only — never the whole Stage by default; completed
  *                     Tasks outside the affected region carry forward;
- *   - stage-wide      Stage Contract change or a global Authority change
- *                     that cannot be attributed to Slices invalidates every
- *                     execution fact of the current Stage;
+ *   - stage-wide      only a global Stage boundary change that CANNOT be
+ *                     attributed to a PROPER Slice region invalidates every
+ *                     execution fact of the current Stage: an unowned Authority
+ *                     delta, an attributable region covering every declared
+ *                     Slice, or a re-read stage-global requirement/execution
+ *                     field (Map goal/entry_criteria/depends_on,
+ *                     shared_forbidden_paths, default_required_skills) that
+ *                     applies to every Slice. An opaque `stage_contract_digest`
+ *                     delta is NEVER a trigger by itself (HP-002 "不以 ...
+ *                     digest 单独失效" / E2E-38 "仅 global digest 改变全重跑"):
+ *                     the engine re-reads the stage-global semantic facts and
+ *                     attributes them (Map Authority refs follow the normal
+ *                     owner attribution). When a changed digest has no
+ *                     re-readable semantics the impact is unprovable and fails
+ *                     closed as STAGE_CONTRACT_UNPROVABLE instead of silently
+ *                     carrying every Task forward;
  *   - unresolved      unprovable dependency closure fails closed, never
  *                     guessed as task-local.
  *
@@ -24,12 +37,13 @@
  * tech-spec/contracts.md §4 Thin Plan / JIT Work Packet plus §5 state model.
  *
  * Inputs are pure operational facts: an accepted Thin Plan snapshot (stage_id,
- * plan_ref, plan_digest, stage_contract_digest, Git-basis snapshot_digest,
- * authority refs, reference index, Slices, Tasks) plus `completed_task_ids`
- * as MES operational facts supplied to this classifier. The classifier is a
+ * plan_ref, plan_digest, stage_contract_digest + stage_contract_semantics,
+ * Git-basis snapshot_digest, authority refs, reference index, Slices, Tasks)
+ * plus `completed_task_ids` as MES operational facts supplied to this classifier.
  * pure function: it does not read or write MES and never decides routing.
  */
 import { computeDigest } from '@proofloop/kernel';
+import { isCanonicalRootRelativeRef } from '../mes/binding';
 import type { VNextExecutionScope } from '@proofloop/kernel';
 
 /** Closed four-state impact scope (整改方案 §8.1): task-local / slice-wide /
@@ -113,6 +127,34 @@ export interface ReplanReferenceDescriptorInput {
 }
 
 /**
+ * Re-readable stage-GLOBAL semantic facts (§8.1 / HP-002 / E2E-38): the
+ * stage-level fields that feed `stage_contract_digest` but are NOT attributable
+ * to one Slice. They let the classifier attribute a global contract delta
+ * instead of either invalidating on an opaque digest alone (HP-002 "不以 ...
+ * digest 单独失效") or silently carrying every Task forward (E2E-38). The
+ * projection REQUIRED-fills them on both sides; when a changed
+ * `stage_contract_digest` has no re-readable semantics on either side the
+ * impact is unprovable and fails closed (`STAGE_CONTRACT_UNPROVABLE`).
+ */
+export interface ReplanStageContractInput {
+  /** Identity/provenance of the Map entry source. Canonical + validity-checked
+   *  at projection; a delta here is identity-only, not a semantic trigger. */
+  readonly project_stage_map_ref: string;
+  /** SHA-256 of the Map entry goal text (stage-global requirement). */
+  readonly goal_digest: string;
+  /** SHA-256 of the Map entry entry_criteria text. */
+  readonly entry_criteria_digest: string;
+  /** Map entry stage-level depends_on cell text. */
+  readonly stage_depends_on: string;
+  /** Canonical Authority refs carried by the Map entry. Attribute via the
+   *  normal ref-owner rule (unowned → unattributable global → stage-wide). */
+  readonly map_authority_refs: readonly string[];
+  /** Stage-global execution constraints applied to every Slice. */
+  readonly shared_forbidden_paths: readonly string[];
+  readonly default_required_skills: readonly string[];
+}
+
+/**
  * Closed plan contract facts of ONE snapshot side (previous or candidate).
  * Digests are opaque accepted-Plan / Git-basis facts (plan_digest,
  * stage_contract_digest, slice_contract_digest, Git-basis snapshot_digest);
@@ -124,6 +166,13 @@ export interface ReplanPlanSnapshotInput {
   readonly plan_ref: string;
   readonly plan_digest: string;
   readonly stage_contract_digest: string;
+  /**
+   * Re-readable stage-global semantics behind `stage_contract_digest`
+   * (HP-002 / E2E-38). Optional for raw engine/legacy fixtures; the projection
+   * REQUIRED-fills it. A changed digest with the field absent on either side
+   * fails closed as `STAGE_CONTRACT_UNPROVABLE`.
+   */
+  readonly stage_contract_semantics?: ReplanStageContractInput;
   /** Git basis: digest of the Git snapshot the Plan is evaluated against. */
   readonly snapshot_digest: string;
   readonly authority_ref_ids: readonly string[];
@@ -152,6 +201,35 @@ export interface ReplanExecutionBindingInput {
   readonly git_basis: ReplanExecutionBindingGitBasis;
 }
 
+/**
+ * Reliable accepted-outcome evidence for one completed predecessor Task
+ * (contracts §2.0 impact basis / FR-013 / E2E-35 / E2E-38). The caller
+ * supplies the re-readable acceptance conclusion (accepted durable Result ref +
+ * payload digest), the ORIGINAL producer provenance (accepted Plan ref + Work
+ * identity + Git basis) and the original evidence refs. The classifier never
+ * reads MES and never fabricates acceptance; reuse preserves producer
+ * provenance instead of copying a completion fact onto the consumer Work.
+ * When `accepted_outcomes` is supplied, any Task that would otherwise carry
+ * forward must have a matching entry; a missing entry fails closed with
+ * `EVIDENCE_INSUFFICIENT` (never auto carry_forward).
+ */
+export interface ReplanAcceptedOutcomeInput {
+  readonly task_id: string;
+  /** Accepted durable MES Result ref (the re-readable acceptance conclusion);
+   *  must be a canonical root-relative ref. */
+  readonly accepted_result_ref: string;
+  /** 64-hex digest of the accepted Result payload (re-readable). */
+  readonly result_payload_digest: string;
+  /** Producer provenance: accepted Plan ref (canonical root-relative) + Work
+   *  identity + actual Git basis (40-hex head, branch, canonical worktree). */
+  readonly producer_binding: ReplanExecutionBindingInput;
+  /** Original re-readable verification/oracle/acceptance evidence refs. REQUIRED
+   *  non-empty: an acceptance conclusion without its original evidence is not a
+   *  reliable source (§2.0 可靠接纳依据), and a caller cannot stand in for a
+   *  missing basis with an arbitrary non-empty string. Every entry must be a
+   *  canonical root-relative ref. */
+  readonly evidence_refs: readonly string[];
+}
 export interface ClassifyReplanImpactInput {
   readonly previous: ReplanPlanSnapshotInput;
   readonly candidate: ReplanPlanSnapshotInput;
@@ -159,12 +237,27 @@ export interface ClassifyReplanImpactInput {
    *  recorded as completed by MES. The classifier treats them as facts; it
    *  does not read/write MES and does not decide routing. */
   readonly completed_task_ids: readonly string[];
+  /**
+   * Optional reliable accepted-outcome evidence index (§2.0 impact basis).
+   * Absent (legacy engine fixtures): `completed_task_ids` alone is the
+   * completion fact set. Present: it is the authoritative reliable-acceptance
+   * source (record-gap Tasks may be accepted without a durable completion
+   * projection, and a would-be carry-forward without evidence fails closed).
+   */
+  readonly accepted_outcomes?: readonly ReplanAcceptedOutcomeInput[];
 }
 
 /** Closed unresolved reasons (REPLAN.IMPACT_UNRESOLVED fail-closed cases). */
 export const REPLAN_IMPACT_UNRESOLVED_REASONS = [
   'STAGE_MISMATCH',
   'CLOSURE_UNPROVABLE',
+  /** A would-be carry-forward Task has no reliable accepted-outcome evidence
+   *  (§2.0: 关键证据不足时明确无法判定，不自动 carry_forward). */
+  'EVIDENCE_INSUFFICIENT',
+  /** A changed `stage_contract_digest` has no re-readable stage-global
+   *  semantics on one/both sides: the impact cannot be attributed, so it must
+   *  not be silently carried forward nor blanket-invalidated (HP-002/E2E-38). */
+  'STAGE_CONTRACT_UNPROVABLE',
 ] as const;
 export type ReplanImpactUnresolvedReason = (typeof REPLAN_IMPACT_UNRESOLVED_REASONS)[number];
 
@@ -188,6 +281,21 @@ export interface ReplanImpactDisposition {
   readonly snapshot_digest: string;
   /** Present only when impact_scope === 'unresolved'. */
   readonly unresolved_reason?: ReplanImpactUnresolvedReason;
+  /** Original producer provenance of every carried-forward Task; present only
+   *  when reliable `accepted_outcomes` were supplied AND at least one Task
+   *  actually carries forward. Reuse preserves the producer
+   *  Work/Plan/Git/evidence ownership; it is not a new completion
+   *  fact for the consumer Work (§2.0). */
+  readonly carry_forward_provenance?: readonly ReplanCarryForwardProvenance[];
+}
+
+/** Original re-readable provenance of one carried-forward Task (§2.0). */
+export interface ReplanCarryForwardProvenance {
+  readonly task_id: string;
+  readonly accepted_result_ref: string;
+  readonly result_payload_digest: string;
+  readonly producer_binding: ReplanExecutionBindingInput;
+  readonly evidence_refs: readonly string[];
 }
 
 /** Typed error for malformed plan contract facts (invalid input must never
@@ -250,12 +358,13 @@ function assertClosedKeys(value: Record<string, unknown>, allowed: readonly stri
   }
 }
 
-const ROOT_KEYS = ['previous', 'candidate', 'completed_task_ids'];
+const ROOT_KEYS = ['previous', 'candidate', 'completed_task_ids', 'accepted_outcomes'];
 const SNAPSHOT_KEYS = [
   'stage_id',
   'plan_ref',
   'plan_digest',
   'stage_contract_digest',
+  'stage_contract_semantics',
   'snapshot_digest',
   'authority_ref_ids',
   'reference_index',
@@ -278,8 +387,18 @@ const RISK_BINDING_KEYS = ['ref_id', 'applies_to_acceptance_refs', 'applies_to_s
 const TASK_KEYS = ['task_id', 'slice_id', 'goal', 'refs', 'dependencies', 'required_skills', 'execution_scope', 'task_proof_digest'];
 const EXECUTION_SCOPE_KEYS = ['kind', 'code_paths', 'test_paths', 'forbidden_paths'];
 const REFERENCE_DESCRIPTOR_KEYS = ['kind', 'ref', 'file_digest', 'section_digest'];
+const STAGE_CONTRACT_KEYS = [
+  'project_stage_map_ref',
+  'goal_digest',
+  'entry_criteria_digest',
+  'stage_depends_on',
+  'map_authority_refs',
+  'shared_forbidden_paths',
+  'default_required_skills',
+];
 const EXECUTION_BINDING_KEYS = ['plan_ref', 'work_id', 'git_basis'];
 const EXECUTION_BINDING_GIT_KEYS = ['head', 'branch', 'worktree'];
+const ACCEPTED_OUTCOME_KEYS = ['task_id', 'accepted_result_ref', 'result_payload_digest', 'producer_binding', 'evidence_refs'];
 const GIT_HEAD_HEX_RE = /^[a-f0-9]{40}$/;
 function uniqueSorted(values: readonly string[]): string[] {
   return [...new Set(values)].sort();
@@ -329,6 +448,62 @@ function assertHexDigest(value: unknown, name: string, re: RegExp): asserts valu
   }
 }
 
+/** Closed execution-binding shape (accepted Plan ref + Work identity + Git
+ *  basis), shared by snapshot execution_binding and accepted-outcome producer
+ *  provenance. */
+function assertExecutionBinding(value: unknown, name: string): void {
+  assertRecord(value, name);
+  assertClosedKeys(value, EXECUTION_BINDING_KEYS, name);
+  const eb = value;
+  if (typeof eb.plan_ref !== 'string' || eb.plan_ref.length === 0) {
+    throw new ReplanImpactError(`${name}.plan_ref must be a non-empty string`);
+  }
+  // A non-empty Plan ref is not enough: the accepted-Plan source must be a
+  // canonical root-relative ref (§2.0 "Plan/Authority 来源 ... 必须可核对").
+  if (!isCanonicalRootRelativeRef(eb.plan_ref)) {
+    throw new ReplanImpactError(`${name}.plan_ref must be a canonical root-relative Plan ref`);
+  }
+  if (typeof eb.work_id !== 'string' || eb.work_id.length === 0) {
+    throw new ReplanImpactError(`${name}.work_id must be a non-empty string`);
+  }
+  assertRecord(eb.git_basis, `${name}.git_basis`);
+  assertClosedKeys(eb.git_basis, EXECUTION_BINDING_GIT_KEYS, `${name}.git_basis`);
+  if (typeof eb.git_basis.head !== 'string' || !GIT_HEAD_HEX_RE.test(eb.git_basis.head)) {
+    throw new ReplanImpactError(`${name}.git_basis.head must be a 40-hex git head`);
+  }
+  if (typeof eb.git_basis.branch !== 'string' || eb.git_basis.branch.length === 0) {
+    throw new ReplanImpactError(`${name}.git_basis.branch must be a non-empty string`);
+  }
+  if (typeof eb.git_basis.worktree !== 'string' || eb.git_basis.worktree.length === 0) {
+    throw new ReplanImpactError(`${name}.git_basis.worktree must be a non-empty string`);
+  }
+  // Actual Git input: the worktree is either the trust root itself or a
+  // canonical root-relative path (mirrors the MES git-basis shape rule).
+  if (eb.git_basis.worktree !== '.' && !isCanonicalRootRelativeRef(eb.git_basis.worktree)) {
+    throw new ReplanImpactError(
+      `${name}.git_basis.worktree must be the trust root "." or a canonical root-relative path`,
+    );
+  }
+}
+
+/** Closed stage-global semantics shape behind `stage_contract_digest`. */
+function assertStageContractSemantics(value: unknown, name: string): void {
+  assertRecord(value, name);
+  assertClosedKeys(value, STAGE_CONTRACT_KEYS, name);
+  const sc = value;
+  if (typeof sc.project_stage_map_ref !== 'string' || sc.project_stage_map_ref.length === 0) {
+    throw new ReplanImpactError(`${name}.project_stage_map_ref must be a non-empty string`);
+  }
+  assertHexDigest(sc.goal_digest, `${name}.goal_digest`, SHA256_HEX_RE);
+  assertHexDigest(sc.entry_criteria_digest, `${name}.entry_criteria_digest`, SHA256_HEX_RE);
+  if (typeof sc.stage_depends_on !== 'string' || sc.stage_depends_on.length === 0) {
+    throw new ReplanImpactError(`${name}.stage_depends_on must be a non-empty string`);
+  }
+  assertStringArray(sc.map_authority_refs, `${name}.map_authority_refs`);
+  assertStringArray(sc.shared_forbidden_paths, `${name}.shared_forbidden_paths`);
+  assertStringArray(sc.default_required_skills, `${name}.default_required_skills`);
+}
+
 /** Structural validation of the whole input. Invalid facts can never be
  *  classified — they throw instead of producing a disposition. */
 function validateInput(input: ClassifyReplanImpactInput): void {
@@ -350,30 +525,14 @@ function validateInput(input: ClassifyReplanImpactInput): void {
     }
     assertHexDigest(snap.plan_digest, `${name}.plan_digest`, SHA256_HEX_RE);
     assertHexDigest(snap.stage_contract_digest, `${name}.stage_contract_digest`, SHA256_HEX_RE);
+    if (snap.stage_contract_semantics !== undefined) {
+      assertStageContractSemantics(snap.stage_contract_semantics, `${name}.stage_contract_semantics`);
+    }
     assertHexDigest(snap.snapshot_digest, `${name}.snapshot_digest`, SNAPSHOT_HEX_RE);
     assertStringArray(snap.authority_ref_ids, `${name}.authority_ref_ids`);
     assertRecord(snap.reference_index, `${name}.reference_index`);
     if (snap.execution_binding !== undefined) {
-      assertRecord(snap.execution_binding, `${name}.execution_binding`);
-      assertClosedKeys(snap.execution_binding, EXECUTION_BINDING_KEYS, `${name}.execution_binding`);
-      const eb = snap.execution_binding;
-      if (typeof eb.plan_ref !== 'string' || eb.plan_ref.length === 0) {
-        throw new ReplanImpactError(`${name}.execution_binding.plan_ref must be a non-empty string`);
-      }
-      if (typeof eb.work_id !== 'string' || eb.work_id.length === 0) {
-        throw new ReplanImpactError(`${name}.execution_binding.work_id must be a non-empty string`);
-      }
-      assertRecord(eb.git_basis, `${name}.execution_binding.git_basis`);
-      assertClosedKeys(eb.git_basis, EXECUTION_BINDING_GIT_KEYS, `${name}.execution_binding.git_basis`);
-      if (typeof eb.git_basis.head !== 'string' || !GIT_HEAD_HEX_RE.test(eb.git_basis.head)) {
-        throw new ReplanImpactError(`${name}.execution_binding.git_basis.head must be a 40-hex git head`);
-      }
-      if (typeof eb.git_basis.branch !== 'string' || eb.git_basis.branch.length === 0) {
-        throw new ReplanImpactError(`${name}.execution_binding.git_basis.branch must be a non-empty string`);
-      }
-      if (typeof eb.git_basis.worktree !== 'string' || eb.git_basis.worktree.length === 0) {
-        throw new ReplanImpactError(`${name}.execution_binding.git_basis.worktree must be a non-empty string`);
-      }
+      assertExecutionBinding(snap.execution_binding, `${name}.execution_binding`);
     }
 
     if (!Array.isArray(snap.slices) || snap.slices.length === 0) {
@@ -524,6 +683,55 @@ function validateInput(input: ClassifyReplanImpactInput): void {
   }
 
   assertStringArray(input.completed_task_ids, 'input.completed_task_ids');
+
+  if (input.accepted_outcomes !== undefined) {
+    if (!Array.isArray(input.accepted_outcomes)) {
+      throw new ReplanImpactError('input.accepted_outcomes must be an array');
+    }
+    const knownTaskIds = new Set<string>([
+      ...input.previous.tasks.map((t) => t.task_id),
+      ...input.candidate.tasks.map((t) => t.task_id),
+    ]);
+    const seen = new Set<string>();
+    for (const outcome of input.accepted_outcomes) {
+      assertRecord(outcome, 'input.accepted_outcomes[]');
+      assertClosedKeys(outcome, ACCEPTED_OUTCOME_KEYS, 'input.accepted_outcomes[]');
+      if (typeof outcome.task_id !== 'string' || outcome.task_id.length === 0) {
+        throw new ReplanImpactError('input.accepted_outcomes[].task_id must be a non-empty string');
+      }
+      if (seen.has(outcome.task_id)) {
+        throw new ReplanImpactError(`input.accepted_outcomes has duplicate task_id ${outcome.task_id}`);
+      }
+      seen.add(outcome.task_id);
+      if (!knownTaskIds.has(outcome.task_id)) {
+        throw new ReplanImpactError(`input.accepted_outcomes[].task_id ${outcome.task_id} is not bound by either plan snapshot`);
+      }
+      // §2.0 可靠接纳依据: an accepted-outcome entry is a FACT input, not a
+      // reuse credential. Every key basis is re-checked structurally below so a
+      // non-empty arbitrary string can never stand in for a missing basis.
+      if (typeof outcome.accepted_result_ref !== 'string' || !isCanonicalRootRelativeRef(outcome.accepted_result_ref)) {
+        throw new ReplanImpactError(
+          'input.accepted_outcomes[].accepted_result_ref must be a canonical root-relative Result ref',
+        );
+      }
+      assertHexDigest(outcome.result_payload_digest, 'input.accepted_outcomes[].result_payload_digest', SHA256_HEX_RE);
+      assertExecutionBinding(outcome.producer_binding, 'input.accepted_outcomes[].producer_binding');
+      // Original re-readable evidence is a key basis: an empty list is a record
+      // gap, not a reliable acceptance conclusion.
+      if (!Array.isArray(outcome.evidence_refs) || outcome.evidence_refs.length === 0) {
+        throw new ReplanImpactError(
+          'input.accepted_outcomes[].evidence_refs must be a non-empty array of canonical root-relative refs',
+        );
+      }
+      for (const evidenceRef of outcome.evidence_refs) {
+        if (!isCanonicalRootRelativeRef(evidenceRef)) {
+          throw new ReplanImpactError(
+            `input.accepted_outcomes[].evidence_refs entry ${JSON.stringify(evidenceRef)} must be a canonical root-relative ref`,
+          );
+        }
+      }
+    }
+  }
 }
 
 /** Reference binding digest of one ref descriptor. */
@@ -595,19 +803,58 @@ function buildDisposition(
   invalidatedTaskIds: readonly string[],
   unresolvedReason?: ReplanImpactUnresolvedReason,
 ): ReplanImpactDisposition {
+  const acceptedOutcomes = input.accepted_outcomes;
+  let scope: ReplanImpactScope = impactScope;
+  const changed = changedTaskIds;
+  let carry = carryForwardTaskIds;
+  const invalidated = invalidatedTaskIds;
+  let reason = unresolvedReason;
+  let provenance: ReplanCarryForwardProvenance[] | undefined;
+
+  // Reliable-acceptance gate (§2.0 / FR-013 / E2E-35 / E2E-38): when the
+  // caller supplies the reliable accepted-outcome index, every Task that would
+  // carry forward must have a matching re-readable acceptance conclusion. A
+  // would-be carry-forward without one is dropped — never auto carry_forward —
+  // and the classification becomes explicitly undeterminable
+  // (EVIDENCE_INSUFFICIENT). The gate only guards ACTUAL reuse: it must not
+  // erase the independent local impact the classifier already derived (§2.0
+  // 局部影响核对) — the changed / invalidated sets stay reported and the
+  // evidence-backed carries keep their producer provenance.
+  if (acceptedOutcomes !== undefined && reason === undefined) {
+    const byTask = new Map(acceptedOutcomes.map((o) => [o.task_id, o] as const));
+    const proven = carryForwardTaskIds.filter((id) => byTask.has(id));
+    const missing = carryForwardTaskIds.filter((id) => !byTask.has(id));
+    carry = proven;
+    provenance = proven.length > 0 ? proven.map((id) => {
+      const outcome = byTask.get(id)!;
+      return {
+        task_id: id,
+        accepted_result_ref: outcome.accepted_result_ref,
+        result_payload_digest: outcome.result_payload_digest,
+        producer_binding: outcome.producer_binding,
+        evidence_refs: [...outcome.evidence_refs],
+      };
+    }) : undefined;
+    if (missing.length > 0) {
+      scope = 'unresolved';
+      reason = 'EVIDENCE_INSUFFICIENT';
+    }
+  }
+
   return {
     schema_version: 2,
     stage_id: input.candidate.stage_id,
-    impact_scope: impactScope,
-    changed_task_ids: [...changedTaskIds],
-    carry_forward_task_ids: [...carryForwardTaskIds],
-    invalidated_task_ids: [...invalidatedTaskIds],
+    impact_scope: scope,
+    changed_task_ids: [...changed],
+    carry_forward_task_ids: [...carry],
+    invalidated_task_ids: [...invalidated],
     previous_plan_ref: input.previous.plan_ref,
     plan_ref: input.candidate.plan_ref,
     previous_plan_digest: input.previous.plan_digest,
     plan_digest: input.candidate.plan_digest,
     snapshot_digest: input.candidate.snapshot_digest,
-    ...(unresolvedReason !== undefined ? { unresolved_reason: unresolvedReason } : {}),
+    ...(reason !== undefined ? { unresolved_reason: reason } : {}),
+    ...(provenance !== undefined ? { carry_forward_provenance: provenance } : {}),
   };
 }
 
@@ -924,9 +1171,20 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
   const prevTaskDigests = new Map(prev.tasks.map((t) => [t.task_id, taskContractDigest(t)]));
   const candTaskDigests = new Map(cand.tasks.map((t) => [t.task_id, taskContractDigest(t)]));
   const changedTaskIds = computeChangedTaskIds(prevTaskDigests, candTaskDigests);
+  // Reliable completion basis. Legacy fixtures pass only `completed_task_ids`;
+  // when the caller supplies accepted-outcome evidence it is the authoritative
+  // reliable-acceptance set and may cover record-gap Tasks whose durable
+  // completion projection is missing (§2.0 / E2E-10 / E2E-35).
+  const reliableCompletion =
+    input.accepted_outcomes === undefined
+      ? input.completed_task_ids
+      : uniqueSorted([...input.completed_task_ids, ...input.accepted_outcomes.map((o) => o.task_id)]);
 
-  // Stage-wide disposition (§8.1): Stage Contract 变化使当前 Stage 全部
-  // execution facts 失效 — nothing carries forward, every Task re-runs.
+  // Stage-wide disposition: an unattributable global boundary change (an
+  // unowned Authority delta, or an attributable region covering every declared
+  // Slice) re-establishes the whole Stage execution boundary — nothing carries
+  // forward and every declared Task re-runs. A `stage_contract_digest` delta
+  // alone is not such a trigger (see classifyReplanImpact below).
   const stageWide = (): ReplanImpactDisposition =>
     buildDisposition(
       input,
@@ -946,7 +1204,7 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
     const affected = new Set<string>([...targetSliceIds, ...downstream]);
     const invalidated = taskIdsOfSlices(affected, prev, cand);
     const carry = computeCarryForwardOutsideInvalidated(
-      input.completed_task_ids,
+      reliableCompletion,
       new Set(invalidated),
       prevTaskDigests,
       candTaskDigests,
@@ -954,9 +1212,17 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
     return buildDisposition(input, 'slice-wide', changedTaskIds, carry, invalidated);
   };
 
-  // Stage contract is the top boundary: any change re-establishes the whole
-  // Stage execution boundary (§10.10 / §8.1 stage-wide).
-  if (prev.stage_contract_digest !== cand.stage_contract_digest) return stageWide();
+  // The Stage Contract fingerprint (adapter: stage-global fields ONLY) is a
+  // GLOBAL boundary fact, but a delta on it is NOT an invalidation trigger by
+  // itself: HP-002 forbids invalidating on a digest alone ("不以 ... digest 单独
+  // 失效") and E2E-38 forbids "仅 global digest 改变全重跑". The engine instead
+  // attributes the impact through the Slice / Task / Authority facts it can
+  // actually re-read (subset-global: only the affected Slices plus their
+  // downstream Slices invalidate, unaffected completed Tasks carry forward).
+  // It escalates to stage-wide only where a global delta is provably
+  // unattributable — an unowned Authority ref, or an attributable region that
+  // already covers every declared Slice — or where a non-empty attributable
+  // region leaves no slice-local remainder to preserve.
 
   // A cyclic Slice dependency graph makes the execution order (and therefore
   // the downstream closure) unprovable: fail closed as unresolved before any
@@ -998,6 +1264,47 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
       if (owners === undefined || owners.size === 0) return stageWide();
       for (const owner of owners) boundaryTargets.add(owner);
     }
+  }
+
+  // Stage-GLOBAL contract semantics (§8.1 / HP-002 / E2E-38). A changed
+  // `stage_contract_digest` is NOT an invalidation trigger by itself — an
+  // opaque digest only says "the stage-global boundary MAY have moved". The
+  // engine re-reads the semantic facts and attributes the delta:
+  //   - Map-entry Authority ref deltas follow the SAME owner attribution as a
+  //     normal Authority delta (unowned → unattributable global → stage-wide;
+  //     owned → exactly those Slices);
+  //   - a proven stage-global requirement / execution-boundary delta (Map
+  //     goal / entry_criteria / depends_on, shared_forbidden_paths,
+  //     default_required_skills) applies to EVERY declared Slice, so its
+  //     attributable region is the whole declared Stage boundary → stage-wide;
+  //   - an identity-only delta (e.g. project_stage_map_ref re-spelling) changes
+  //     no semantic field and triggers nothing.
+  // When the digest moved but either side carries no re-readable semantics the
+  // impact is unprovable: fail closed as STAGE_CONTRACT_UNPROVABLE — never
+  // silently carry every Task forward, never blanket-invalidate on the hash.
+  if (prev.stage_contract_digest !== cand.stage_contract_digest) {
+    const prevStage = prev.stage_contract_semantics;
+    const candStage = cand.stage_contract_semantics;
+    if (prevStage === undefined || candStage === undefined) {
+      return buildDisposition(input, 'unresolved', [], [], [], 'STAGE_CONTRACT_UNPROVABLE');
+    }
+    if (!sameSet(prevStage.map_authority_refs, candStage.map_authority_refs)) {
+      const prevMapAuth = new Set(prevStage.map_authority_refs);
+      const candMapAuth = new Set(candStage.map_authority_refs);
+      const deltaRefs = [...prevMapAuth, ...candMapAuth].filter((id) => !prevMapAuth.has(id) || !candMapAuth.has(id));
+      for (const refId of uniqueSorted(deltaRefs)) {
+        const owners = refOwners.get(refId);
+        if (owners === undefined || owners.size === 0) return stageWide();
+        for (const owner of owners) boundaryTargets.add(owner);
+      }
+    }
+    const stageGlobalSemanticDelta =
+      prevStage.goal_digest !== candStage.goal_digest ||
+      prevStage.entry_criteria_digest !== candStage.entry_criteria_digest ||
+      prevStage.stage_depends_on !== candStage.stage_depends_on ||
+      !sameSet(prevStage.shared_forbidden_paths, candStage.shared_forbidden_paths) ||
+      !sameSet(prevStage.default_required_skills, candStage.default_required_skills);
+    if (stageGlobalSemanticDelta) return stageWide();
   }
 
   // Per-Slice proof boundary and structural facts must be identical; a Slice
@@ -1104,11 +1411,16 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
   }
 
   if (changedTaskIds.length === 0) {
-    // No Task contract changed and every Stage/Slice/authority boundary is
-    // identical: a task-local no-op; every completed Task still in the
-    // candidate plan carries forward (its contract digest matches by
-    // construction).
-    const carry = uniqueSorted(input.completed_task_ids.filter((id) => candTaskDigests.has(id)));
+    // No Task contract changed and no attributable Slice/Authority delta: a
+    // task-local no-op. A `stage_contract_digest` delta was already resolved
+    // above — a real stage-global semantic delta either attributed to a proper
+    // Slice region or escalated to stage-wide, an unprovable delta failed
+    // closed, and only an identity-only / no-semantic-impact delta reaches
+    // here. So every completed Task still in the candidate plan carries
+    // forward (its own contract digest matches by construction); the Stage
+    // Review still re-establishes the Stage boundary on the integrated
+    // snapshot.
+    const carry = uniqueSorted(reliableCompletion.filter((id) => candTaskDigests.has(id)));
     return buildDisposition(input, 'task-local', [], carry, []);
   }
 
@@ -1144,7 +1456,7 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
 
   const invalidated = [...closure].sort();
   const carry = computeCarryForward(
-    input.completed_task_ids,
+    reliableCompletion,
     changedTaskIds,
     closure,
     prevTaskDigests,

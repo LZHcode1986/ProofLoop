@@ -60,8 +60,8 @@ READY_TO_INTEGRATE = CV PASS + durable canonical candidate ref current
 
 - 闭合 schema：unknown field、path escape、protected path 与意外 HEAD/branch 一律拒绝（`RUNTIME.INPUT_INVALID` / `INTEGRATION.*`）。
 - `execution_mode`、`expected_worktree` 与 conditional `maintenance_binding` 是闭集字段；除 `maintenance_binding` 在非 maintenance mode 被省略外，不存在其他可选字段。
-- `execution_mode` 必须与上游 CV/Plan binding 一致；`NORMAL` 目标为当前 Stage worktree，`MES_MAINTENANCE` 仅 S06 hard-freeze 的 isolated maintenance evidence worktree。
-- `expected_worktree` 必须等于当前 target worktree 的 root-relative identity；maintenance 不得指向 frozen S06 main/C worktree。
+- `execution_mode` 必须与上游 CV/Plan binding 一致；`NORMAL` 目标为当前 Stage worktree，`MES_MAINTENANCE` 仅已成立共享 snapshot integrity incident 的 isolated maintenance evidence worktree。
+- `expected_worktree` 必须等于当前 target worktree 的 root-relative identity；maintenance 只指向已授权的 isolated evidence worktree，不得指向承载 frozen source 的原工作区，也不得触碰 `maintenance_binding.frozen_snapshot_ref` 指向的冻结 MES snapshot/store。
 - `maintenance_binding` 仅在 `MES_MAINTENANCE` 出现，且 frozen snapshot/forensic/audit refs 与 digest/count 必须 exact-match；其他 mode 发送该字段一律拒绝。
 - `expected_head` 是当前 mode-specific target worktree 的 pinned HEAD：mismatch 在任何 Git 写之前失败。
 - `paths` 必须与 candidate 补丁（`candidate_base_ref..candidate_ref`）的精确变更路径集合一致：既不能声明补丁外的路径（scope widening），也不能遗漏补丁内的路径。
@@ -72,7 +72,7 @@ READY_TO_INTEGRATE = CV PASS + durable canonical candidate ref current
 Brain 在调用 CLI 前必须重读并确认：
 
 - canonical Trust Root、expected branch、expected target worktree 与 mode-specific target；
-- 当前 HEAD == `expected_head`，且 index 为空、target worktree 干净（`NORMAL` 目标 = 当前 Stage 工作树；`MES_MAINTENANCE` 目标 = 对应 isolated evidence worktree；maintenance 不触碰 frozen S06 main/C worktree）；
+- 当前 HEAD == `expected_head`，且 index 为空、target worktree 干净（`NORMAL` 目标 = 当前 Stage 工作树；`MES_MAINTENANCE` 目标 = 对应已授权 isolated evidence worktree；maintenance 不触碰承载 frozen source 的原工作区或冻结 MES snapshot/store）；
 - stage/slice 与 candidate binding 明确（来自 `READY_TO_INTEGRATE` 的 CV `PASS` + durable canonical candidate ref）；
 - 无未决 scope decision。
 

@@ -87,6 +87,20 @@ export interface PlanGraphEdge {
  * shapes and any clone (spread / structured / symbol-copied) are never in
  * the registry and fail closed at the validator.
  */
+/** Closed Task-level obligation classification (contracts.md §4.1 / §4.1.1). */
+export type PlanTaskObligationState = 'IMPLEMENTATION_MISSING' | 'EXISTING_SEAM';
+
+/**
+ * Retained per-Task obligation classification + machine-verifiable seam refs the
+ * bounded accepted-Plan reader reconstructs. The reader owns the root-bound ref
+ * validation; the builder only enforces the closed state set and the
+ * EXISTING_SEAM non-empty-seam invariant.
+ */
+export interface PlanTaskObligation {
+  readonly obligation_state: PlanTaskObligationState;
+  readonly verification_refs: readonly string[];
+}
+
 export interface AcceptedPlanTaskGraph {
   readonly [PLAN_TASK_GRAPH_BRAND]: true;
   readonly accepted_plan_ref: string;
@@ -94,6 +108,12 @@ export interface AcceptedPlanTaskGraph {
   readonly graph_digest: string;
   readonly task_ids: readonly string[];
   readonly edges: readonly PlanGraphEdge[];
+  /**
+   * Retained per-Task obligation classification + refs, keyed by canonical task
+   * id. Not part of the frozen graph_digest (the accepted Plan text `plan_digest`
+   * already binds the exact blob these were read from); deep-frozen like the rest.
+   */
+  readonly task_obligations: Readonly<Record<string, PlanTaskObligation>>;
   /** Documentary only — never a provenance basis. */
   readonly source: string;
 }
@@ -146,6 +166,37 @@ function expectCanonicalTaskId(value: unknown, label: string): string {
   return value;
 }
 
+const PLAN_TASK_OBLIGATION_STATES: readonly PlanTaskObligationState[] = ['IMPLEMENTATION_MISSING', 'EXISTING_SEAM'];
+
+/**
+ * Read + close one Task's obligation classification (contracts.md §4.1.1):
+ * absent obligation_state defaults to IMPLEMENTATION_MISSING; the state must be
+ * in the closed set; EXISTING_SEAM must carry a non-empty seam ref list.
+ * Root-bound ref validation is the reader's responsibility.
+ */
+function readTaskObligation(task: Record<string, unknown>, taskId: string): PlanTaskObligation {
+  const rawState = task.obligation_state;
+  let obligationState: PlanTaskObligationState = 'IMPLEMENTATION_MISSING';
+  if (rawState !== undefined) {
+    if (typeof rawState !== 'string' || !(PLAN_TASK_OBLIGATION_STATES as readonly string[]).includes(rawState)) {
+      graphFail(`task ${taskId} obligation_state ${JSON.stringify(rawState)} is not the closed IMPLEMENTATION_MISSING | EXISTING_SEAM value`);
+    }
+    obligationState = rawState as PlanTaskObligationState;
+  }
+  const rawRefs = task.verification_refs;
+  let refs: string[] = [];
+  if (rawRefs !== undefined) {
+    if (!Array.isArray(rawRefs) || rawRefs.some((ref) => typeof ref !== 'string' || ref.length === 0)) {
+      graphFail(`task ${taskId} verification_refs must be an array of non-empty strings`);
+    }
+    refs = [...(rawRefs as string[])];
+  }
+  if (obligationState === 'EXISTING_SEAM' && refs.length === 0) {
+    graphFail(`task ${taskId} obligation_state EXISTING_SEAM requires a non-empty machine-verifiable verification_refs seam`);
+  }
+  return { obligation_state: obligationState, verification_refs: refs };
+}
+
 /**
  * Derive the task set + dependency/blocked edge set from the accepted Thin
  * Plan object (current §4.1 shape: `slices[].tasks[].task` with
@@ -153,6 +204,12 @@ function expectCanonicalTaskId(value: unknown, label: string): string {
  *
  * @throws {Error} on non-canonical task ids, duplicate task ids, malformed
  *   edges or a downstream dependency cycle (fail closed, never partial).
+ *
+ * This function mints a PURE task/dependency graph capability. The brand proves
+ * only that THIS module minted the shape — never that the graph was read from
+ * the exact accepted Plan blob. Accepted-reader exact-blob provenance is sealed
+ * separately by the bounded accepted-Plan reader (`mes/accepted-plan-reader.ts`)
+ * and is required by the Execute-to-Review readiness seam.
  */
 export function buildAcceptedPlanTaskGraph(
   plan: unknown,
@@ -172,6 +229,7 @@ export function buildAcceptedPlanTaskGraph(
   const taskIds: string[] = [];
   const edges: PlanGraphEdge[] = [];
   const seen = new Set<string>();
+  const taskObligations: Record<string, PlanTaskObligation> = {};
 
   for (const slice of plan.slices) {
     if (!isObject(slice) || !Array.isArray(slice.tasks)) {
@@ -187,6 +245,7 @@ export function buildAcceptedPlanTaskGraph(
       }
       seen.add(taskId);
       taskIds.push(taskId);
+      taskObligations[taskId] = readTaskObligation(task, taskId);
 
       const dependencies = task.dependencies;
       if (dependencies !== undefined) {
@@ -269,6 +328,11 @@ export function buildAcceptedPlanTaskGraph(
   for (const edge of edges) Object.freeze(edge);
   Object.freeze(taskIds);
   Object.freeze(edges);
+  for (const taskId of Object.keys(taskObligations)) {
+    Object.freeze(taskObligations[taskId].verification_refs);
+    Object.freeze(taskObligations[taskId]);
+  }
+  Object.freeze(taskObligations);
 
   const graph = {
     accepted_plan_ref: acceptedPlanRef,
@@ -277,6 +341,7 @@ export function buildAcceptedPlanTaskGraph(
     task_ids: taskIds,
     edges,
     source: 'packages/runtime/src/execute/plan-task-graph.ts@buildAcceptedPlanTaskGraph',
+    task_obligations: taskObligations,
   } as unknown as AcceptedPlanTaskGraph;
   // Non-enumerable brand: spread / JSON.deserialize / structuredClone can
   // never copy it; Object.getOwnPropertySymbols extraction is defeated by

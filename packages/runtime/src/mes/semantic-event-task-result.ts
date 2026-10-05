@@ -35,6 +35,16 @@
  *   - the TASK_COMPLETE Task fact (via the existing lane builder, whose
  *     TASK_COMPLETE gate requires the accepted durable result bound to the
  *     exact Task);
+ *   - when the reliable accepted Result is durable but its non-critical
+ *     TASK_COMPLETE projection write was lost, the equivalent ACK is still
+ *     re-emitted and the projection is safely re-derived from that Result bound
+ *     to the exact current attempt/task — never inferred from a bare fact
+ *     (contracts §2.0 / §4.3, E2E-36);
+ *   - the real submission Task fact, minted ONLY as the successor of a
+ *     durably recorded IN_PROGRESS start; a record-gap Task (durable PLANNED
+ *     or no durable process fact) completes directly without fabricating the
+ *     missing PLANNED / IN_PROGRESS / TASK_RESULT_SUBMITTED history
+ *     (contracts §2.0 / §4.3 / §5.1);
  *   - the closed TASK_RESULT_ACK envelope via the existing ACK builder over
  *     the durable facts — Brain never supplies raw `durableFacts`.
  *
@@ -42,7 +52,12 @@
  * Work/generation:
  *   - ambiguous / missing current open cycle or accepted generation;
  *   - the submitted result's stage/slice/task do not belong to the current
- *     lane; the Task is not the current one of the current Work attempt;
+ *     lane;
+ *   - the Task is a Task of the accepted Plan execution graph and its
+ *     obligation classification is IMPLEMENTATION_MISSING (an EXISTING_SEAM
+ *     seam Task is already satisfied and never re-completed through a new
+ *     implementation Result — mixed Slice authorizes only its missing Tasks,
+ *     contracts §4.1.1 / §4.3);
  *   - the Task is already TASK_COMPLETE (cannot re-accept);
  *   - the lane token is stale (submitted token != current lane token);
  *   - replay with a different payload under the same durable identity is a
@@ -70,6 +85,11 @@ import {
   TaskResultValidationError,
 } from '../execute/task-result';
 import { buildTaskFact, TASK_STATUSES } from '../execute/lane';
+import {
+  isLaneBasisWorktreeReality,
+  observeProducedPathInWorktree,
+  resolveActualWorktreeRoot,
+} from '../execute/successor-barrier';
 import type {
   MesSemanticEvent,
   MesSemanticEventCatalogEntry,
@@ -243,6 +263,35 @@ function resolveCurrentTaskStatus(
 /**
  * The ONE mechanical Execute Task-Result-acceptance family handler.
  */
+/**
+ * (Framework Maintenance C2 ② / ④) Compute the Runtime-observed CONTENT anchor of
+ * a Worker Task's produced files, read from the REAL lane worktree the Result is
+ * bound to. The digest is never caller-supplied: the Worker only declares the
+ * paths (`changedFiles`), and Runtime hashes the actual bytes through the ONE
+ * shared path owner (`observeProducedPathInWorktree`). A path that is TRULY
+ * absent inside the root-proven lane worktree is recorded as a `null` DELETION
+ * anchor (a legal output removal); a dangling symlink, an escaping parent
+ * symlink, an unreadable path (`EACCES` / `ELOOP` / `ENOTDIR`, …) or a
+ * non-regular file yields `undefined`, so the physical proof stays unproven
+ * (never a fake deletion, never a silent success).
+ */
+function computeProducedFileDigests(
+  gitRoot: string,
+  worktree: string,
+  files: readonly string[],
+): (string | null)[] | undefined {
+  if (files.length === 0) return undefined;
+  const worktreeRoot = resolveActualWorktreeRoot(gitRoot, worktree);
+  if (worktreeRoot === undefined) return undefined;
+  const digests: (string | null)[] = [];
+  for (const file of files) {
+    const observation = observeProducedPathInWorktree(worktreeRoot, file);
+    if (observation.kind === 'unproven') return undefined;
+    digests.push(observation.kind === 'absent' ? null : observation.digest);
+  }
+  return digests;
+}
+
 export const taskResultAcceptHandler: MesSemanticEventHandler = (
   event,
   context,
@@ -396,6 +445,30 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
     gitBasisHead,
   });
 
+  // (Authority §4.1.1 / §4.3, FM §5 C2) obligation closure: only an
+  // IMPLEMENTATION_MISSING Task may be completed through this acceptance event.
+  // A Task the accepted Plan classifies EXISTING_SEAM is satisfied by its
+  // machine-verifiable seam in the current code reality — a pure seam Slice
+  // opens no implementation lane and a mixed Slice authorizes ONLY its missing
+  // Tasks, so a submitted Result for a seam Task is a Plan-binding deviation.
+  // This gate runs BEFORE the replay shortcut and any fact construction, so it
+  // is an atomic no-write.
+  if (!Object.prototype.hasOwnProperty.call(graph.task_obligations, taskId)) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is not a Task of the accepted Plan execution graph — no acceptance, no-write`,
+      eventKind,
+    );
+  }
+  const taskObligation = graph.task_obligations[taskId];
+  if (taskObligation.obligation_state !== 'IMPLEMENTATION_MISSING') {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is classified ${JSON.stringify(taskObligation.obligation_state)} in the current accepted Plan — an EXISTING_SEAM obligation is already satisfied by its machine seam and is never completed through a new implementation Result (mixed Slice authorizes only IMPLEMENTATION_MISSING), no-write（§4.1.1 / §4.3）`,
+      eventKind,
+    );
+  }
+
   // (Authority §5.3 / §4.3) BEFORE any replay shortcut, resolve the current
   // Work lineage tip, verify the lane token resolves to it, and verify the
   // FULL execution Git basis tuple (head/branch/worktree) is equal across
@@ -461,12 +534,51 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
     const existingCompleted = context.current.find(
       (fact) => fact.fact_kind === 'task' && fact.fact_id === completedTaskId,
     );
-    if (existingCompleted === undefined) {
-      materializeFail(
-        'binding-mismatch',
-        `semantic event ${eventKind} durable result ${JSON.stringify(resultFactId)} exists but no matching TASK_COMPLETE task fact ${JSON.stringify(completedTaskId)} — inconsistent prior acceptance, no-write`,
-        eventKind,
-      );
+    let completedTaskFact: MesFactEnvelope;
+    if (existingCompleted !== undefined) {
+      completedTaskFact = existingCompleted;
+    } else {
+      // (Authority §2.0 / §4.3 / E2E-36) the durable Result IS the reliable
+      // acceptance basis (`acceptedResultRef`); its TASK_COMPLETE Task fact is
+      // the completion projection. A lost projection write (board / non-critical
+      // process failure) must not revoke the saved acceptance nor suppress the
+      // equivalent ACK — the projection is re-derived here from the durable
+      // accepted Result bound to the EXACT current attempt/task (same Work
+      // attempt + payload digest proven above; `buildTaskFact`'s TASK_COMPLETE
+      // gate re-validates ACCEPTED + the exact-task Result), never from the bare
+      // result fact alone.
+      const replayTask = resolveCurrentTaskStatus(eventKind, context.current, taskId, workId);
+      const replayDependsOn = replayTask?.depends_on_task_ids ?? graph.edges
+        .filter((edge) => edge.kind === 'dependency' && edge.from === taskId)
+        .map((edge) => edge.to);
+      const replayBlockedBy = replayTask?.blocked_by_task_id ?? graph.edges
+        .find((edge) => edge.kind === 'blocked_by' && edge.from === taskId)?.to;
+      try {
+        completedTaskFact = buildTaskFact(
+          {
+            task_id: taskId,
+            task_status: 'TASK_COMPLETE',
+            depends_on_task_ids: replayDependsOn,
+            ...(replayBlockedBy !== undefined ? { blocked_by_task_id: replayBlockedBy } : {}),
+            work_id: workId,
+            fact_id: completedTaskId,
+            authority_refs: [...event.binding.authority_refs],
+            plan_binding: existingResult.plan_binding,
+            git_basis: existingResult.git_basis,
+          },
+          {
+            resultDisposition: 'ACCEPTED',
+            durableResult: existingResult,
+            acceptedResultRef: resultRef,
+          },
+        );
+      } catch (error) {
+        materializeFail(
+          'invalid-derived-fact',
+          `semantic event ${eventKind} TASK_COMPLETE reconstruction from the durable accepted Result failed: ${error instanceof Error ? error.message : String(error)}`,
+          eventKind,
+        );
+      }
     }
     let replayAck: unknown;
     try {
@@ -479,7 +591,7 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
           acceptedResultRef: resultRef,
           ...(typeof reasonCode === 'string' ? { reasonCode } : {}),
         },
-        durableFacts: context.current,
+        durableFacts: [...context.current, completedTaskFact],
       });
     } catch (error) {
       if (error instanceof TaskResultAckError) {
@@ -496,7 +608,7 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
       );
     }
     return {
-      facts: [existingResult, existingCompleted],
+      facts: [existingResult, completedTaskFact],
       acceptedPlanTaskGraph: graph,
       ack: replayAck,
     };
@@ -504,36 +616,31 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
 
   // (fresh path) current Work tip + full execution basis were resolved and
   // validated above (before the replay gate) — no second resolution here.
+  //
+  // (Authority §2.0 / §4.3 / §5.1) process state is NOT an independent
+  // permission chain: a record-gap Task — durable at PLANNED, or carrying no
+  // durable process fact at all for the current attempt — is completed straight
+  // from a reliable accepted submission. The real submission is recorded only as
+  // the successor of a durably recorded IN_PROGRESS start; a retained
+  // TASK_RESULT_SUBMITTED is never duplicated, and the missing PLANNED /
+  // IN_PROGRESS / TASK_RESULT_SUBMITTED states are never fabricated.
   const currentTask = resolveCurrentTaskStatus(eventKind, context.current, taskId, workTip.work_id as string);
-  if (currentTask === undefined) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no durable Task ${JSON.stringify(taskId)} in the current Work attempt ${JSON.stringify(workTip.work_id)} — no acceptance, no-write`,
-      eventKind,
-    );
-  }
-  if (currentTask.task_status === 'TASK_COMPLETE') {
+  if (currentTask?.task_status === 'TASK_COMPLETE') {
     materializeFail(
       'binding-mismatch',
       `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is already TASK_COMPLETE in the current attempt — cannot re-accept, no-write`,
       eventKind,
     );
   }
-  // (Authority §4.3 / §5.1) the closed progression is PLANNED → IN_PROGRESS
-  // → TASK_RESULT_SUBMITTED → TASK_COMPLETE. A fresh NORMAL Task at
-  // IN_PROGRESS is advanced by this acceptance to TASK_RESULT_SUBMITTED +
-  // Result + TASK_COMPLETE in ONE atomic transaction (not a skipped state);
-  // a retained historical Task already durably at TASK_RESULT_SUBMITTED only
-  // gains Result + TASK_COMPLETE (no migration required). PLANNED and any
-  // other status are no-write.
-  const isFreshProgression = currentTask.task_status === 'IN_PROGRESS';
-  if (!isFreshProgression && currentTask.task_status !== 'TASK_RESULT_SUBMITTED') {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is at ${JSON.stringify(currentTask.task_status)} — task_result.accept requires the durable predecessor IN_PROGRESS (fresh NORMAL) or retained TASK_RESULT_SUBMITTED of the current attempt, no-write`,
-      eventKind,
-    );
-  }
+  const shouldRecordSubmission = currentTask?.task_status === 'IN_PROGRESS';
+  // Dependency / blocked provenance: the durable Task edge set when the Task
+  // process fact exists, otherwise the accepted Plan graph edge set of the task
+  // (the store re-validates both against the branded accepted-Plan graph).
+  const dependsOnTaskIds = currentTask?.depends_on_task_ids ?? graph.edges
+    .filter((edge) => edge.kind === 'dependency' && edge.from === taskId)
+    .map((edge) => edge.to);
+  const graphBlockedBy = graph.edges.find((edge) => edge.kind === 'blocked_by' && edge.from === taskId)?.to;
+  const blockedByTaskId = currentTask?.blocked_by_task_id ?? graphBlockedBy;
 
 
   const gitBasis: MesGitBasis = {
@@ -541,7 +648,26 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
     branch: validated.gitBasis.branch,
     worktree: validated.gitBasis.worktree,
   };
+  // (Framework Maintenance C2 ③) Lane-start verification is NOT a permanent fact:
+  // re-verify at acceptance time that the claimed immutable Work base really is the
+  // mechanical lane reality — a REAL Git worktree of the SAME common repository
+  // whose actual checked-out HEAD CONTAINS (or equals) the Work base. A Task-local
+  // worker commit on top of the base is a real Runtime outcome and is allowed; a
+  // foreign / orphan / wrong-base worktree is a typed no-write.
+  if (!isLaneBasisWorktreeReality(gitRoot, { head: gitBasis.head, worktree: gitBasis.worktree })) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} execution basis ${JSON.stringify(gitBasis.worktree)}@${JSON.stringify(gitBasis.head)} is not the REAL canonical lane worktree (a real Git worktree of the same common repository whose actual checked-out HEAD contains the immutable Work base) — wrong basis / worktree, no-write（§5.3 / C2 ③）`,
+      eventKind,
+    );
+  }
   const planBinding = acceptedBinding as unknown as MesPlanBinding;
+  // (Framework Maintenance C2 ② / ④) Runtime-observed CONTENT anchor of the
+  // produced files, read from the REAL lane worktree — never caller-supplied;
+  // `null` marks an observed legal DELETION and `undefined` (an unreadable /
+  // unobservable output) stores no content evidence, so a same-lane consumer can
+  // never assume the output.
+  const producedFileDigests = computeProducedFileDigests(gitRoot, gitBasis.worktree, validated.changedFiles);
   const resultFact: MesFactEnvelope = {
     schema_version: 2,
     fact_id: resultFactId,
@@ -555,26 +681,47 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
     git_basis: gitBasis,
     result_id: validated.resultId,
     result_payload_digest: validated.resultPayloadDigest,
+    // The producer's ACTUAL output record (Framework Maintenance C2): the
+    // canonical produced paths a consumer execution basis must contain. A
+    // legal zero-file acceptance is recorded EXPLICITLY (a PRESENT empty
+    // changed_files + parallel empty digests — existing schema fields): DATA
+    // about the accepted output set, not an additional license. It only records
+    // that THIS accepted Result produced no output files — no produced path
+    // needs per-file proof; the reliable acceptance, the CURRENT requirements
+    // and the provenance / real-basis checks stay independent, and a same-lane
+    // consumer is satisfied
+    // by the reliable acceptance itself (Framework Maintenance Finding 1; the
+    // real lane-basis / actual-HEAD proof still applies before it satisfies —
+    // a same-lane OR cross-lane consumer: an empty declared file set has no
+    // path to move, so a cross-lane consumer needs no published Slice output
+    // and the producer's old worktree may be gone after a real cleanup).
+    // An ABSENT field stays unprovable for this exemption — nothing-recorded
+    // never proves a zero-file outcome (the durable old outcome is retained).
+    ...(validated.changedFiles.length > 0
+      ? {
+          changed_files: [...validated.changedFiles],
+          ...(producedFileDigests !== undefined ? { changed_file_digests: producedFileDigests } : {}),
+        }
+      : { changed_files: [], changed_file_digests: [] }),
   } as MesFactEnvelope;
 
 
-  // (Authority §4.3) fresh NORMAL progression materializes the
-  // TASK_RESULT_SUBMITTED Task fact in the SAME atomic acceptance
-  // transaction as the Result + TASK_COMPLETE — the full chain
-  // PLANNED → IN_PROGRESS → TASK_RESULT_SUBMITTED → TASK_COMPLETE stays
-  // durable without a separate Brain step. Retained historical facts at
-  // TASK_RESULT_SUBMITTED never mint a duplicate (isFreshProgression is
-  // false → no SUBMITTED fact here).
+  // (Authority §4.3) the real submission is materialized as
+  // TASK_RESULT_SUBMITTED only when a durable IN_PROGRESS start of the current
+  // attempt is the real predecessor — the Result + TASK_COMPLETE are always
+  // materialized in the SAME atomic acceptance transaction. A retained historical
+  // Task already durably at TASK_RESULT_SUBMITTED never mints a duplicate
+  // (shouldRecordSubmission is false → no SUBMITTED fact here), and a record-gap
+  // Task (PLANNED / no process fact) records the completion without fabricating
+  // the missing start / intermediate states.
   let submittedTaskFact: MesFactEnvelope | undefined;
-  if (isFreshProgression) {
+  if (shouldRecordSubmission) {
     try {
       submittedTaskFact = buildTaskFact({
         task_id: taskId,
         task_status: 'TASK_RESULT_SUBMITTED',
-        depends_on_task_ids: currentTask.depends_on_task_ids ?? [],
-        ...(currentTask.blocked_by_task_id !== undefined
-          ? { blocked_by_task_id: currentTask.blocked_by_task_id }
-          : {}),
+        depends_on_task_ids: dependsOnTaskIds,
+        ...(blockedByTaskId !== undefined ? { blocked_by_task_id: blockedByTaskId } : {}),
         work_id: workTip.work_id,
         fact_id: `mes:fact:task:${taskId}:${identity}:TASK_RESULT_SUBMITTED`,
         authority_refs: [...event.binding.authority_refs],
@@ -596,10 +743,8 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
       {
         task_id: taskId,
         task_status: 'TASK_COMPLETE',
-        depends_on_task_ids: currentTask.depends_on_task_ids ?? [],
-        ...(currentTask.blocked_by_task_id !== undefined
-          ? { blocked_by_task_id: currentTask.blocked_by_task_id }
-          : {}),
+        depends_on_task_ids: dependsOnTaskIds,
+        ...(blockedByTaskId !== undefined ? { blocked_by_task_id: blockedByTaskId } : {}),
         work_id: workTip.work_id,
         fact_id: `mes:fact:task:${taskId}:${identity}:TASK_COMPLETE`,
         authority_refs: [...event.binding.authority_refs],
@@ -715,6 +860,10 @@ export const TASK_RESULT_ACCEPT_ENTRY: MesSemanticEventCatalogEntry = {
     'result_payload_digest from the S03-A-T01 oracle over the validated Worker Task Result',
     'accepted binding + Git basis verified against the current accepted generation; Work tip = current lineage tip',
     'TASK_COMPLETE only via the lane builder gate (ACCEPTED + durable Result bound to exact Task)',
+    'record-gap completion: a Task durable at PLANNED / with no durable process fact still completes from a reliable accepted submission; the missing PLANNED / IN_PROGRESS / TASK_RESULT_SUBMITTED states are never fabricated (TASK_RESULT_SUBMITTED is minted only as the real successor of a durable IN_PROGRESS start)',
+    'obligation closure: only an accepted-Plan IMPLEMENTATION_MISSING Task may complete through this event; an EXISTING_SEAM seam Task is already satisfied by its machine seam and a submitted Result for it is an atomic no-write (mixed Slice authorizes only missing Tasks, contracts §4.1.1 / §4.3)',
+    'lost non-critical projection: a durable accepted Result whose TASK_COMPLETE Task fact was not persisted still re-emits the equivalent ACK and safely re-derives the projection from that Result bound to the exact current attempt/task — never from a bare fact (E2E-36)',
     'TASK_RESULT_ACK built by the existing ACK oracle over durable facts (never caller-supplied durableFacts)',
+    'explicitly recorded (empty) output set (Finding 1): an accepted Result with an empty changedFiles persists changed_files: [] + changed_file_digests: [] (existing schema fields; data about the accepted output, not a license) — the accepted zero-file outcome satisfies a same-lane OR cross-lane dependency on the reliable acceptance itself AFTER the real lane-basis / actual-HEAD proof (a cross-lane consumer needs no published Slice output); an absent changed_files stays unprovable and never proves a zero-file outcome',
   ],
 };

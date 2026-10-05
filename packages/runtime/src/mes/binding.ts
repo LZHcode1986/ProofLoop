@@ -1174,6 +1174,26 @@ export function validateTaskFactGraphBinding(
       return 'accepted_plan_task_graph contains a malformed edge';
     }
   }
+  // Retained obligation classification shape (contracts.md §4.1.1): the reader
+  // preserves the closed state + root-bound refs; a minted capability must keep
+  // the closed shape so a downstream consumer never reads an unknown state.
+  const taskObligations = (g as unknown as { task_obligations?: unknown }).task_obligations;
+  if (taskObligations !== undefined) {
+    if (!isObject(taskObligations)) {
+      return 'accepted_plan_task_graph.task_obligations does not match the closed capability shape';
+    }
+    for (const key of Object.keys(taskObligations)) {
+      const obligation = taskObligations[key];
+      if (
+        !isObject(obligation) ||
+        (obligation.obligation_state !== 'IMPLEMENTATION_MISSING' && obligation.obligation_state !== 'EXISTING_SEAM') ||
+        !Array.isArray(obligation.verification_refs) ||
+        obligation.verification_refs.some((ref) => typeof ref !== 'string')
+      ) {
+        return 'accepted_plan_task_graph.task_obligations does not match the closed capability shape';
+      }
+    }
+  }
   const binding = fact.plan_binding;
   if (!binding || binding.binding_stage !== 'accepted') {
     return 'task fact must bind an accepted Plan for graph binding';

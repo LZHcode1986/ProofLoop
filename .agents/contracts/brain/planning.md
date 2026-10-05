@@ -42,13 +42,13 @@
 - `NORMAL` 下 Brain 授权 semantic planning event，经 MES transaction layer 依次 materialize：
   1. `PLANNING_VERIFICATION_RESULT`（`candidate_plan_ref` 必填、`accepted_plan_ref: null`，pre-accept PVR 只是 verification evidence）；
   2. `PLAN_ACCEPTANCE`（accepted Plan binding；同一 (stage, cycle) 内按 append-only `supersedes_plan_acceptance_ref` generation chain 追加，唯一 tip = current；语义按 `mes.md` 与 `tech-spec/architecture.md#/entities/planning-acceptance-succession`）。
-- S06 integrity hard-freeze 下禁止 NORMAL acceptance；`MES_MAINTENANCE` 的 recovery candidate `PLAN_READY` 只是 maintenance/recovery evidence，closure 前不写 PVR/PA、不进入 NORMAL Execute。
+- unsafe shared MES writer incident 下禁止依赖该 writer 的 NORMAL acceptance；`MES_MAINTENANCE` 的 recovery candidate `PLAN_READY` 只是 maintenance/recovery evidence，closure 前不写 PVR/PA、不进入 NORMAL Execute。
 - 完成后 Planning 完成 → 进入 Execute Flow。
 
 ## 3. Replan 与 continuation
 
 - `resume`：不写新 generation，继续使用 current accepted generation。
-- `restart`：Planning tuple 未变时于同一 generation 下重开受影响 Slice lane（Work identity 换新），上一 attempt facts 只作历史。
+- `restart`：Planning tuple 未变时于同一 generation 下重开受影响 Slice lane（Work identity 换新），上一 attempt facts 只作历史；未受影响成果按 `tech-spec/contracts.md` §2.0 carry_forward，不重做、不伪造新 attempt completion。
 - `replan`：同一 cycle 追加 accepted Plan generation（fresh Planner + candidate boundary + fresh full initial SPV）。三者都不生成新 `delivery_cycle_id`、不 backfill / 改写历史 facts（`tech-spec/contracts.md` §2.2.4a）。
 - 路由：Execute/Worker/CV 遇到 `PLAN_GAP` 统一回退 Brain 路由 Planning Flow 进行 Replan；Execute downstream 不直接 claim Product→Technical `AUTHORITY_GAP`。
 

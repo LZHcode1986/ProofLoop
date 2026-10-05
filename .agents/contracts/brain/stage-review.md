@@ -4,7 +4,7 @@ Dispatch a Stage review to Stage Reviewer.
 
 ## Use when
 
-A Stage review is dispatched after normal Stage execution is complete (all Slices INTEGRATED) and needs goal-first review against accepted Plan + Technical Authority (tech-spec) + integrated snapshot. A maintenance review is dispatched only after the `MES_MAINTENANCE` evidence-only Slice/Git lifecycle is complete and needs the same three-axis independent challenge against the recovery candidate Plan + current Technical Authority + Git/forensic/audit evidence. Both are Stage-layer independent review; there is no project review mode and this Contract is not reused for Project-level acceptance (see `mes.md` `PROJECT_READY`). PRD is not part of either review basis.
+Brain dispatches a normal Stage review only after `.agents/contracts/brain/execute.md` §2.7 obtains `EXECUTION_READY_FOR_REVIEW` for the complete accepted Stage. Reviewer independently challenges all planned obligations against accepted Plan + Technical Authority (tech-spec) + integrated snapshot. A maintenance review is dispatched only after the `MES_MAINTENANCE` evidence-only Slice/Git lifecycle is complete and needs the same three-axis independent challenge against the recovery candidate Plan + current Technical Authority + Git/forensic/audit evidence. Both are Stage-layer independent review; there is no project review mode and this Contract is not reused for Project-level acceptance (see `mes.md` `PROJECT_READY`). PRD is not part of either review basis.
 
 ## Review method
 

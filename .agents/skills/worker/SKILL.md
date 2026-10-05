@@ -1,6 +1,6 @@
 ---
 name: worker
-description: Worker Role Skill — 在 Brain 启动的 Slice lane 内执行 Brain 按 Execute Flow Contract（`.agents/contracts/brain/execute.md`）每个 Step 投影的 current Task 并逐个交付 Result；每 Task fresh-read 该 Task 的 JIT Read Set 与 binding；`NORMAL` Task Result 由 MES operational transaction layer materialize；`MES_MAINTENANCE` 返回 Git-bound 结构化 Link evidence；S06 integrity hard-freeze 时拒绝 NORMAL continuation；Slice 全部 Task 完成且 self-check 后返回 SLICE_CANDIDATE_READY；经 Herdr Link continuation 交付。
+description: Worker Role Skill — 在有界 Slice lane 内实现、恢复或修复当前工作，验证并交付结构化 Result。
 disable-model-invocation: true
 ---
 
@@ -18,7 +18,7 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
 
 ## Entry conditions
 
-- Brain 以 `worker` Role Skill 启动 Slice lane：`NORMAL` 只有在当前不存在 MES integrity hard-freeze、accepted Plan/current MES work identity/binding 都有效时合法；`MES_MAINTENANCE` 仅在 current Authority-defined recovery branch、physical quarantine、exact frozen/forensic/audit tuple、recovery candidate + fresh SPV `PLAN_READY` 与本次 Brain bounded authorization 均可重读时合法。两种 mode 都使用 Slice Work Packet + 首个 dependency-ready Task 的 JIT Read Set；lane 启动后每个 Step 的 current Task 由 Brain 按 Execute Flow Contract 选择并投影给同一 Worker（或 bounded Repair Work Packet）。
+- Brain 以 `worker` Role Skill 启动 Slice lane：`NORMAL` 要求 accepted Plan、current authorized execution/worktree identity 与 binding 有效（判据读 `tech-spec/contracts.md` §2.0「当前授权与历史成果分离」）；MES writer incident 的操作限制先读本 Skill「Forbidden actions」；`MES_MAINTENANCE` 仅在 current Authority-defined recovery branch、physical quarantine、exact frozen/forensic/audit tuple、recovery candidate + fresh SPV `PLAN_READY` 与本次 Brain bounded authorization 均可重读时合法。两种 mode 都使用 Slice Work Packet + 首个 dependency-ready Task 的 JIT Read Set；lane 启动后每个 Step 的 current Task 由 Brain 按 Execute Flow Contract 选择并投影给同一 Worker（或 bounded Repair Work Packet）。
 - packet/result schema 与字段读 `.agents/skills/worker/references/worker-template.md`；
   `herdr-link` 是唯一 Agent-to-Agent communication invariant；runtime launch configuration belongs to Herdr Link `.agents/agent_config.json`; this Skill does not define it.
 - lifecycle 为 continuation：见 `.agents/contracts/brain/agent-lifecycle.md` §5；本 Skill 只引用、不
@@ -93,7 +93,7 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
 - 不调用任何旧 CLI/admission、不写 Manifest/Context/Receipt/Gate/Review 状态、不创建 Git boundary、不提交
   Git、不派发其他 Agent。
 - 不从 goal、Markdown、模糊搜索或未来 Task 推断 scope；Read Set/scope 失配必须 fail closed。
-- 需要权限、Technical Authority、Plan、scope、环境或（`NORMAL` 下的）MES transaction / integrity clearance 时返回 typed blocker；`MES_MAINTENANCE` 还必须验证 recovery binding、quarantine、forensic/audit digest/count 与 Brain bounded authorization；S06 hard-freeze 时拒绝所有 NORMAL continuation/write，缺 maintenance seam 时也不得 fallback。遇到 Plan 缺口返回 `PLAN_GAP`，遇到 tech-spec 自身冲突或证据不足返回 `TECHNICAL_UNKNOWN`/`EVIDENCE_GAP`/`RUNTIME_BLOCKER`，Worker 不直接 claim Product→Technical `AUTHORITY_GAP`。
+- 需要权限、Technical Authority、Plan、scope、环境或（`NORMAL` 下的）MES transaction / integrity clearance 时返回 typed blocker；`MES_MAINTENANCE` 还必须验证 recovery binding、quarantine、forensic/audit digest/count 与 Brain bounded authorization；遇到 MES writer incident，先读 `tech-spec/contracts.md` §2.0「故障影响」判定本 Task 所需操作；所需写入受阻时向 Brain 返回 typed blocker，安全可独立确认的 continuation 按当前 packet 继续，缺 maintenance seam 时也不得 fallback。遇到 Plan 缺口返回 `PLAN_GAP`，遇到 tech-spec 自身冲突或证据不足返回 `TECHNICAL_UNKNOWN`/`EVIDENCE_GAP`/`RUNTIME_BLOCKER`，Worker 不直接 claim Product→Technical `AUTHORITY_GAP`。
 
 ## Capability skills
 

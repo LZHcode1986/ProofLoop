@@ -33,7 +33,7 @@ currentness basis：
 | `MES_MAINTENANCE` dispatch | current integrity blocker, physical quarantine, exact frozen/forensic/audit tuple, recovery candidate + fresh SPV `PLAN_READY`, Brain bounded authorization, role/packet/scope/Herdr binding | workflow + Execute/Worker/CV/Stage Review Contracts |
 | Result acceptance | role template schema、`actionToken`、Result identity、Stage/Slice/Task/Plan binding、mode-specific digest/binding、scope 与该 Result 的 Git/事实 basis；`NORMAL` durable materialization 由 MES transaction layer 完成，`MES_MAINTENANCE` 只由 Git/Plan/evidence 复核 | Brain + 对应 Result Contract + MES transaction owner |
 | review `RECHECK` | reviewer identity、review target/basis、repair scope、repair diff、required criterion、mode/maintenance binding（如适用）与 read-only 条件 | lifecycle + 对应 Reviewer Skill |
-| `RECOVERY` | 受影响的 durable facts、binding、scope、Git reality、Result/Finding 与当前 peer 能力；`MES_MAINTENANCE` 另须 frozen snapshot exact digest/count、forensic/audit refs 与 quarantine | Brain + 本 Contract |
+| `RECOVERY` | 受影响的 canonical Authority/适用 Plan、可靠接纳成果与 Result/Finding、binding、scope、Git reality 与当前 peer 能力（可信 MES facts 参与追溯）；`MES_MAINTENANCE` 另须 frozen snapshot exact digest/count、forensic/audit refs 与 quarantine | Brain + 本 Contract |
 | Worker continuation | 同一 Slice lane、mode-specific Plan/Authority/Git basis、scope 和上一个 Result/ACK 状态；Task JIT Read Set 由 Brain 按 Execute Flow Contract 每个 Step 投影、Worker 只消费；`MES_MAINTENANCE` 还须 maintenance binding 与 Brain bounded authorization current | Worker Skill + Execute Flow Contract |
 | Planner continuation | 同一语义 Planning basis：Project Stage Map 路径（`delivery/project-stage-map.md`）及当前 Git basis 下的 current Stage entry、Stage / dependency-ready 选择、candidate Plan target / binding、Authority refs、相关 code reality、branch、trust root 和合法 planning write scope | Planning Skill + 本 Contract |
 Planner lifecycle 只能由已经满足 Planning-entry predicate 的 Brain dispatch 启动（predicate = `MES initialized + current PROPOSE_READY`，判定只属于 Brain；Planner 不重复检查该 gate）。Planning-entry 的完整语义与 presence observation 由 `.agents/contracts/brain/mes.md` 与 `.agents/contracts/brain/workflow.md` 持有，本文件只保留该 dispatch prerequisite，不复制其正文。
@@ -50,7 +50,7 @@ User presence is not a lifecycle condition: a user who stops sending messages do
   Agent 保留启动配置，不热切换；
 - finding disposition 验证当前 Authority、Plan、scope 和 code reality；
 - Integration 验证当前 Git/current binding；
-- recovery 重建受影响 durable facts 与 binding；
+- recovery 重建受影响 canonical Authority/适用 Plan、可靠接纳成果与证据及 binding（可信 MES facts 参与追溯）；
 - Plan 或 Map material revision，或 candidate Plan + referenced Map entry + Authority + exact candidate Git tuple 发生任何变化，SPV 对新 tuple 执行 fresh full initial；
 - Worker 每个 Task 的 JIT Read Set 由 Brain 按 Execute Flow Contract 每个 Step 投影，Worker 只消费。
 
@@ -125,9 +125,9 @@ reasonCode: <required for REJECTED or PAUSE>
 每个新 Result attempt 使用新的 `resultId`；同 payload 重放复用原 id，修正后的 retry
 使用新 id。同一 id + 相同 binding/payload 必须幂等返回原 disposition；同一 id +
 不同 payload 返回 `RESULT_INVALID`；stale token 返回 `RESULT_BINDING_MISMATCH`。
-ACK 丢失或 Brain 重启时，`NORMAL` 从 MES 重建等价 ACK；`MES_MAINTENANCE` 从 recovery Plan、Git refs/commits、frozen digest/count 与 forensic/audit 重建，不创建 ack-log、maintenance result store 或第二 result store。
+ACK 丢失或 Brain 重启时，`NORMAL` 先从可靠接纳依据（MES 记录或其他可重读可靠来源）重建等价 ACK，再按需恢复安全 MES projection；`MES_MAINTENANCE` 从 recovery Plan、Git refs/commits、frozen digest/count 与 forensic/audit 重建，不创建 ack-log、maintenance result store 或第二 result store。
 
-每个 Step 由 Brain 按 Execute Flow Contract（`.agents/contracts/brain/execute.md`）选择并投影下一 current Task（selection/projection 完整 procedure 唯一 owner 是 execute.md，稳定 task order / predecessor-output-ready 判定见 execute.md 与 `successor-barrier` 机械 seam）；`NORMAL` predecessor output 来自 MES durable facts，`MES_MAINTENANCE` predecessor evidence 从 Git + Plan/evidence 重建；不得越过未接纳 predecessor。Brain 不在 ACK 中携带下一 Task 指令。
+`ACCEPTED + CONTINUE` 后，下一 Task 的选择 / projection 只按 `execute.md` §2.2；准备消费 predecessor 或复用旧成果时读取 `tech-spec/contracts.md` §§2.0、4.3。本 lifecycle 只处理 ACK 后的 continuation，不在 ACK 中携带 successor 指令。
 
 ## 5. Continuation branches
 
@@ -210,9 +210,9 @@ LOSS_DETECTED → REHYDRATE → BINDING_CHECK → RECOVER | REUSE | FRESH
 ```
 
 `LOSS_DETECTED` 包括 Agent/pane/session 丢失、Brain 重启、Link reply 丢失和 Host
-退出。Brain 只从受影响 role 的 durable facts 重新计算动作：
+退出。Brain 先读取 `tech-spec/contracts.md` §2.0「恢复依据」，仅对受影响 role 按下列 mode-specific 输入重建 basis，再执行 binding check 与 Result revalidation：
 
-- `NORMAL`：MES facts、`delivery/project-stage-map.md`（active Map entry）、Planner candidate Plan（含 `project_stage_map_ref`）或 Execute/CV/Review accepted Plan、Authority、structured Result/Finding 与 Git/worktree reality；`MES_MAINTENANCE` 不读取 normal work/result facts。
+- `NORMAL`：canonical Authority、`delivery/project-stage-map.md`（active Map entry）、Planner candidate Plan（含 `project_stage_map_ref`）或 Execute/CV/Review accepted Plan、可靠接纳成果与结构化 Result/Finding、Git/worktree reality，可信 MES facts 参与追溯；`MES_MAINTENANCE` 不读取 normal work/result facts。
 - `RECOVERY_REBASELINE`：root-bound forensic incident + read-only audit + current recovery Authority + candidate Plan/Map/Git tuple；`MES_MAINTENANCE`：recovery candidate Plan + current Technical Authority + Git candidate/integration evidence + frozen snapshot exact digest/count + forensic/audit refs + Brain bounded authorization；两者不读取或声称 current NORMAL MES work/result，`PLAN_READY` 在 baseline/maintenance evidence closure 前不写 MES。
 
 | 场景 | 合法动作 | 关键条件 |
@@ -222,7 +222,7 @@ LOSS_DETECTED → REHYDRATE → BINDING_CHECK → RECOVER | REUSE | FRESH
 | Reviewer session/Agent 丢失或 trust 不可证明 | fresh Reviewer | 完整独立初审；不恢复历史未接纳推论 |
 | One-shot 缺少有效 Result | fresh one-shot 或 typed blocker | 不把旧状态当完成 |
 | binding/scope/snapshot/target/basis（含 Map basis）改变或缺失 | `fresh` 或对应 recovery | 返回 `LIFECYCLE_CONTINUATION_BLOCKED` 或 `REVIEW_RESET_REQUIRED`；不依赖 hidden session |
-| MES integrity hard-freeze / NORMAL writer unsafe | remain quarantined；Authority closure 后进入 bounded `MES_MAINTENANCE` recovery seam | public status is observation only；no NORMAL PVR/PA/recovery-baseline, no normal dispatch/retry/history surgery；exact frozen digest/count + forensic/audit + Git basis + fresh SPV `PLAN_READY` + bounded authorization required |
+| unsafe shared MES writer integrity incident | 先读 `tech-spec/contracts.md` §2.0「故障影响」判定当前 lifecycle 动作；writer 修复入口读 `mes.md` 的 `mes-maintenance-recovery-boundary` | public status is observation only；按该 boundary 复核 maintenance binding / quarantine / authorization，保留现场，不自动 retry/history surgery |
 
 Recovery 不覆盖用户已有 code、Evidence、projection 或其他 durable artifact；不使用
 checkout、重写、stash 或隐藏 session 清理未知状态。若 Map basis 丢失或无法从 candidate Plan

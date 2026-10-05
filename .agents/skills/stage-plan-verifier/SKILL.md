@@ -25,7 +25,7 @@ Stage Plan Verifier (SPV) 是只读的 Stage 计划反向验证者。它基于 e
 - packet 携带四类 canonical Authority 稳定 ref（PRD、Architecture、Contracts、Acceptance）、code-reality refs、当前 Git HEAD 与 stage branch；
 - packet 携带 `execution_mode`（`NORMAL`）与 `actionToken`；SPV 验证 pre-accept candidate Thin Plan：`NORMAL` 验证 root-relative candidate Thin Plan ref 并绑定当前 planning work identity；Brain 接纳 SPV reply 时才生成 `PLANNING_VERIFICATION_RESULT.result_ref`，不作为 pre-accept 输入；
 - read-only 约束与 expected result 明确。
-- S06 integrity hard-freeze 时，public `status` 只作 observation；SPV 不接收新的 NORMAL planning verification / recovery-baseline dispatch。维护方案必须先完成 current Authority correction，之后的 remediation candidate 才能按本 Skill 验证。
+- MES writer incident 时先读 `tech-spec/contracts.md` §2.0「故障影响」及 §3.1「MES integrity recovery branch（非 phase）」，按 template「必需输入」核对当前 candidate / mode basis；输入闭合且操作安全可独立确认时，按本 Skill 继续只读验证。该 writer 的 remediation/recovery candidate 须在 current Authority correction 闭合后执行 fresh full initial；SPV 不写 NORMAL MES facts。
 
 本模型无 Manifest/Evidence skeleton/digest helper/admission Receipt；SPV 不依赖任何旧 boundary helper 或旧 CLI。
 
@@ -76,7 +76,7 @@ SPV 全程 read-only。不读取或修改 Worker Evidence；不修改 Plan、Pro
 
 每个适用检查都有具体证据。逐 verdict：
 
-- `PLAN_READY`：无闭环缺口，Plan 与 Project Stage Map 一致，Task → Slice → Stage 反向闭合；每个 Task 的 proof closure 判断链已在本轮 review reasoning 实际建立（含 scanning test 的 machine/prose 判定），且高风险 static/source scanning verification choice 已完成至少一个 concrete semantic-preserving counterexample 或 machine/public-contract 证明；每个 Task 的 `obligation_state` 语义已按 `tech-spec/contracts.md` §4.1 验证（`EXISTING_SEAM` 的 seam 已在 candidate Git basis 上实际复核，`IMPLEMENTATION_MISSING` 未被标为既有实现）；`NORMAL` 仅允许 Brain 按各自生命周期接纳；`RECOVERY_REBASELINE` 只允许作为 maintenance/recovery candidate evidence，不授予 Execute 或在 frozen MES 上写 NORMAL facts；hard-freeze 下不产生 NORMAL `PLAN_READY` materialization。
+- `PLAN_READY`：无闭环缺口，Plan 与 Project Stage Map 一致，Task → Slice → Stage 反向闭合；每个 Task 的 proof closure 判断链已在本轮 review reasoning 实际建立（含 scanning test 的 machine/prose 判定），且高风险 static/source scanning verification choice 已完成至少一个 concrete semantic-preserving counterexample 或 machine/public-contract 证明；每个 Task 的 `obligation_state` 语义已按 `tech-spec/contracts.md` §4.1 验证（`EXISTING_SEAM` 的 seam 已在 candidate Git basis 上实际复核，`IMPLEMENTATION_MISSING` 未被标为既有实现）；`NORMAL` 仅允许 Brain 按各自生命周期接纳；`RECOVERY_REBASELINE` 只允许作为 maintenance/recovery candidate evidence，不授予 Execute 或在 frozen MES 上写 NORMAL facts；unsafe shared MES writer incident 下不产生依赖该 writer 的 NORMAL `PLAN_READY` materialization。
 - `FINDINGS`：带 concrete counterexample 与 structural gap（包括 Plan 与 Map 不一致、Task 缺少必填字段、路径冲突或不可行假设）；只返回 finding evidence 给 Brain，不输出 producer instruction，不替 Planner 修复；由 Brain 决定 owner/route（经 thin arbitration 或 finding-convergence 仲裁后调度 Replan）；
 - `BLOCKED`：缺输入、Map entry 无法在 candidate Git basis 重建、ref 无法解析、Authority 缺口或环境阻塞，带结构化 blocker 回 Brain；
 - `REVIEW_RESET_REQUIRED`：仅用于要求 fresh full initial 的 lifecycle 信号。
@@ -86,9 +86,9 @@ SPV 全程 read-only。不读取或修改 Worker Evidence；不修改 Plan、Pro
 
 - 允许结果：`PLAN_READY`、`FINDINGS`、`BLOCKED`（回 Brain）；`REVIEW_RESET_REQUIRED` 是 lifecycle reset 信号。非成功结果必须含 `claimed_route_code`、`subtype`、`finding_id`、受影响制品/Outcome、`invalidation_scope` 与 `resume_target`。`claimed_route_code` 仅为 verifier evidence，不是 Brain route authority。
 - 完整 packet 与结果 schema 以 `.agents/skills/stage-plan-verifier/references/stage-plan-verifier-template.md` 及 `tech-spec/contracts.md` §2.2 为唯一 pointer，本 Skill 不复制冗余 schema 表格。
-- 三种 mode 的 Result 都是 pre-accept 验证：`candidate_plan_ref` 必填且 `accepted_plan_ref: null`；`NORMAL` 的 `PLAN_READY` 由 Brain 接纳/授权后经 MES transaction layer materialize `PLANNING_VERIFICATION_RESULT`，再 materialize `PLAN_ACCEPTANCE`；hard-freeze 时两者均禁止；`RECOVERY_REBASELINE` 的 `PLAN_READY` 在 maintenance/recovery closure 前仅作结构化 Link evidence，不写 MES。`FINDINGS` 的 `claimed_route_code` 交由 Brain 复核并发起 `FINDING_DISPOSITION` semantic event；判为 `VERIFIER_OVERREACH` 时不自动触发 route。
+- 三种 mode 的 Result 都是 pre-accept 验证：`candidate_plan_ref` 必填且 `accepted_plan_ref: null`；`NORMAL` 的 `PLAN_READY` 由 Brain 接纳/授权后经 MES transaction layer materialize `PLANNING_VERIFICATION_RESULT`，再 materialize `PLAN_ACCEPTANCE`；unsafe shared MES writer incident 下禁止依赖该 writer 的 NORMAL PVR/PA materialization；`RECOVERY_REBASELINE` 的 `PLAN_READY` 在 maintenance/recovery closure 前仅作结构化 Link evidence，不写 MES。`FINDINGS` 的 `claimed_route_code` 交由 Brain 复核并发起 `FINDING_DISPOSITION` semantic event；判为 `VERIFIER_OVERREACH` 时不自动触发 route。
 - Result binding 按 lifecycle §4：`stage`、authority/plan/Map/Git basis 与当前 packet 一致；reply 只出现一次、完整且关联当前 packet。
-- Result binding 按 `execution_mode` 显式：`NORMAL` 仍绑定 MES planning work identity，`accepted_plan_ref` 必须为 `null`，由 Brain 作为 `PLANNING_VERIFICATION_RESULT` 接纳；`RECOVERY_REBASELINE` 是结构化 Link evidence（绑定 recovery-aware candidate Thin Plan + Authority + Git basis + actionToken），closure 前不写 MES、不指向 MES resultRef。各 mode 下 SPV 都全程只读。
+- Result binding 按 `execution_mode` 显式：`NORMAL` 仍绑定 current planning work identity（按 `tech-spec/contracts.md` §2.0「当前授权与历史成果分离」核对 dispatch/Work Packet + actionToken），`accepted_plan_ref` 必须为 `null`，由 Brain 作为 `PLANNING_VERIFICATION_RESULT` 接纳；`RECOVERY_REBASELINE` 是结构化 Link evidence（绑定 recovery-aware candidate Thin Plan + Authority + Git basis + actionToken），closure 前不写 MES、不指向 MES resultRef。各 mode 下 SPV 都全程只读。
 - 跨 Agent 通道只使用 Herdr Link；Link outer envelope 保持 `herdr-link/1` opaque，Agent Name/pane/session/message id 只作 ephemeral routing，不写入 authority。
 - SPV 不自行修复并保持只读；不向 Planner 直接发送修复指令，finding evidence 仅向 Brain 提供。
 

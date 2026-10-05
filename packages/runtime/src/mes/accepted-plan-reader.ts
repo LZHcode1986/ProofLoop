@@ -45,12 +45,66 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import * as path from 'node:path';
-import { buildAcceptedPlanTaskGraph, type AcceptedPlanTaskGraph } from '../execute/plan-task-graph';
+import { buildAcceptedPlanTaskGraph, isAcceptedPlanTaskGraph, type AcceptedPlanTaskGraph, type PlanTaskObligationState } from '../execute/plan-task-graph';
 import { materializeFail } from './materialization-error';
 import { isCanonicalRootRelativeRef } from './binding';
 import { MES_SLICE_ID_RE, MES_TASK_ID_RE } from './types';
 
 const GIT_MAX_BLOB_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Provenance recorded by THIS bounded reader after it has read the EXACT
+ * accepted Plan blob at the accepted generation's Git basis and verified
+ * `SHA-256(blob bytes) == plan_digest`.
+ *
+ * The registry and the sealer are MODULE-PRIVATE: no other module can mint
+ * reader provenance, and the public index re-exports neither. Only
+ * `readAcceptedPlanExecutionGraph` (the actual accepted-reader seam) can seal a
+ * capability. This is deliberately NOT part of the frozen graph shapes: the
+ * public `buildAcceptedPlanTaskGraph` surface mints a pure task/dependency graph
+ * and never proves the exact accepted Plan blob (contracts.md §4.1.1 / §4.3 /
+ * §5.1, FM C3).
+ */
+interface AcceptedPlanReaderProvenance {
+  readonly accepted_plan_ref: string;
+  readonly accepted_plan_digest: string;
+  /** Exact accepted-generation Git basis head the blob was read from. */
+  readonly git_basis_head: string;
+}
+
+const readerGraphProvenance = new WeakMap<object, AcceptedPlanReaderProvenance>();
+
+function sealAcceptedPlanReaderGraph(
+  graph: AcceptedPlanTaskGraph,
+  provenance: AcceptedPlanReaderProvenance,
+): AcceptedPlanTaskGraph {
+  if (!isAcceptedPlanTaskGraph(graph)) {
+    materializeFail('invalid-derived-fact', 'accepted-Plan reader provenance can only be sealed on a builder-minted graph — no-write');
+  }
+  if (
+    provenance.accepted_plan_ref !== graph.accepted_plan_ref ||
+    provenance.accepted_plan_digest !== graph.accepted_plan_digest ||
+    !/^[0-9a-f]{40}$/.test(provenance.git_basis_head)
+  ) {
+    materializeFail('invalid-derived-fact', 'accepted-Plan reader provenance does not match the sealed graph ref / digest / Git basis — no-write');
+  }
+  readerGraphProvenance.set(graph, Object.freeze({
+    accepted_plan_ref: provenance.accepted_plan_ref,
+    accepted_plan_digest: provenance.accepted_plan_digest,
+    git_basis_head: provenance.git_basis_head,
+  }));
+  return graph;
+}
+
+/**
+ * Whether a value is a graph the bounded reader minted from the EXACT accepted
+ * Plan blob (reader provenance). Exported for the Execute-to-Review readiness
+ * seam; the SEALER stays module-private, so no other module — and no public
+ * builder graph — can manufacture this provenance.
+ */
+export function hasAcceptedPlanReaderProvenance(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && readerGraphProvenance.has(value);
+}
 
 /** Parseable execution-graph facts normalized from one accepted Plan blob. */
 interface ExecGraphSlice {
@@ -61,10 +115,130 @@ interface ExecGraphTask {
   readonly task: string;
   readonly dependencies: readonly string[];
   readonly blocked_by?: readonly string[];
+  readonly obligation_state: PlanTaskObligationState;
+  readonly verification_refs: readonly string[];
 }
 
 /** The closed per-marker vocabulary is what the reader understands; see module doc. */
 const EXECUTION_SEMANTIC_KEY_RE = /depend|block|order|parallel|sequen|successor|edge|graph|run/i;
+
+/** Closed Task-level obligation state set (contracts.md §4.1 / §4.1.1). */
+const PLAN_TASK_OBLIGATION_STATES: readonly PlanTaskObligationState[] = ['IMPLEMENTATION_MISSING', 'EXISTING_SEAM'];
+
+/**
+ * Close one Task-level obligation_state value: present values must be exactly one
+ * of the two supported states; absent defaults to IMPLEMENTATION_MISSING.
+ */
+function validateObligationState(value: string, acceptedPlanRef: string): PlanTaskObligationState {
+  if ((PLAN_TASK_OBLIGATION_STATES as readonly string[]).includes(value)) {
+    return value as PlanTaskObligationState;
+  }
+  materializeFail(
+    'invalid-derived-fact',
+    `accepted Plan obligation_state ${JSON.stringify(value)} is not the closed IMPLEMENTATION_MISSING | EXISTING_SEAM value (${acceptedPlanRef}) — no-write`
+  );
+}
+
+/**
+ * Every retained seam ref must be a canonical root-bound ref (contracts.md
+ * §4.1.1): root-relative path + optional section, never absolute / `..` / empty.
+ */
+function validateVerificationRefs(refs: readonly string[], acceptedPlanRef: string): void {
+  for (const ref of refs) {
+    if (!isCanonicalRootRelativeRef(ref)) {
+      materializeFail(
+        'invalid-derived-fact',
+        `accepted Plan verification_refs entry ${JSON.stringify(ref)} is not a canonical root-bound ref (${acceptedPlanRef}) — no-write`
+      );
+    }
+  }
+}
+
+/**
+ * Strip ONE surrounding Markdown code-span pair (`` `X` `` → `X`) and trim. The
+ * retained legacy grammar quotes a closed enum value (`- `obligation_state`：`EXISTING_SEAM``)
+ * and seam refs as inline code; the machine value is the span content, never the
+ * backticks (contracts.md §4.1.1). An unquoted value is returned trimmed as-is.
+ */
+function stripCodeSpan(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Collect the machine seam refs of ONE retained-legacy `verification_refs` block
+ * item (contracts.md §4.1.1). A block entry carries its root-bound seam ref(s)
+ * as Markdown code spans and its human-readable expected-result annotation as
+ * parenthesised prose; only code spans OUTSIDE the parenthetical annotation are
+ * seam refs, so an oracle / prose code span quoted inside the annotation is
+ * never misread as a seam. A supplementary labelled entry
+ * (`相关回归（只跑不写）：`a`、`b``) contributes every root-bound span it lists,
+ * so a real supplemental seam is never silently dropped.
+ */
+function extractLegacyVerificationItemRefs(item: string, acceptedPlanRef: string): string[] {
+  const refs: string[] = [];
+  let parenDepth = 0;
+  let cursor = 0;
+  while (cursor < item.length) {
+    const ch = item[cursor];
+    if (ch === '（' || ch === '(') {
+      parenDepth += 1;
+      cursor += 1;
+      continue;
+    }
+    if (ch === '）' || ch === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      cursor += 1;
+      continue;
+    }
+    if (ch === '`' && parenDepth === 0) {
+      const end = item.indexOf('`', cursor + 1);
+      if (end === -1) {
+        materializeFail(
+          'invalid-derived-fact',
+          `accepted Plan legacy verification_refs item carries an unterminated Markdown code span (${acceptedPlanRef}) — no-write`,
+        );
+      }
+      refs.push(item.slice(cursor + 1, end).trim());
+      cursor = end + 1;
+      continue;
+    }
+    cursor += 1;
+  }
+  return refs;
+}
+
+/**
+ * Close one parsed Task: unknown obligation state / non-root-bound refs / a
+ * seamless EXISTING_SEAM are all typed no-write (never silently downgraded).
+ */
+function finalizeTask(
+  task: { task: string; dependencies: string[]; blocked_by?: string[]; obligation_state?: string; verification_refs?: string[] },
+  acceptedPlanRef: string,
+): ExecGraphTask {
+  const obligationState =
+    task.obligation_state === undefined
+      ? 'IMPLEMENTATION_MISSING'
+      : validateObligationState(task.obligation_state, acceptedPlanRef);
+  const refs = task.verification_refs ?? [];
+  validateVerificationRefs(refs, acceptedPlanRef);
+  if (obligationState === 'EXISTING_SEAM' && refs.length === 0) {
+    materializeFail(
+      'invalid-derived-fact',
+      `accepted Plan EXISTING_SEAM task ${JSON.stringify(task.task)} carries no machine-verifiable verification_refs seam (${acceptedPlanRef}) — no-write`
+    );
+  }
+  return {
+    task: task.task,
+    dependencies: task.dependencies,
+    ...(task.blocked_by !== undefined ? { blocked_by: task.blocked_by } : {}),
+    obligation_state: obligationState,
+    verification_refs: refs,
+  };
+}
 
 /**
  * One legacy Markdown structural-heading classification shared by grammar
@@ -154,15 +328,27 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
   const lines = block.split('\n');
   const slices: ExecGraphSlice[] = [];
   let currentSlice: ExecGraphSlice | null = null;
-  let sliceTasks: { task: string; dependencies: string[]; blocked_by?: string[] }[] = [];
-  let currentTask: { task: string; dependencies: string[]; blocked_by?: string[] } | null = null;
+  let sliceTasks: ExecGraphTask[] = [];
+  let currentTask: {
+    task: string;
+    dependencies: string[];
+    blocked_by?: string[];
+    obligation_state?: string;
+    verification_refs?: string[];
+  } | null = null;
   let expectingTaskDepBlock = false;
   let expectingTaskBlockedBlock = false;
+  let expectingTaskVerificationBlock = false;
   let seenSlicesKey = false;
+
+  // Task-owned vs Slice-owned execution-semantic keys: an execution-semantic
+  // field at the wrong structural level is a typed no-write (never dropped).
+  const TASK_EXEC_KEYS = new Set(['dependencies', 'blocked_by', 'obligation_state', 'verification_refs']);
+  const SLICE_EXEC_KEYS = new Set(['depends_on']);
 
   const pushTask = (): void => {
     if (currentTask !== null) {
-      sliceTasks.push(currentTask);
+      sliceTasks.push(finalizeTask(currentTask, acceptedPlanRef));
       currentTask = null;
     }
   };
@@ -180,24 +366,18 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
     const trimmed = line.trim();
     if (trimmed.length === 0) continue;
 
-    // R2-B / G6 fail-closed: an execution-semantic key this grammar does not
-    // understand fails at EVERY grammar level (top / slice / task) — never
-    // silently dropped at the Slice level. The closed per-level known set:
-    //   - top level: no execution keys (slices: is the structural marker)
-    //   - slice level: depends_on (real framework plans carry it)
-    //   - task level: dependencies / blocked_by
     const execKeyLine = /^([A-Za-z0-9_]+):/.exec(trimmed);
-    if (execKeyLine && EXECUTION_SEMANTIC_KEY_RE.test(execKeyLine[1])) {
+    const execKey = execKeyLine?.[1];
+    if (
+      execKey !== undefined &&
+      (EXECUTION_SEMANTIC_KEY_RE.test(execKey) || TASK_EXEC_KEYS.has(execKey) || SLICE_EXEC_KEYS.has(execKey))
+    ) {
       const knownExecKeys =
-        currentTask !== null
-          ? new Set(['dependencies', 'blocked_by'])
-          : currentSlice !== null
-            ? new Set(['depends_on'])
-            : new Set<string>();
-      if (!knownExecKeys.has(execKeyLine[1])) {
+        currentTask !== null ? TASK_EXEC_KEYS : currentSlice !== null ? SLICE_EXEC_KEYS : new Set<string>();
+      if (!knownExecKeys.has(execKey)) {
         materializeFail(
           'invalid-derived-fact',
-          `accepted Plan execution graph carries execution-semantic field ${JSON.stringify(execKeyLine[1])} that the framework grammar does not understand at this level (${acceptedPlanRef}) — no-write`,
+          `accepted Plan execution graph carries execution-semantic field ${JSON.stringify(execKey)} that the framework grammar does not understand at this level (${acceptedPlanRef}) — no-write`
         );
       }
     }
@@ -210,8 +390,6 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
         currentSlice = null;
         continue;
       }
-      // any other top-level YAML key (stage, project_stage_map_ref, ...) is
-      // planning metadata, never execution-graph facts — skip it.
       continue;
     }
 
@@ -225,6 +403,7 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       currentTask = null;
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
+      expectingTaskVerificationBlock = false;
       continue;
     }
     if (currentSlice === null) continue;
@@ -242,26 +421,58 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       currentTask = { task: match[1], dependencies: [], blocked_by: [] };
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
+      expectingTaskVerificationBlock = false;
       continue;
     }
     if (currentTask === null) continue;
 
-    // Task-level list markers.
+    // Task-level obligation classification (scalar; duplicate fails closed).
+    const obligationMatch = /^obligation_state:\s*(.*)$/.exec(trimmed);
+    if (obligationMatch && indent >= 6) {
+      if (currentTask.obligation_state !== undefined) {
+        materializeFail(
+          'invalid-derived-fact',
+          `accepted Plan task ${JSON.stringify(currentTask.task)} declares obligation_state more than once (${acceptedPlanRef}) — no-write`
+        );
+      }
+      currentTask.obligation_state = validateObligationState(obligationMatch[1].trim(), acceptedPlanRef);
+      continue;
+    }
+
     if (/^dependencies:\s*$/.test(trimmed) && indent >= 6) {
       expectingTaskDepBlock = true;
       expectingTaskBlockedBlock = false;
+      expectingTaskVerificationBlock = false;
       currentTask.dependencies = [];
       continue;
     }
     if (/^blocked_by:\s*$/.test(trimmed) && indent >= 6) {
       expectingTaskBlockedBlock = true;
       expectingTaskDepBlock = false;
+      expectingTaskVerificationBlock = false;
       currentTask.blocked_by = [];
       continue;
     }
-    if (expectingTaskDepBlock || expectingTaskBlockedBlock) {
+    if (/^verification_refs:\s*$/.test(trimmed) && indent >= 6) {
+      if (currentTask.verification_refs !== undefined) {
+        materializeFail(
+          'invalid-derived-fact',
+          `accepted Plan task ${JSON.stringify(currentTask.task)} declares verification_refs more than once (${acceptedPlanRef}) — no-write`
+        );
+      }
+      expectingTaskVerificationBlock = true;
+      expectingTaskDepBlock = false;
+      expectingTaskBlockedBlock = false;
+      currentTask.verification_refs = [];
+      continue;
+    }
+    if (expectingTaskDepBlock || expectingTaskBlockedBlock || expectingTaskVerificationBlock) {
       if (/^- /.test(trimmed) && indent >= 8) {
         const item = trimmed.slice(2).trim();
+        if (expectingTaskVerificationBlock) {
+          currentTask.verification_refs!.push(item);
+          continue;
+        }
         if (!MES_TASK_ID_RE.test(item)) {
           materializeFail('invalid-derived-fact', `accepted Plan dependency/blocked_by item ${JSON.stringify(item)} is not a canonical task id (${acceptedPlanRef})`);
         }
@@ -269,35 +480,40 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
         else currentTask.blocked_by!.push(item);
         continue;
       }
-      // A non-list line ending the block list.
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
+      expectingTaskVerificationBlock = false;
     }
 
-    // Inline `key: [...]` on the SAME line (execution-graph keys only).
-    const inlineKey = /^(dependencies|blocked_by):\s*(.*)$/.exec(trimmed);
+    const inlineKey = /^(dependencies|blocked_by|verification_refs):\s*(.*)$/.exec(trimmed);
     if (inlineKey && indent >= 6) {
       const key = inlineKey[1];
       const items = parseInlineArray(inlineKey[2]);
       if (items === undefined) {
         materializeFail('invalid-derived-fact', `accepted Plan ${key} must be an inline array or a block list (${acceptedPlanRef})`);
       }
-      for (const item of items) {
-        if (!MES_TASK_ID_RE.test(item)) {
-          materializeFail('invalid-derived-fact', `accepted Plan ${key} item ${JSON.stringify(item)} is not a canonical task id (${acceptedPlanRef})`);
+      if (key === 'verification_refs') {
+        if (currentTask.verification_refs !== undefined) {
+          materializeFail(
+            'invalid-derived-fact',
+            `accepted Plan task ${JSON.stringify(currentTask.task)} declares verification_refs more than once (${acceptedPlanRef}) — no-write`
+          );
         }
+        currentTask.verification_refs = items;
+      } else {
+        for (const item of items) {
+          if (!MES_TASK_ID_RE.test(item)) {
+            materializeFail('invalid-derived-fact', `accepted Plan ${key} item ${JSON.stringify(item)} is not a canonical task id (${acceptedPlanRef})`);
+          }
+        }
+        if (key === 'dependencies') currentTask.dependencies = items;
+        else currentTask.blocked_by = items;
       }
-      if (key === 'dependencies') currentTask.dependencies = items;
-      else currentTask.blocked_by = items;
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
+      expectingTaskVerificationBlock = false;
       continue;
     }
-
-    // (the per-level closed-set guard at the loop head already fails closed
-    // on any execution-semantic key this grammar does not understand at any
-    // level — top / slice / task; every other field here is planning content
-    // and is intentionally ignored).
   }
 
   pushSlice();
@@ -314,12 +530,21 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
 function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecGraphSlice[] {
   const slices: ExecGraphSlice[] = [];
   let currentSlice: string | null = null;
-  let currentTask: { task: string; dependencies: string[] } | null = null;
-  let pendingTasks: { task: string; dependencies: string[] }[] = [];
+  let currentTask: {
+    task: string;
+    dependencies: string[];
+    obligation_state?: string;
+    verification_refs?: string[];
+  } | null = null;
+  let pendingTasks: ExecGraphTask[] = [];
+
+  // Indentation of the Task-level `verification_refs` field that opened an
+  // indented bullet block, or null when no such block is open (contracts.md §4.1.1).
+  let verificationBlockIndent: number | null = null;
 
   const pushTask = (): void => {
     if (currentTask !== null) {
-      pendingTasks.push(currentTask);
+      pendingTasks.push(finalizeTask(currentTask, acceptedPlanRef));
       currentTask = null;
     }
   };
@@ -332,8 +557,39 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
   };
 
   for (const raw of text.split('\n')) {
+    const indent = raw.match(/^\s*/)?.[0].length ?? 0;
     const line = raw.trim();
     if (line.length === 0) continue;
+
+    // Retained legacy `verification_refs` indented bullet block (contracts.md
+    // §4.1.1): while one is open, every bullet indented deeper than the field
+    // that opened it is a seam entry of THAT Task. The block closes at the first
+    // line at/above the field indentation, so it can never leak across a Task or
+    // Slice boundary; an execution-semantic field smuggled into the block is a
+    // typed no-write rather than a seam.
+    if (
+      verificationBlockIndent !== null &&
+      currentTask !== null &&
+      indent > verificationBlockIndent &&
+      /^[-*]\s+/.test(line)
+    ) {
+      const item = line.replace(/^[-*]\s+/, '').trim();
+      const blockExec = /^`?([A-Za-z0-9_]+)`?\s*[：:]/.exec(item);
+      if (
+        blockExec &&
+        (EXECUTION_SEMANTIC_KEY_RE.test(blockExec[1]) ||
+          blockExec[1] === 'obligation_state' ||
+          blockExec[1] === 'verification_refs')
+      ) {
+        materializeFail(
+          'invalid-derived-fact',
+          `accepted Plan legacy verification_refs block carries execution-semantic field ${JSON.stringify(blockExec[1])} that would pollute the Task/Slice scope (${acceptedPlanRef}) — no-write`,
+        );
+      }
+      currentTask.verification_refs!.push(...extractLegacyVerificationItemRefs(item, acceptedPlanRef));
+      continue;
+    }
+    verificationBlockIndent = null;
 
     const heading = classifyLegacyHeading(line);
     //
@@ -382,12 +638,17 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
     // R2-B / G6 fail-closed: between a Slice heading and its first Task
     // heading, an execution-semantic field this legacy grammar does not
     // understand at the Slice level is a typed no-write — never silently
-    // dropped. depends_on belongs ONLY to the task level in this grammar, so
-    // any execution-semantic bullet here fails closed (Slice scope,
-    // currentTask === null).
+    // dropped. depends_on / obligation_state / verification_refs belong ONLY
+    // to the task level in this grammar, so any execution-semantic bullet here
+    // fails closed (Slice scope, currentTask === null).
     if (currentSlice !== null && currentTask === null) {
       const sliceExec = /^[-*]\s+`?([A-Za-z0-9_]+)`?\s*[：:]/.exec(line);
-      if (sliceExec && EXECUTION_SEMANTIC_KEY_RE.test(sliceExec[1])) {
+      if (
+        sliceExec &&
+        (EXECUTION_SEMANTIC_KEY_RE.test(sliceExec[1]) ||
+          sliceExec[1] === 'obligation_state' ||
+          sliceExec[1] === 'verification_refs')
+      ) {
         materializeFail(
           'invalid-derived-fact',
           `accepted Plan legacy grammar carries execution-semantic field ${JSON.stringify(sliceExec[1])} at the Slice level it does not understand (${acceptedPlanRef}) — no-write`,
@@ -411,6 +672,48 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
         }
       }
       currentTask.dependencies = items;
+      continue;
+    }
+
+    // Task-level obligation classification (closed value; duplicate fails closed).
+    const obligationField = /^[-*]\s+`?obligation_state`?\s*[：:]\s*(.*)$/.exec(line);
+    if (obligationField) {
+      if (currentTask.obligation_state !== undefined) {
+        materializeFail(
+          'invalid-derived-fact',
+          `accepted Plan legacy task ${JSON.stringify(currentTask.task)} declares obligation_state more than once (${acceptedPlanRef}) — no-write`,
+        );
+      }
+      currentTask.obligation_state = validateObligationState(stripCodeSpan(obligationField[1]), acceptedPlanRef);
+      continue;
+    }
+
+    // Task-level machine-verifiable seam refs (root-bound; validated at close).
+    const verificationField = /^[-*]\s+`?verification_refs`?\s*[：:]\s*(.*)$/.exec(line);
+    if (verificationField) {
+      if (currentTask.verification_refs !== undefined) {
+        materializeFail(
+          'invalid-derived-fact',
+          `accepted Plan legacy task ${JSON.stringify(currentTask.task)} declares verification_refs more than once (${acceptedPlanRef}) — no-write`,
+        );
+      }
+      const value = verificationField[1].trim();
+      if (value.length === 0) {
+        // Retained legacy indented bullet block (contracts.md §4.1.1): the field
+        // owns a deeper-indented list of seam entries, collected below until the
+        // indentation returns to the Task level.
+        currentTask.verification_refs = [];
+        verificationBlockIndent = indent;
+        continue;
+      }
+      if (value === '—' || value === '-') {
+        currentTask.verification_refs = [];
+        continue;
+      }
+      currentTask.verification_refs = value
+        .split(/[、，,;\s]+/)
+        .map((item) => stripCodeSpan(item))
+        .filter((item) => item.length > 0);
       continue;
     }
 
@@ -564,6 +867,8 @@ export function readAcceptedPlanExecutionGraph(input: AcceptedPlanGraphReadInput
         const obj: Record<string, unknown> = {
           task: task.task,
           dependencies: [...task.dependencies],
+          obligation_state: task.obligation_state,
+          verification_refs: [...task.verification_refs],
         };
         if (task.blocked_by !== undefined) obj.blocked_by = [...task.blocked_by];
         return obj;
@@ -573,7 +878,16 @@ export function readAcceptedPlanExecutionGraph(input: AcceptedPlanGraphReadInput
 
   try {
     // Same-process mint: the WeakSet brand stays valid for the transaction.
-    return buildAcceptedPlanTaskGraph(planObject, acceptedPlanRef, expectedPlanDigest);
+    // Seal the reader's EXACT-blob provenance: only this bounded reader has read
+    // the accepted generation's blob and verified SHA-256(blob) == plan_digest,
+    // so only a graph sealed here (never a public-builder graph) proves the
+    // accepted-reader provenance the Execute-to-Review seam consumes (FM C3).
+    const graph = buildAcceptedPlanTaskGraph(planObject, acceptedPlanRef, expectedPlanDigest);
+    return sealAcceptedPlanReaderGraph(graph, {
+      accepted_plan_ref: acceptedPlanRef,
+      accepted_plan_digest: expectedPlanDigest,
+      git_basis_head: gitBasisHead,
+    });
   } catch (error) {
     materializeFail(
       'invalid-derived-fact',

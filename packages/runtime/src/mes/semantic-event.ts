@@ -110,13 +110,68 @@ export const MES_SEMANTIC_EVENT_BINDING_KEYS: readonly string[] = [
   'execution_mode',
   'authority_refs',
   'git_basis',
+  'authorized_execution_basis',
 ];
+
+/**
+ * Brain-confirmed authorized execution basis (tech-spec/contracts.md §5.3 /
+ * E2E-19): the accepted Plan text basis A is used ONLY to read and verify the
+ * exact accepted Plan blob; the execution basis is the code baseline the Brain
+ * explicitly confirms carries the required, already-accepted dependency
+ * outputs. It is never defaulted to the repository's latest HEAD.
+ *
+ * `dependency_output_refs` cites the re-readable reliable acceptance records
+ * the Brain relies on (an accepted producer `TASK_COMPLETE` / durable `result`
+ * ref, or an accepted `EXISTING_SEAM` verification basis). The set is SEPARATE
+ * from the Slice's real required dependency set: it may be EMPTY when that set
+ * is empty (a root Slice with no dependencies needs no output citations — the
+ * explicit authorization + the actual checked-out basis carry the proof); when
+ * citations ARE present, the Runtime verifies each is re-readable and reliable.
+ * The Runtime CLOSES the lane's REAL required basis dependency set (the
+ * accepted-Plan cross-Slice edges PLUS the same-Slice EXISTING_SEAM edges of
+ * its IMPLEMENTATION_MISSING Tasks) through the same owner at lane.start — for
+ * BOTH the normal A == B path and an explicit A ≠ B authorization (A == B
+ * needs no extra authorization object but never proves the required
+ * dependencies are available) — an empty required set is legal, only
+ * same-Slice IMPLEMENTATION_MISSING future outputs are never lane-start
+ * prerequisites, and caller citations never substitute for the required set.
+ * The successor barrier still enforces every real dependency edge of the
+ * accepted Plan at `execute.task.start`. WHICH outputs satisfy the Slice stays
+ * the Brain's business judgement (§2.0); an unavailable citation is a
+ * typed no-write, and unrelated citations never replace required dependencies.
+ */
+export interface MesAuthorizedExecutionBasis {
+  readonly head: string;
+  readonly dependency_output_refs: readonly string[];
+  /**
+   * (Framework Maintenance C2 ①) Optional RAW reliable-impact facts for an older
+   * accepted-Plan generation among the cited dependency outputs
+   * (`ClassifySliceProofImpactInput`). The lane re-closes them against its own
+   * current binding and delegates the carry/invalidate decision to the ONE
+   * impact owner — never a caller carry-list / boolean / reuse credential.
+   */
+  readonly replan_impact?: unknown;
+}
 
 /** The event-level execution binding: NORMAL only (MES_MAINTENANCE never writes MES). */
 export interface MesSemanticEventBinding {
   readonly execution_mode: 'NORMAL';
   readonly authority_refs: readonly string[];
   readonly git_basis?: MesGitBasis;
+  /**
+   * Explicit Brain-confirmed execution basis. REQUIRED when the mechanical lane
+   * `git_basis.head` differs from the accepted Plan text basis A; then it must
+   * name that exact head and cite its re-readable accepted dependency outputs
+   * (the citation set may be empty when the Slice's required dependency set is
+   * empty — authorization and the real dependency set are separate).
+   * Omitted when the execution basis IS the Plan text basis (`git_basis.head`
+   * equals A) — the accepted generation already authorizes that head. Whether
+   * or not an explicit authorization is present, the lane's REAL required
+   * basis dependency set is closed through the ONE dependency-satisfaction
+   * owner at lane.start: A == B needs no extra authorization object, but it
+   * never proves the required dependencies are available.
+   */
+  readonly authorized_execution_basis?: MesAuthorizedExecutionBasis;
 }
 
 /**

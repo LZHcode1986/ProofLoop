@@ -168,8 +168,12 @@ export {
 export {
   SuccessorBarrierError,
   selectNextReadyTask,
+  isDependencySatisfiedInConsumerBasis,
   type SliceTaskOrderEntry,
   type SuccessorBarrierInput,
+  type SuccessorBarrierBindingInput,
+  type PlanTaskObligationInput,
+  type DependencyAvailabilityInput,
 } from './execute/successor-barrier';
 export {
   WORK_PACKET_EXECUTION_MODES,
@@ -198,6 +202,8 @@ export {
   type PlanGraphEdgeKind,
   type PlanGraphEdge,
   type AcceptedPlanTaskGraph,
+  type PlanTaskObligationState,
+  type PlanTaskObligation,
 } from './execute/plan-task-graph';
 export {
   LANE_MILESTONES,
@@ -301,6 +307,17 @@ export {
 // (see mes/index.ts) — the seam is importable without bypassing the
 // fail-closed validators and adds no CLI domain.
 export * from './mes';
+// Bounded accepted-Plan execution-graph reader (tech-spec/contracts.md §4.1.1):
+// the ONLY seam that reconstructs the accepted-Plan task/dependency graph from
+// the EXACT accepted generation blob (`git show <git_basis.head>:<ref>` with
+// `SHA-256(blob) == plan_digest`) and seals the accepted-reader provenance the
+// Execute-to-Review readiness seam requires. The public builder
+// `buildAcceptedPlanTaskGraph` stays available for pure task/dependency
+// construction but proves no accepted-reader provenance (FM C3).
+export {
+  readAcceptedPlanExecutionGraph,
+  type AcceptedPlanGraphReadInput,
+} from './mes/accepted-plan-reader';
 // Public proofloop CLI seam base (surviving mechanical dispatcher) and the
 // mechanical Git boundary adapter.
 export { proofloopCli, runStatusDomain } from './cli/proofloop';

@@ -3,7 +3,7 @@
 `PROJECT_READY` 是绑定自身 planned Stage set 与 delivery/planning basis 的 durable delivery history；它关闭当前 cycle，但不把仓库置于永久终态。后续 cycle 的 facts 可以共存，current workflow state 由 Brain 按新 Routing Boundary 与当前 facts 判断。
 MES（内部执行管理层）是 ProofLoop 唯一 operational execution state / record / traceability 事实源。MES operational transaction layer 是唯一 normal durable state mutator：它读取 current root-bound state、校验 semantic event、materialize facts/relations、保留无关历史、闭合 binding/relation、幂等并 atomic persist；`MesSnapshotStore` 只是内部 persistence primitive。MES 不做 Product/Technical reasoning，不复制 canonical Authority 或 Role Skill 正文，不生成 next action，不代替 Brain route/dispatch，也不充当新的 Gate / Receipt 系统。Project Stage Map（`delivery/project-stage-map.md`）是 Git-tracked execution-owned planning artifact，由 Planner 拥有；MES 只持有 Stage operational facts，不维护 Stage graph，不生成 next action 或 Stage selection 决策。Brain/Host 是 semantic event initiator / authorization owner，不组装完整 snapshot；Skill 决定方法；canonical sources / Result / Finding / Git 决定什么是真的。
 
-- S06 integrity incident 时，Brain 必须把 hard-freeze 作为高优先级 recovery/integrity blocker：public `status` 的 `EXECUTE` projection 仅 observation，不能授权 dispatch；`.proofloop/mes` directory quarantine 后，所有 NORMAL operational writes 禁止，直到 Authority-defined maintenance/recovery seam 与后续 controlled recovery 闭合。
+- MES writer / snapshot integrity incident 时，Brain 先读取 `tech-spec/contracts.md` §2.0「故障影响」判定操作范围。被冻结 store 的 NORMAL operational writes 保持禁止，按本文件 `mes-maintenance-recovery-boundary` 闭合维护 / controlled recovery；public `status` 的 `EXECUTE` projection 仅 observation，不授权 dispatch。
 ## MES 事实类别
 
 ```text
@@ -35,9 +35,10 @@ A legal recovery baseline is one atomic `recovery_baseline` semantic transaction
 
 The controlled recovery transaction is idempotent and fail-closed. Stale source, invalid/ambiguous refs, conflicting epoch, unknown fields or relation ambiguity is no-write. It is the only supported way to leave `MES_RECOVERY_REQUIRED`, but it is not available until maintenance/recovery implementation, exact regressions, independent verification/review and fresh candidate/SPV close; no stash/reset/checkout/rollback, hidden-session reconstruction, silent snapshot replacement or `PRE_MES_BOOTSTRAP` fallback is allowed. After the transaction, immediately re-quarantine, fresh rehydrate/audit/restart, then Brain chooses the affected Stage/cycle `resume`, `replan` or `restart`; changed Authority/Plan/Map/Git basis requires fresh Planner/SPV.
 
-**Affected Stage/cycle continuation（语义与 no-write 条件以 `tech-spec/contracts.md` §2.2.4a 为准）：** `resume` 沿用 current generation，不写任何 planning fact；`replan`（Authority/Plan/Map/Git tuple 变化）依次经过 fresh Planner、candidate Git boundary 与 fresh full initial SPV，再由 transaction layer 在同一 `delivery_cycle_id` 内追加一代；`restart`（Planning tuple 未变）不新增代，受影响的 Slice 换 fresh Work identity 重开 lane，上一 attempt 的 facts 只作历史、不足以支撑新 attempt 的 completion/Integration/Review；Planning tuple 同时变化时先 `replan`。三者都不产生新 cycle ID、不改写或回填历史 facts；歧义 fail closed。current code reality 已满足的 obligation 以 `EXISTING_SEAM` 表达（§4.1），不用伪造 Work/Task/Result/Git facts 的方式重建历史。
+**Affected Stage/cycle continuation（语义与 no-write 条件以 `tech-spec/contracts.md` §2.2.4a 为准）：** `resume` 沿用 current generation，不写任何 planning fact；`replan`（Authority/Plan/Map/Git tuple 变化）依次经过 fresh Planner、candidate Git boundary 与 fresh full initial SPV，再由 transaction layer 在同一 `delivery_cycle_id` 内追加一代；`restart`（Planning tuple 未变）不新增代，受影响的 Slice 换 fresh Work identity 重开 lane，保留上一 attempt 的 immutable facts；消费旧成果时读取 `tech-spec/contracts.md` §2.0「历史有效性 / 影响依据」，不回填新 attempt 的历史；Planning tuple 同时变化时先 `replan`。三者都不产生新 cycle ID、不改写或回填历史 facts；歧义 fail closed。current code reality 已满足的 obligation 以 `EXISTING_SEAM` 表达（§4.1），不用伪造 Work/Task/Result/Git facts 的方式重建历史。
 
 ## 写入原则
+成果有效性、故障影响、恢复依据与记录缺口先读取 `tech-spec/contracts.md#/entities/outcome-recording-and-reuse`（§2.0）；Task 接纳 / dependency satisfaction 读取 §4.3。MES 写入侧只保存负责角色已作出的接纳结论与依据，不二次判断业务要求；fact binding、relation、幂等与 atomic persist 按下列 transaction boundary 校验。
 
 任何 MES durable fact 至少能回答：
 
@@ -72,7 +73,7 @@ Plan binding 经 accepted / candidate Plan 的 `project_stage_map_ref` + `git_ba
 
 <!-- proofloop:entity id="mes-maintenance-recovery-boundary" kind="seam" -->
 ### Maintenance/recovery implementation boundary
-- S06 hard-freeze 时，Runtime remediation 不得使用 unsafe NORMAL writer，不写 NORMAL PVR/PA/recovery baseline，不 revival `PRE_MES_BOOTSTRAP`，不造 fake facts，不建第二 MES/shadow store/controller。
+- writer / snapshot integrity incident 先按 `tech-spec/contracts.md` §2.0「故障影响」判定；进入维护实现时，Runtime remediation 不得使用 unsafe NORMAL writer，不写 NORMAL PVR/PA/recovery baseline，不 revival `PRE_MES_BOOTSTRAP`，不造 fake facts，不建第二 MES/shadow store/controller。
 - entry basis 是 current Authority、exact Git branch/HEAD/worktree、root-bound forensic/audit refs、frozen MES SHA/count 与 Brain bounded authorization；具体 `MES_MAINTENANCE` packet/result/ACK/CV/Review 与 Git lifecycle semantics 由 `tech-spec/contracts.md`、`.agents/contracts/brain/integration.md` 及对应 Role Contracts 闭合，不由 public status 或 stale candidate 推导。
 - exit 需 isolated regressions、independent CV/Review、fresh exact-bound recovery candidate/SPV、one controlled recovery transaction、immediate re-quarantine、rehydrate/relational audit/restart；失败保持 quarantine/no-write/no-retry。
 
@@ -125,7 +126,7 @@ accepted_by: brain
 - 每个 cycle-bearing `PLAN_ACCEPTANCE` 就是一个 accepted Plan generation，其顶层字段 `supersedes_plan_acceptance_ref` 只能取该 (stage, `delivery_cycle_id`) 尚无其它 cycle-bearing generation 时的 `null`，或当时该 (stage, cycle) 唯一 tip 的 `fact_id`。该字段属 `plan_acceptance` 专属顶层 position，其它 fact kind 携带即 invalid。
 - transaction layer 必须在 submitted ∪ retained 上把同一 (stage, cycle) 的 cycle-bearing generation 校验成单条无环链：恰有一个不被任何 successor 引用的节点，该节点即 current accepted generation。自引用、target 缺失或非 `plan_acceptance`、跨 stage/cycle edge、重复 target 造成的 branch、有向环、不等于 retained tip 的 predecessor，以及同时存在多个无 successor 节点，任一命中即 no-write；status 侧对应 typed `AUTHORITY_GAP`。选择 current generation 时不得使用 insertion order、fact filename、timestamp、Git recency、newest-wins 或 (ref, digest)/fingerprint；新 generation 必须由一个刚产生的 `PLAN_READY` PVR promote（ref/digest 与前一代相同也合法）。
 - 更新前已存在的 generation 若带 `delivery_cycle_id` 却缺 predecessor 字段，只能作为该 (stage, cycle) 链的只读兼容 root 读取，不补写；完全不带 cycle 的 legacy PVR/PA 与本链无关，仅作 history。
-- 下游 plan-bound fact 的授权范围由它自己绑定到的那个 generation 决定；绑定非 current generation 的 fact 仍可读、可审计，但不授权 Integration、`STAGE_ACCEPTED`、terminal 支撑闭合、Task/Slice completion 或 continuation。某 Stage 出现新 generation 后，它此前 generation 的 accepted support 立即失去授权力；已被合法 terminal 关闭的 cycle 不再接受新 generation（no-write）；其它 Stage 不受影响。
+- 下游 plan-bound fact 的授权范围由它自己绑定到的那个 generation 决定：新提交必须属于当前授权 generation。旧 generation 合法 facts 保留自身 provenance，不因链 tip 变化变成 relation-invalid；消费其成果时读取 `tech-spec/contracts.md` §2.0「历史有效性 / 影响依据」，不得作为新的当前提交事件。已被合法 terminal 关闭的 cycle 不再接受新 generation（no-write）；其它 Stage 不受影响。
 
 Verifier 的 `claimed_route_code` 不是 MES route authority。Brain 重读 Authority、Plan、scope 与 code reality 后，发起 semantic disposition event；MES transaction layer 可 materialize `FINDING_DISPOSITION`：
 
@@ -232,7 +233,7 @@ MES 不输出“建议下一步”。Verifier 不需要默认读取全量 MES；
 - MES 不复制 Authority 正文或 Skill 步骤；这些仍从 canonical path 读取。
 - normal semantic event 默认 preserve unrelated durable facts；caller 不提交、计算或覆盖完整 snapshot/retention set；unknown/invalid binding、relation、scope、permission、conflict 或 persistence failure 都 atomic no-write，且不得自动 retry。
 - `verification_result_ref`、`delivery_cycle_id`、accepted Plan 与 Work/Task/Result/terminal predecessor 等 canonical identity 若可由 durable relation 唯一解析，由 MES transaction layer 解析/物化；caller typo 或非 canonical binding 不得被接受。
-- Recovery/maintenance 输入按事实类别读取：正常 continuation 使用 current MES facts + current Map/Plan/Authority/Result/Finding/Git；S06 integrity maintenance 使用 current MES read-only snapshot + exact frozen SHA/count + root-bound forensic/audit + current Authority + Git reality，不使用 public status route、stale recovery candidate 或 hidden session；eventual controlled recovery 另需 fresh exact-bound candidate/SPV。
+- Recovery/maintenance 写入前，正常 continuation 的事实重建读 `agent-lifecycle.md` §7 及 `tech-spec/contracts.md` §2.0「恢复依据」；writer integrity maintenance 的 entry / exit 读本文件 `mes-maintenance-recovery-boundary`。不使用 public status route、stale recovery candidate 或 hidden session 作为写入依据；controlled recovery 仍须 fresh exact-bound candidate/SPV。
 
 ## MES initialization
 

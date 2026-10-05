@@ -197,6 +197,7 @@ const ENVELOPE_KNOWN_FIELDS = new Set([
   'candidate_base_ref',
   'commit_sha',
   'changed_files',
+  'changed_file_digests',
   'verifier_verdict',
   'finding_evidence_refs',
   'claimed_route_code',
@@ -454,7 +455,7 @@ function validateKindBinding(
   // closed — knowing the field name is not enough, the kind binding owns it.
   const perKindPayload: Record<string, readonly string[]> = {
     task: ['task_status', 'depends_on_task_ids', 'blocked_by_task_id'],
-    result: ['result_id', 'result_payload_digest'],
+    result: ['result_id', 'result_payload_digest', 'changed_files', 'changed_file_digests'],
     git: ['git_subkind', 'candidate_ref', 'candidate_base_ref', 'commit_sha', 'changed_files'],
     finding: ['verifier_verdict', 'finding_evidence_refs', 'claimed_route_code'],
     finding_disposition: [
@@ -1212,7 +1213,7 @@ function validateKindBinding(
     // keep rehydrating.
     const GIT_PAYLOAD_FIELDS = ['git_subkind', 'candidate_ref', 'candidate_base_ref', 'commit_sha', 'changed_files'] as const;
     const presentGitPayloadFields = GIT_PAYLOAD_FIELDS.filter((field) => envelope[field] !== undefined);
-    if (presentGitPayloadFields.length > 0 && presentGitPayloadFields.length < GIT_PAYLOAD_FIELDS.length) {
+    if (kind === 'git' && presentGitPayloadFields.length > 0 && presentGitPayloadFields.length < GIT_PAYLOAD_FIELDS.length) {
       errors.push({
         path: 'mes_fact.git_payload',
         message: `git execute payload must be all-or-nothing: missing ${GIT_PAYLOAD_FIELDS.filter((field) => envelope[field] === undefined).join(', ')}`,
@@ -1246,15 +1247,43 @@ function validateKindBinding(
           errors.push({ path: 'mes_fact.commit_sha', message: 'Expected a 40-char lowercase hex commit SHA' });
         }
       }
-      if (envelope.changed_files !== undefined) {
-        if (!Array.isArray(envelope.changed_files)) {
-          errors.push({ path: 'mes_fact.changed_files', message: 'changed_files must be an array of canonical root-relative paths' });
-        } else {
-          envelope.changed_files.forEach((file, i) => {
-            if (typeof file !== 'string' || hasControlCharacter(file) || !isCanonicalRootRelativeRef(file)) {
-              errors.push({ path: `mes_fact.changed_files[${i}]`, message: 'Expected a canonical root-relative path (no traversal / absolute / backslash / empty segment)' });
-            }
-          });
+    }
+    // (Framework Maintenance C2) `changed_files` is the producer's ACTUAL
+    // output record: it is carried by a `git` fact (Slice candidate /
+    // integration output) and by an accepted `result` fact (Task output). The
+    // shape validation is shared; an absent field keeps retained facts
+    // rehydrating (legacy compatibility).
+    if ((kind === 'git' || kind === 'result') && envelope.changed_files !== undefined) {
+      if (!Array.isArray(envelope.changed_files)) {
+        errors.push({ path: 'mes_fact.changed_files', message: 'changed_files must be an array of canonical root-relative paths' });
+      } else {
+        envelope.changed_files.forEach((file, i) => {
+          if (typeof file !== 'string' || hasControlCharacter(file) || !isCanonicalRootRelativeRef(file)) {
+            errors.push({ path: `mes_fact.changed_files[${i}]`, message: 'Expected a canonical root-relative path (no traversal / absolute / backslash / empty segment)' });
+          }
+        });
+      }
+    }
+    // (Framework Maintenance C2 ② / ④) `changed_file_digests` is the Runtime-observed
+    // CONTENT anchor of a Worker Task's produced files: result-only, parallel to
+    // `changed_files` (same length / same order), each entry either a 64-char
+    // lowercase hex SHA-256 or `null` (a Runtime-observed legal DELETION of that
+    // path). An absent field keeps retained/legacy facts rehydrating, and the
+    // same-lane physical proof then never assumes the output was proven.
+    if (envelope.changed_file_digests !== undefined) {
+      if (!Array.isArray(envelope.changed_file_digests)) {
+        errors.push({ path: 'mes_fact.changed_file_digests', message: 'changed_file_digests must be an array of 64-char lowercase hex SHA-256 digests or null deletions' });
+      } else {
+        envelope.changed_file_digests.forEach((digest, i) => {
+          if (digest !== null && (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest))) {
+            errors.push({ path: `mes_fact.changed_file_digests[${i}]`, message: 'Expected a 64-char lowercase hex SHA-256 digest or null (observed deletion)' });
+          }
+        });
+        if (
+          Array.isArray(envelope.changed_files) &&
+          envelope.changed_file_digests.length !== envelope.changed_files.length
+        ) {
+          errors.push({ path: 'mes_fact.changed_file_digests', message: 'changed_file_digests must be parallel to changed_files (same length / same order)' });
         }
       }
     }

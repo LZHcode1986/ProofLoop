@@ -44,8 +44,8 @@ Contract 继续处理。Agent `idle`/`done`、Link `sent`、checkbox 或模型�
 Routing Boundary 都需要完整顺序。事件到具体 canonical owner 的分支只走 §3.1 的
 Event-local fresh-read pointers（每个事件只需一条分支），本节不新增第二张事件表。
 
-**Step 1 — RECONSTRUCT**：从 durable MES facts、incoming 结构化 Result/Finding、
-当前 Plan binding 与 Git reality 重建当前 scope、basis、事件 identity 与相关 relations。
+**Step 1 — RECONSTRUCT**：按 `tech-spec/contracts.md` §2.0「恢复依据」重读受影响事实，
+结合 incoming 结构化 Result/Finding 重建当前 scope、basis、事件 identity 与相关 relations。
 若当前 basis 无法唯一重建，留在既有 recovery 或 typed-blocker 路线。
 完成标准：下一个决策使用的每个 identity 都有当前 durable 或 repository 来源支撑；
 不依赖对话记忆、Agent 摘要、时间戳排序或推断的 newest state。
@@ -103,13 +103,13 @@ Global Dispatch Rule。接收 Role 自行决定其内部方法。
 |---|---|---|
 | 新产品范围、行为或验收需要建立/修改（含历史 `PROJECT_READY` 后的新实质工作 / 新 delivery cycle） | Propose：`ai-structured-prd`；按需 `prd-to-tech-design-prep`；`prd-to-ai-architecture`；若其判定存在 frontend scope，则在同一 Propose 内显式加载 `frontend-tech` 完成 `tech-spec/frontend.md` handoff closure | `PROPOSE_READY` → 进入该 delivery cycle 的 Planning；post-ready 新实质工作不得绕过 Propose |
 | current `PROPOSE_READY`（及其它 Planning 触发如 上一 Stage `STAGE_ACCEPTED` / Replan） | Planning：Planning Flow Contract（`.agents/contracts/brain/planning.md`）→ dispatch `planner`；SPV 使用独立的 `stage-plan-verifier` review-loop Role | fresh SPV `PLAN_READY` 被接纳 → Execute |
-| accepted Plan 就绪且存在 dependency-ready Slice | Execute：Execute Flow Contract（`.agents/contracts/brain/execute.md`）/ Worker lane | Slice candidate → CV；全部 Slice `INTEGRATED` → Stage Review |
+| accepted Plan 就绪且存在 dependency-ready Slice | Execute：Execute Flow Contract（`.agents/contracts/brain/execute.md`）/ Worker lane | Slice candidate → CV；按 `execute.md` §2.7 完整 Stage readiness 交接 → `EXECUTION_READY_FOR_REVIEW` → Stage Review |
 | recovery candidate + fresh SPV `PLAN_READY` + exact frozen/forensic/audit tuple + quarantine + Brain bounded authorization | `MES_MAINTENANCE` Execute/Worker lane | evidence-only Slice candidate → CV PASS → Git candidate/integration/cleanup evidence → maintenance Review；不写 MES、不进入 normal Stage/terminal acceptance |
 | `SLICE_CANDIDATE_READY` | Slice-level `code-verifier` | `PASS` → Execute freeze-and-boundary 流程；`FINDINGS` / `BLOCKED` → Brain arbitration |
 | CV `PASS` 且 candidate ref durable | Integration：`.agents/contracts/brain/integration.md` | `NORMAL` → `INTEGRATED`；`MES_MAINTENANCE` → Git evidence integration；maintenance 完成后 → evidence-only maintenance Review，不写 MES |
 | `EXECUTION_READY_FOR_REVIEW` | Stage Review：`stage-reviewer` | `STAGE_ACCEPTED` → 当前 Delivery cycle 的下一 Stage 进入 Planning（Brain 按 current Map + MES/Git facts route）或该 cycle 的 `PROJECT_READY` |
 | verifier/reviewer finding 或事务 blocker | Brain arbitration / recovery | repair、Replan、Propose、Research/Prototype、HUMAN_REQUIRED 或 typed blocker |
-| S06 MES integrity incident / hard-freeze | Brain recovery/integrity control; current public `status` remains observation only | physical MES quarantine → read-only forensic closure → current Propose/Technical Authority correction → fresh remediation Planning/SPV → `MES_MAINTENANCE` bounded evidence-only Worker/CV/Git/maintenance Review → controlled recovery → rehydrate/audit → S06 impact decision |
+| shared MES writer integrity incident | Brain 按 `tech-spec/contracts.md` §2.0「故障影响」判定受影响操作；writer 修复入口读 `mes.md`「Maintenance/recovery implementation boundary」及 `execute.md` §3 | 维护 / controlled recovery 按 MES owner 闭合；再按 `agent-lifecycle.md` §7 重建 binding，由 Brain 做 impact decision |
 | Planning/SPV formal `AUTHORITY_GAP` | Propose：current authorized Authority owner / `ai-structured-prd` + `prd-to-ai-architecture` | bounded Authority update → Brain acceptance → `authority-update` → `PROPOSE_READY` → fresh Planning/SPV；普通 repair不新增用户 checkpoint |
 | Agent/Host/Link/Brain loss 或 binding 失效 | Recovery | `RECOVER`、`REUSE`、`FRESH` 或 typed blocker |
 | `MES_RECOVERY_REQUIRED`（exact MES pre-image unrecoverable） | Recovery/integrity branch：Brain 保持 blocker；current Technical Authority owner 先定义不依赖 NORMAL writer 的 `MES_MAINTENANCE` seam；Planner 只在 Authority closure 后产出 remediation/recovery candidate，fresh SPV 验证 | forensic/audit → candidate boundary → fresh SPV `PLAN_READY` → `MES_MAINTENANCE` bounded evidence-only Worker/CV/Git/Review → fresh exact-bound recovery candidate/SPV → one controlled transaction → immediate quarantine → rehydrate/audit/restart → affected Stage `resume` / `replan` / `restart` |
@@ -134,7 +134,7 @@ Global Dispatch Rule。接收 Role 自行决定其内部方法。
 | Stage Review dispatch/result/recheck | `.agents/contracts/brain/stage-review.md`；retain/close/reset 另读 `.agents/contracts/brain/agent-lifecycle.md` |
 | Finding 跨 binding boundary 或同一 failure family 再现 | `.agents/contracts/brain/finding-convergence.md`；首次局部 Finding 继续既有 arbitration route |
 | `TECHNICAL_UNKNOWN` | `.agents/contracts/brain/technical-unknown.md` |
-| Agent/Host/Link loss、binding invalidation、cancel/reset/recovery | `.agents/contracts/brain/agent-lifecycle.md` + 当前 branch owner；先从 durable facts 重建 currentness |
+| Agent/Host/Link loss、binding invalidation、cancel/reset/recovery | `.agents/contracts/brain/agent-lifecycle.md` §7 + 当前 branch owner；事实重建依据读 `tech-spec/contracts.md` §2.0「恢复依据」 |
 | context/tool-output pressure | `AGENTS.md` 的 context cleanup 规则；只调用 `ctx_reduce`，不推导 Agent completion |
 
 `PLAN_READY`、Task 完成、CV `PASS` 和 `INTEGRATED` 都只触发各自表中的下一
@@ -147,14 +147,13 @@ Brain arbitration 直接驱动迁移。
 - Planning-entry 判定只属于 Brain：Brain 准备 dispatch Planning 时依次 ① 确保 MES initialized（MES 可更早独立初始化，只建立 infrastructure metadata，不产生 operational facts）② 做 fresh Authority path presence observation（四个 canonical path：`PRD.md`、`tech-spec/architecture.md`、`tech-spec/contracts.md`、`tech-spec/acceptance.md`，只返回 present / missing / unreadable，read-only）③ missing/unreadable → 停留在 Propose 并把精确路径交给 Propose owner；all present → Brain 按当前 Propose completion criterion 验证内容 ④ Brain 接纳 current `PROPOSE_READY` ⑤ 只有 `MES initialized + current PROPOSE_READY` 时按 Planning Flow Contract（`.agents/contracts/brain/planning.md`）dispatch `planner`。不新增 `PLANNING_READY` 或其它 gate 状态；Brain 不规定 Propose 内先补哪个文档；Planner 不承担该判定或该 gate。MES initialization 的完整语义由 `.agents/contracts/brain/mes.md` 持有，本文件只保留上述 pointer / local prerequisite。
 - Planning 只有在 fresh SPV 返回 `PLAN_READY` 且 Brain 完成 Plan acceptance 后才
   允许 Execute；candidate Plan 不自动成为 accepted Plan。
-- Execute 只有在全部计划内 Slice 通过独立 CV、完成 Integration 并达到
-  `EXECUTION_READY_FOR_REVIEW` 后才进入 Stage Review。
+- Execute 只有按 `execute.md` §2.7 对完整 accepted Stage 取得 `EXECUTION_READY_FOR_REVIEW` 后才进入 Stage Review；Reviewer 的独立重证与接纳条件由 `stage-review.md` 持有。
 - Stage Review 只有在三轴 Outcome、Composition、Authority 全部通过并绑定当前
   integrated snapshot 后才写 `STAGE_ACCEPTED`。
 - finding 必须先回 Brain；Brain 不使用模糊的“当前 Authority”自行解释，也不在 workflow 复制 phase 到 Authority 文件的映射；Brain 使用 current Flow binding + canonical Contract/Skill pointer 取得 normative basis，再结合 current MES/Git/code reality 做 disposition，再选择 repair、Replan、Propose、Research/Prototype、局部 `HUMAN_REQUIRED` 或 recovery。workflow 不成为第二个 Authority mapping owner。
 - Formal `AUTHORITY_GAP` remains a Planning/SPV route: it covers PRD→tech-spec omission/contradiction or unchanged Product intent whose bounded current code/runtime reality invalidates or proves insufficient the current Technical Authority. Brain routes it to the current Propose owner; implementation choice, feasibility uncertainty, and Runtime defect remain `PLAN_GAP`, `TECHNICAL_UNKNOWN`, or normal repair routes.
 - After an authorized Authority owner completes a bounded update, Brain fresh-reads the canonical package, accepts the exact update, and uses `authority-update` as the mechanical Git boundary. This is not a new phase or approval Gate.
-- `S06 MES integrity hard-freeze` is a higher-priority blocker over any stale/public `EXECUTE` projection: no S06 NORMAL Worker/CV/Integration/Review, no new Work/Task/Result/Finding/Git operational facts, and no NORMAL PVR/PA/recovery-baseline write; only the Authority-defined `MES_MAINTENANCE` evidence-only branch may run after its exact entry tuple is fresh-verified and it must not materialize normal MES facts.
+- 共享 MES writer integrity incident 的跨 Flow 决策先读 `tech-spec/contracts.md` §2.0「故障影响」，按当前操作确认授权；public `EXECUTE` projection 不替代授权。writer 修复按 `mes.md`「Maintenance/recovery implementation boundary」进入 `execute.md` §3 的 evidence-only branch。
 - User presence, a new user message, and ephemeral transport state are not Flow continuation prerequisites. Only a Brain-confirmed real `USER_DECISION_REQUIRED` forms local `HUMAN_REQUIRED`.
 - `PROJECT_READY` 只关闭当前 Delivery cycle 的 planned Stage set；历史 terminal 按自身 planned set / delivery basis 保持有效，不派发 Project Reviewer，不新增
   Project Gate 或自动产品验收。历史 terminal 不单独决定当前 workflow 的终态；新的实质工作必须回到 Propose。

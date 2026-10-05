@@ -40,11 +40,11 @@ stop_conditions: []
 expected_result: SLICE_CANDIDATE_READY
 ```
 
-- `execution_mode` 是 packet 的顶层判别字段：`NORMAL` 按正常 MES path；`MES_MAINTENANCE` 仅在 `mes-maintenance-recovery-boundary` 已闭合的 S06 hard-freeze branch 合法，使用 recovery candidate + frozen/forensic/audit binding，不读取或声称 normal MES work identity/resultRef。
+- `execution_mode` 是 packet 的顶层判别字段：`NORMAL` 按正常 MES path；`MES_MAINTENANCE` 仅在 `mes-maintenance-recovery-boundary` 已闭合的 unsafe shared MES writer incident branch 合法，使用 recovery candidate + frozen/forensic/audit binding，不读取或声称 normal MES work identity/resultRef。
 - `MES_MAINTENANCE` binding = execution_mode + authority_refs + recovery candidate Plan ref + git_basis + maintenance_binding + actionToken；packet 不携带 MES identity。
 - Worker 的 downstream authority 仅限 bound normative refs；Brain 提供 binding/refs/mutation boundary，不提供重写后的 semantic implementation instructions；Worker 根据 Plan + tech-spec + code reality 决定 HOW。
 - 三种 mode 共享本模板的单一 packet/result/ACK schema；本模板不发明第二 durable result store、状态机或 maintenance result store。
-- `NORMAL` packet/result 不要求、也不得携带 full snapshot、retention assembly 或 caller 拼接的 canonical binding；这些由 MES transaction layer 在 semantic event transaction 内解析/校验。S06 integrity hard-freeze 时不得启动该 NORMAL lane。
+- `NORMAL` packet/result 不要求、也不得携带 full snapshot、retention assembly 或 caller 拼接的 canonical binding；这些由 MES transaction layer 在 semantic event transaction 内解析/校验。MES writer incident 时先按 `tech-spec/contracts.md` §2.0「故障影响」核对该 packet 所需操作；lane 所需写入受阻即返回 blocker，不用 packet 绕过 writer 约束。
 - `slice_task_ids` 是当前 Slice 的 canonical Task ID 集合（仅 ID，不是 Task body）；Slice Work Packet 只携带 Slice 级输入，per-Task JIT Read Set 由 Brain 按 Execute Flow Contract 每个 Step 投影给同一 Worker 且恰含一个 current Task 的 `task_id`。
 
 ## per-Task JIT Read Set
@@ -55,7 +55,7 @@ Brain 按 Execute Flow Contract（`.agents/contracts/brain/execute.md`）每个 
 execution_mode: NORMAL | MES_MAINTENANCE
 task_id: <single-current-task-id>
 task_goal: <required>
-plan_ref: <NORMAL=same-thin-plan-ref; MES_MAINTENANCE=recovery candidate Thin Plan ref（不等同 S06 accepted Plan）>
+plan_ref: <NORMAL=same-thin-plan-ref; MES_MAINTENANCE=recovery candidate Thin Plan ref（不等同 NORMAL accepted Thin Plan）>
 maintenance_binding:  # MES_MAINTENANCE only; omitted for NORMAL
   frozen_snapshot_ref: <root-relative-frozen-MES-snapshot>
   frozen_snapshot_sha256: <exact-source-sha256>
@@ -143,7 +143,7 @@ actionToken: <same Slice-lane token>
 resultId: <same submitted Result id>
 resultDisposition: ACCEPTED | REJECTED
 continuationDisposition: CONTINUE | PAUSE
-acceptedResultRef: <NORMAL: MES result ref when ACCEPTED; MES_MAINTENANCE: omitted>
+acceptedResultRef: <NORMAL: real re-readable reliable acceptance record ref when ACCEPTED; MES_MAINTENANCE: omitted>
 validatedGitBasis: <validated Result/evidence basis>
 reasonCode: <required when REJECTED or PAUSE; otherwise omitted>
 ```

@@ -23,6 +23,23 @@ import type {
 import { validateMesFactBinding, isCanonicalRootRelativeRef } from '../mes/binding';
 import { validateMesFactEnvelope, isExecuteResult } from '../mes/validate';
 
+import { hasAcceptedPlanReaderProvenance } from '../mes/accepted-plan-reader';
+import {
+  computeGraphDigest,
+  isAcceptedPlanTaskGraph,
+  type AcceptedPlanTaskGraph,
+} from './plan-task-graph';
+import {
+  isDependencySatisfiedInConsumerBasis,
+  isLaneBasisActuallyCheckedOut,
+  SuccessorBarrierError,
+} from './successor-barrier';
+import {
+  classifySliceProofImpact,
+  SliceProofBindingError,
+  type ClassifySliceProofImpactInput,
+} from './slice-proof-binding';
+
 /** Closed lane milestone names. */
 export const LANE_MILESTONES = [
   'SLICE_CANDIDATE_READY',
@@ -36,7 +53,17 @@ export const TASK_STATUSES = MES_TASK_STATUSES;
 /** Typed fail-closed lane outcomes. */
 export type LaneProgressionCode =
   | 'RESULT_INVALID'
-  | 'RESULT_BINDING_MISMATCH';
+  | 'RESULT_BINDING_MISMATCH'
+  /**
+   * (FM C3) A precise, observable Plan/evidence gap: the supplied inputs cannot
+   * prove the current accepted-Plan classification / seam availability (missing
+   * accepted-graph coverage, EXISTING_SEAM without a re-readable basis) or the
+   * unchanged-outcome carry-forward of an older legitimate integration fact.
+   * Distinct from `RESULT_BINDING_MISMATCH` (forged / misbound input): the gap
+   * never claims the historical fact is invalid — it reports that this seam
+   * lacks the re-readable evidence to decide.
+   */
+  | 'PLAN_GAP';
 
 export interface LaneFieldError {
   readonly path: string;
@@ -142,6 +169,54 @@ export interface ExecutionReadyForReviewInput {
   readonly plannedSliceIds?: readonly string[];
   readonly plannedSlices?: readonly string[];
   readonly durableFacts: readonly unknown[];
+  /**
+   * (Framework Maintenance C3, contracts.md §4.1.1 / §5.1) The in-process
+   * accepted-Plan task-graph capability minted AND sealed by the bounded
+   * accepted-Plan reader. It is the ONLY source of the pure/mixed
+   * `EXISTING_SEAM` Task classification; a plain JSON / cloned / deserialized
+   * shape fails closed (brand + recomputed `graph_digest`), and a graph that
+   * carries only the public builder brand — however well-shaped or
+   * digest-matching — also fails closed because it never proves the exact
+   * accepted Plan blob (reader provenance). Absent → the retained legacy
+   * default applies (every planned Slice is `IMPLEMENTATION_MISSING`, never
+   * pure seam).
+   */
+  readonly taskGraph?: unknown;
+  /**
+   * Canonical project root used to READ accepted `EXISTING_SEAM` obligations at
+   * the current integrated snapshot basis (§4.1.1 / §4.3). A dependency seam
+   * whose availability cannot be proven from a re-readable basis is never
+   * satisfied (fail closed); a caller boolean is never accepted as proof.
+   */
+  readonly gitRoot?: string;
+  /**
+   * The current integrated-snapshot Git basis (commit head + canonical lane /
+   * primary worktree) at which pure/mixed `EXISTING_SEAM` obligations are
+   * re-proven and at which the historical-integration impact classification is
+   * bound. The proof is a real Git read at exactly this basis AND the basis must
+   * be the ACTUAL checked-out HEAD of a real canonical worktree
+   * (`isLaneBasisActuallyCheckedOut`): an arbitrary historical / orphan commit
+   * string whose tree merely contains the refs is never the current integrated
+   * reality. Never a caller boolean, reuse license or synthetic completion
+   * history.
+   */
+  readonly integratedBasis?: {
+    readonly head: string;
+    readonly worktree: string;
+  };
+  /**
+   * (Framework Maintenance C3 / contracts.md §2.0) RAW replan-impact facts
+   * consumed when a planned Slice's only durable integration Git fact binds an
+   * OLDER accepted Plan generation. It is the ONE impact owner's own input
+   * (`ClassifySliceProofImpactInput`): the previous / current accepted-Plan
+   * projection facts, the MES-recorded completed Task ids and the reliable
+   * accepted-outcome evidence index. It is never a caller pre-classification, a
+   * boolean or a reuse credential — the lane re-closes every root / scope /
+   * current-graph / Git / ref / digest binding and THEN delegates the ONE
+   * `classifySliceProofImpact` classification. Absent → a historical cohort
+   * stays a precise `PLAN_GAP` (never an auto carry-forward).
+   */
+  readonly replanImpact?: ClassifySliceProofImpactInput;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -560,9 +635,18 @@ export function hasAcceptedDurableResult(proofValue: unknown, expectedTaskId?: s
   return false;
 }
 
+/**
+ * Forward-monotonic Task status progression (contracts.md §2.0 / §4.3 / §5.1):
+ * the enum is retained as a real-event record, NOT an independent permission
+ * chain. Completion is authorized by the closed TASK_COMPLETE proof
+ * (`hasAcceptedDurableResult`), so any non-complete status may complete directly
+ * — a record-gap Task advertised as PLANNED (or with no durable process fact)
+ * completes without fabricating the missing IN_PROGRESS / TASK_RESULT_SUBMITTED
+ * history. No transition moves backwards and TASK_COMPLETE is terminal.
+ */
 export const TASK_STATUS_TRANSITIONS: Readonly<Record<MesTaskStatus, readonly MesTaskStatus[]>> = {
-  PLANNED: ['IN_PROGRESS'],
-  IN_PROGRESS: ['TASK_RESULT_SUBMITTED'],
+  PLANNED: ['IN_PROGRESS', 'TASK_COMPLETE'],
+  IN_PROGRESS: ['TASK_RESULT_SUBMITTED', 'TASK_COMPLETE'],
   TASK_RESULT_SUBMITTED: ['TASK_COMPLETE'],
   TASK_COMPLETE: [],
 };
@@ -819,20 +903,478 @@ function normalizeSliceIds(value: unknown, label: string): string[] {
   return output;
 }
 
+/**
+ * Canonical Stage prefix of a canonical Slice id (`S03-A` → `S03`).
+ */
+function sliceStageOf(sliceId: string): string {
+  return sliceId.slice(0, sliceId.lastIndexOf('-'));
+}
+
+/**
+ * Canonical Slice prefix of a canonical Task id (`S03-A-T01` → `S03-A`).
+ */
+function taskSliceOf(taskId: string): string {
+  return taskId.slice(0, taskId.lastIndexOf('-'));
+}
+
+/**
+ * Order-independent identity tuple of ONE accepted Plan binding. Coexisting
+ * current / historical generations of the same Slice are compared as a COHORT
+ * of exact tuples — never by insertion order or newest-wins.
+ */
+function planBindingKey(ref: string, digest: string): string {
+  return `${ref}\u0000${digest}`;
+}
+
+/**
+ * Close the optional accepted-Plan task-graph capability accepted by the Stage
+ * execution milestone (Framework Maintenance C3 / contracts.md §4.1.1 / §5.1).
+ *
+ * The ONLY accepted value is the in-process branded capability minted by the
+ * bounded accepted-Plan reader; a plain JSON object, a deserialized shape or ANY
+ * clone (spread / structuredClone / symbol-copied) is not in the reader-minted
+ * WeakSet registry and fails closed. The capability's own `graph_digest` is
+ * RECOMPUTED from its frozen task set / edges (accepted-graph-digest
+ * verification) and its accepted Plan ref / digest are re-closed before any
+ * Slice is classified.
+ *
+ * The builder brand ALONE is not provenance: it proves only that the public
+ * `buildAcceptedPlanTaskGraph` surface minted the pure task/dependency shape,
+ * never that the graph was reconstructed from the exact accepted Plan blob
+ * (whose Task-level obligation classification is what can grant readiness
+ * without an integration). The capability MUST also carry the bounded
+ * accepted-Plan reader exact-blob provenance
+ * (`hasAcceptedPlanReaderProvenance`) — an exported-builder graph with a
+ * matching `graph_digest` fails closed.
+ */
+function closeAcceptedPlanGraph(value: unknown): AcceptedPlanTaskGraph | undefined {
+  if (value === undefined) return undefined;
+  if (!isAcceptedPlanTaskGraph(value)) {
+    laneFail(
+      'RESULT_BINDING_MISMATCH',
+      'execution_milestone.taskGraph must be the in-process accepted Plan task graph minted by the bounded accepted-Plan reader (plain / cloned / deserialized shapes fail closed)',
+    );
+  }
+  const graph = value;
+  // (FM C3 reader-provenance closure) The builder brand proves only that the
+  // PUBLIC builder minted the graph — never that the graph was reconstructed
+  // from the exact accepted Plan blob. Only the bounded accepted-Plan reader
+  // records that provenance (the exact accepted-generation Git basis it read and
+  // hash-verified), so a public-builder graph whose `task_obligations` claim a
+  // pure/mixed `EXISTING_SEAM` under a matching `graph_digest` (the frozen
+  // formula covers only task ids / edges) can never supply the readiness
+  // classification (contracts.md §4.1.1 / §4.3 / §5.1).
+  if (!hasAcceptedPlanReaderProvenance(graph)) {
+    laneFail(
+      'RESULT_BINDING_MISMATCH',
+      'execution_milestone.taskGraph carries no bounded accepted-Plan reader provenance: the public builder mints only a pure task/dependency graph and never proves the exact accepted Plan blob, so its obligation classification is not accepted — read the graph with the bounded accepted-Plan reader at the accepted generation Git basis (fail closed, FM C3)',
+    );
+  }
+  if (computeGraphDigest(graph.task_ids, graph.edges) !== graph.graph_digest) {
+    laneFail('RESULT_BINDING_MISMATCH', 'execution_milestone.taskGraph.graph_digest does not recompute from its own task set / edges');
+  }
+  if (typeof graph.accepted_plan_ref !== 'string' || !isCanonicalRootRelativeRef(graph.accepted_plan_ref)) {
+    laneFail('RESULT_BINDING_MISMATCH', 'execution_milestone.taskGraph.accepted_plan_ref must be a canonical root-relative Plan ref');
+  }
+  if (typeof graph.accepted_plan_digest !== 'string' || !/^[0-9a-f]{64}$/.test(graph.accepted_plan_digest)) {
+    laneFail('RESULT_BINDING_MISMATCH', 'execution_milestone.taskGraph.accepted_plan_digest must be a 64-char lowercase hex digest');
+  }
+  return graph;
+}
+
+/**
+ * Close the optional current integrated-snapshot Git basis (Framework
+ * Maintenance C3): the read basis at which accepted `EXISTING_SEAM`
+ * obligations are re-proven. It is never a caller boolean or a reuse license —
+ * availability is only READ from real Git objects at this basis by the ONE
+ * dependency-availability owner (`isDependencySatisfiedInConsumerBasis`).
+ */
+function closeIntegratedBasis(value: unknown): { readonly head: string; readonly worktree: string } | undefined {
+  if (value === undefined) return undefined;
+  if (!isObject(value)) {
+    laneFail('RESULT_INVALID', 'execution_milestone.integratedBasis must be a closed {head, worktree} object');
+  }
+  ensureNoUnknownFields(value, new Set(['head', 'worktree']), 'execution_milestone.integratedBasis');
+  const head = value.head;
+  if (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head)) {
+    laneFail('RESULT_BINDING_MISMATCH', 'execution_milestone.integratedBasis.head must be a 40-char lowercase hex Git SHA');
+  }
+  const worktree = rootRelativeWorktree(value.worktree, 'execution_milestone.integratedBasis.worktree');
+  return { head, worktree };
+}
+
+/**
+ * Re-prove ONE accepted-Plan `EXISTING_SEAM` obligation at the current
+ * integrated snapshot basis by delegating to the ONE dependency-availability
+ * owner (`isDependencySatisfiedInConsumerBasis`) — no second, weaker readiness
+ * classifier. Every root-bound seam ref (anchor included) must resolve in a
+ * real Git object at the basis; a missing ref / anchor, an unreadable basis or
+ * a caller boolean is never a grant. The typed `SuccessorBarrierError` from
+ * malformed closed input is converted into the lane's fail-closed error.
+ */
+function existingSeamSatisfied(
+  taskId: string,
+  facts: readonly unknown[],
+  graph: AcceptedPlanTaskGraph,
+  gitRoot: string,
+  basis: { readonly head: string; readonly worktree: string },
+): boolean {
+  // (FM C3 reliability closure) Availability is bound to the REAL current
+  // integrated reality: the claimed basis must be the ACTUAL checked-out HEAD
+  // of a real canonical worktree — never an arbitrary historical / orphan commit
+  // whose tree merely contains the seam refs.
+  if (!isLaneBasisActuallyCheckedOut(gitRoot, basis)) return false;
+  try {
+    return isDependencySatisfiedInConsumerBasis({
+      dependencyTaskId: taskId,
+      durableFacts: facts as readonly MesFactEnvelope[],
+      acceptedPlanRef: graph.accepted_plan_ref,
+      planDigest: graph.accepted_plan_digest,
+      consumerBasis: { head: basis.head, worktree: basis.worktree },
+      obligations: graph.task_obligations,
+      gitRoot,
+    });
+  } catch (error) {
+    if (error instanceof SuccessorBarrierError) {
+      laneFail('RESULT_BINDING_MISMATCH', `execution_milestone EXISTING_SEAM availability check for ${taskId} failed closed: ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Outcome of ONE historical (older-generation) integration cohort under the
+ * CURRENT accepted Plan generation (Framework Maintenance C3 / §2.0).
+ */
+type HistoricalIntegrationOutcome =
+  | { readonly kind: 'carried' }
+  | { readonly kind: 'impacted' }
+  | { readonly kind: 'unprovable'; readonly detail: string };
+
+/**
+ * Resolve, per historical Slice, whether an OLDER-generation durable integration
+ * Git fact is provably unaffected by the current accepted Plan revision
+ * (Framework Maintenance C3 / contracts.md §2.0).
+ *
+ * The classification itself is delegated to the ONE impact owner
+ * (`classifySliceProofImpact`) — never a second classifier, a caller
+ * pre-classification, a boolean or a reuse credential. The lane only re-closes
+ * the RAW facts against the CURRENT accepted graph and the REAL checked-out
+ * integrated reality:
+ *
+ *   - the candidate projection IS the current accepted graph generation
+ *     (plan_ref + plan_digest + stage) and its Task set per historical Slice IS
+ *     the accepted graph Task set (current-graph re-check);
+ *   - the candidate basis IS the ACTUAL checked-out integrated basis
+ *     (`isLaneBasisActuallyCheckedOut`, Git re-check);
+ *   - the previous projection IS the exact accepted Plan generation the
+ *     historical integration facts bind (history / scope re-check);
+ *   - every ref / digest is re-closed by the projection owner
+ *     (`projectSliceProofSnapshot` + kernel index validation) and every
+ *     accepted-outcome entry by the impact owner.
+ *
+ * A malformed / forged / misbound input fails closed with a lane error. A
+ * legitimate historical fact whose carry-forward cannot be proven is reported as
+ * `unprovable` (an observable `PLAN_GAP`), never fabricated into success.
+ */
+function resolveHistoricalIntegrations(
+  rawImpact: unknown,
+  graph: AcceptedPlanTaskGraph,
+  stageId: string,
+  gitRoot: string | undefined,
+  integratedBasis: { readonly head: string; readonly worktree: string } | undefined,
+  historicalCohorts: ReadonlyMap<string, ReadonlySet<string>>,
+): ReadonlyMap<string, HistoricalIntegrationOutcome> {
+  const allUnprovable = (detail: string): ReadonlyMap<string, HistoricalIntegrationOutcome> => {
+    const result = new Map<string, HistoricalIntegrationOutcome>();
+    for (const sliceId of historicalCohorts.keys()) result.set(sliceId, { kind: 'unprovable', detail });
+    return result;
+  };
+
+  if (gitRoot === undefined || integratedBasis === undefined) {
+    return allUnprovable('no gitRoot / integratedBasis read basis was supplied to bind the impact classification to the current integrated code reality');
+  }
+  if (!isLaneBasisActuallyCheckedOut(gitRoot, integratedBasis)) {
+    return allUnprovable('the supplied integratedBasis is not the ACTUAL checked-out HEAD of a real canonical worktree, so the impact classification is not bound to the current integrated reality');
+  }
+  if (!isObject(rawImpact)) {
+    laneFail('RESULT_INVALID', 'execution_milestone.replanImpact must be a raw impact-facts object');
+  }
+  ensureNoUnknownFields(
+    rawImpact,
+    new Set(['execution_binding', 'previous', 'candidate', 'completed_task_ids', 'accepted_outcomes']),
+    'execution_milestone.replanImpact',
+  );
+  if (!isObject(rawImpact.execution_binding)) {
+    laneFail('RESULT_INVALID', 'execution_milestone.replanImpact.execution_binding must be the closed current execution binding {plan_ref, work_id, git_basis}');
+  }
+  const candidate = isObject(rawImpact.candidate) ? rawImpact.candidate : undefined;
+  const previous = isObject(rawImpact.previous) ? rawImpact.previous : undefined;
+  if (candidate === undefined || previous === undefined) {
+    laneFail('RESULT_BINDING_MISMATCH', 'execution_milestone.replanImpact requires closed previous / candidate accepted-Plan projection facts');
+  }
+  if (candidate.stage_id !== stageId || previous.stage_id !== stageId) {
+    laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact previous / candidate stage_id must both equal the Stage ${stageId}`);
+  }
+  if (candidate.plan_ref !== graph.accepted_plan_ref) {
+    laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact.candidate.plan_ref ${JSON.stringify(candidate.plan_ref)} must equal the CURRENT accepted Plan ref ${JSON.stringify(graph.accepted_plan_ref)}`);
+  }
+  if (candidate.plan_digest !== graph.accepted_plan_digest) {
+    laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact.candidate.plan_digest ${JSON.stringify(candidate.plan_digest)} must equal the CURRENT accepted Plan digest ${JSON.stringify(graph.accepted_plan_digest)}`);
+  }
+  const candidateGit = isObject(candidate.git_basis) ? candidate.git_basis : undefined;
+  if (
+    candidateGit === undefined ||
+    candidateGit.head !== integratedBasis.head ||
+    candidateGit.worktree !== integratedBasis.worktree
+  ) {
+    laneFail('RESULT_BINDING_MISMATCH', 'execution_milestone.replanImpact.candidate.git_basis must equal the ACTUAL current integrated basis (head + worktree)');
+  }
+  const previousKey = planBindingKey(
+    typeof previous.plan_ref === 'string' ? previous.plan_ref : '',
+    typeof previous.plan_digest === 'string' ? previous.plan_digest : '',
+  );
+  for (const [sliceId, cohort] of historicalCohorts) {
+    if (!cohort.has(previousKey)) {
+      laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact.previous accepted Plan generation does not explain the historical integration Git fact(s) of ${sliceId} (previous.plan_ref / previous.plan_digest must be the generation those facts bind)`);
+    }
+  }
+  const candidateSlices = Array.isArray(candidate.slices) ? candidate.slices : [];
+  for (const sliceId of historicalCohorts.keys()) {
+    const expected = graph.task_ids.filter((taskId) => taskSliceOf(taskId) === sliceId).sort();
+    const projected = candidateSlices.find((entry) => isObject(entry) && entry.slice_id === sliceId);
+    const projectedIds = isObject(projected) && Array.isArray(projected.task_ids)
+      ? projected.task_ids.filter((taskId): taskId is string => typeof taskId === 'string').sort()
+      : [];
+    if (expected.length !== projectedIds.length || expected.some((taskId, index) => taskId !== projectedIds[index])) {
+      laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact.candidate Task set for ${sliceId} (${projectedIds.join(', ') || '<none>'}) must equal the CURRENT accepted Plan graph Task set (${expected.join(', ')})`);
+    }
+  }
+
+  let disposition: ReturnType<typeof classifySliceProofImpact>;
+  try {
+    disposition = classifySliceProofImpact(rawImpact as unknown as ClassifySliceProofImpactInput);
+  } catch (error) {
+    if (error instanceof SliceProofBindingError) {
+      if (error.code === 'PLAN_GAP') {
+        laneFail('PLAN_GAP', `execution_milestone.replanImpact classification failed closed: ${error.message}`);
+      }
+      laneFail(
+        error.code === 'RESULT_BINDING_MISMATCH' ? 'RESULT_BINDING_MISMATCH' : 'RESULT_INVALID',
+        `execution_milestone.replanImpact classification failed closed: ${error.message}`,
+      );
+    }
+    laneFail('RESULT_INVALID', `execution_milestone.replanImpact classification failed closed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const changed = new Set(disposition.changed_task_ids);
+  const invalidated = new Set(disposition.invalidated_task_ids);
+  const carried = new Set(disposition.carry_forward_task_ids);
+  const resolution = new Map<string, HistoricalIntegrationOutcome>();
+  for (const sliceId of historicalCohorts.keys()) {
+    const sliceTasks = graph.task_ids.filter((taskId) => taskSliceOf(taskId) === sliceId);
+    if (sliceTasks.some((taskId) => changed.has(taskId) || invalidated.has(taskId))) {
+      resolution.set(sliceId, { kind: 'impacted' });
+      continue;
+    }
+    const implementationTasks = sliceTasks.filter(
+      (taskId) => graph.task_obligations[taskId]?.obligation_state !== 'EXISTING_SEAM',
+    );
+    const uncovered = implementationTasks.filter((taskId) => !carried.has(taskId));
+    if (uncovered.length > 0) {
+      resolution.set(sliceId, {
+        kind: 'unprovable',
+        detail: disposition.unresolved_reason !== undefined
+          ? `the §2.0 impact classification is unresolved (${disposition.unresolved_reason})`
+          : `the unchanged implementation Task(s) ${uncovered.join(', ')} are not covered by re-readable reliable accepted-outcome evidence`,
+      });
+      continue;
+    }
+    resolution.set(sliceId, { kind: 'carried' });
+  }
+  return resolution;
+}
+
+/**
+ * Evaluate ONE planned Slice against the accepted-Plan obligation
+ * classification (contracts.md §4.1.1 / §5.1 / Framework Maintenance C3):
+ *   - implementation-missing (any `IMPLEMENTATION_MISSING` Task) requires the
+ *     Slice's real durable integration Git fact;
+ *   - a pure `EXISTING_SEAM` Slice (every Task `EXISTING_SEAM`) never requires
+ *     candidate / `INTEGRATED` / completion history — only its seam refs;
+ *   - a mixed Slice requires BOTH the integration Git fact AND its seam refs.
+ * `EXISTING_SEAM` availability is proven by real Git reads at the integrated
+ * basis; a missing read basis / graph coverage is a precise bounded gap, never
+ * a grant, and absence of classification is never read as pure seam.
+ */
+function evaluatePlannedSliceReady(
+  sliceId: string,
+  graph: AcceptedPlanTaskGraph | undefined,
+  facts: readonly unknown[],
+  gitRoot: string | undefined,
+  integratedBasis: { readonly head: string; readonly worktree: string } | undefined,
+  integrated: ReadonlySet<string>,
+  historicalCohorts: ReadonlyMap<string, ReadonlySet<string>>,
+  historicalResolution: ReadonlyMap<string, HistoricalIntegrationOutcome> | undefined,
+): boolean {
+  // Retained legacy: no accepted-Plan classification was supplied, so every
+  // planned Slice stays IMPLEMENTATION_MISSING and needs a real integration.
+  if (graph === undefined) return integrated.has(sliceId);
+
+  const sliceTasks = graph.task_ids.filter((taskId) => taskSliceOf(taskId) === sliceId);
+  if (sliceTasks.length === 0) {
+    // Bounded gap: the accepted graph cannot classify this planned Slice. Never
+    // guess a pure seam; report the precise gap instead of treating it as ready.
+    laneFail(
+      'PLAN_GAP',
+      `execution_milestone planned Slice ${sliceId} has no Task in the supplied accepted Plan graph — pure/mixed classification is unprovable (bounded gap; the accepted graph and the planned Slice set must come from the same accepted Plan)`,
+    );
+  }
+  const seamTaskIds = sliceTasks.filter((taskId) => graph.task_obligations[taskId]?.obligation_state === 'EXISTING_SEAM');
+  const implementationMissing = sliceTasks.length !== seamTaskIds.length;
+  if (implementationMissing && !integrated.has(sliceId)) {
+    const outcome = historicalResolution?.get(sliceId);
+    if (outcome?.kind === 'carried') {
+      // Provably unaffected older integration: the Slice's own durable
+      // integration evidence is retained (no fabricated Work/Task/Result/Git
+      // history). A mixed Slice still re-proves its EXISTING_SEAM obligations
+      // below at the current integrated basis.
+    } else if (outcome?.kind === 'impacted') {
+      // Genuine §2.0 impact: the older integration does not stand, so the Slice
+      // must be re-implemented and re-integrated normally (not ready now).
+      return false;
+    } else if (outcome?.kind === 'unprovable') {
+      laneFail(
+        'PLAN_GAP',
+        `execution_milestone planned Slice ${sliceId} needs new implementation and its only durable integration Git fact binds an older accepted Plan generation — the §2.0 impact classification could not prove the unaffected carry-forward: ${outcome.detail} (the historical fact stays legitimate and is never invalidated by digest alone; no guessed carry-forward, no boolean/reuse credential)`,
+      );
+    } else if (historicalCohorts.has(sliceId)) {
+      // Raw §2.0 impact facts were not supplied: the unchanged-outcome
+      // carry-forward is a semantic-impact judgement this seam has no
+      // re-readable input for. Report the precise observable gap (no
+      // digest-only invalidation, no guessed carry-forward).
+      laneFail(
+        'PLAN_GAP',
+        `execution_milestone planned Slice ${sliceId} needs new implementation but its only durable integration Git fact binds a different accepted Plan generation than the supplied accepted graph — the historical fact stays legitimate and is not invalidated by digest alone, but the unchanged-outcome carry-forward requires §2.0 semantic-impact evidence this seam cannot read (no forged-history finding, no guessed carry-forward)`,
+      );
+    } else {
+      return false;
+    }
+  }
+  if (seamTaskIds.length === 0) return true;
+
+  // Every existing seam of the Slice is re-proven at the CURRENT integrated
+  // snapshot basis; a missing read basis is a bounded gap, never a grant.
+  if (gitRoot === undefined || integratedBasis === undefined) {
+    laneFail(
+      'PLAN_GAP',
+      `execution_milestone Slice ${sliceId} carries EXISTING_SEAM obligations but no gitRoot / integratedBasis read basis was supplied — the seam is not proven actually available in the integrated code reality (fail closed; a caller boolean is never evidence)`,
+    );
+  }
+  return seamTaskIds.every((taskId) => existingSeamSatisfied(taskId, facts, graph, gitRoot, integratedBasis));
+}
+
+/**
+ * Stage execution milestone guard (contracts.md §5.1 `EXECUTION_READY_FOR_REVIEW`).
+ *
+ * A planned Slice is ready when its accepted-Plan obligation is complete in the
+ * current integrated code reality:
+ *   - a planned Slice that needs new implementation (any `IMPLEMENTATION_MISSING`
+ *     Task) requires its real durable integration Git fact;
+ *   - a pure `EXISTING_SEAM` Slice never requires candidate / `INTEGRATED` /
+ *     completion history — it is ready once every machine seam ref resolves at
+ *     the current integrated snapshot basis;
+ *   - a mixed Slice requires BOTH its integration Git fact AND its existing-seam
+ *     refs re-proven at the same basis.
+ *
+ * The accepted graph (when supplied) is the ONLY authority for the Stage's
+ * planned Slice set: the supplied `plannedSliceIds` must cover every planned
+ * Slice the accepted Plan classifies for the Stage, so a pure subset can never
+ * reach readiness while an implementation-missing Slice is omitted. Integration
+ * evidence for one Slice is evaluated as an order-independent COHORT: a
+ * current-generation fact satisfies it regardless of coexisting older legitimate
+ * facts (never insertion / newest-wins), while a cohort that only carries older
+ * generations is resolved through the RAW §2.0 impact facts supplied as
+ * `replanImpact`: the older integration is retained only when the ONE impact
+ * owner (`classifySliceProofImpact`) proves its implementation Tasks provably
+ * unaffected; a genuine impact, an unprovable carry-forward or an absent input
+ * stays a precise `PLAN_GAP` / not-ready — never called forged and never
+ * auto-carried-forward by guessing.
+ *
+ * Without a supplied accepted graph the retained legacy default applies: every
+ * planned Slice is `IMPLEMENTATION_MISSING`, so the integration fact is still
+ * required and absence of classification is NEVER read as pure seam.
+ *
+ * This seam only closes the Execute ENTRY condition. `EXECUTION_READY_FOR_REVIEW`
+ * is not a Stage Review outcome: Stage Review is never skipped and still
+ * independently re-proves every planned obligation on the integrated snapshot;
+ * any unknown input field (e.g. a smuggled review verdict) fails closed, and
+ * nothing here writes MES or fabricates Work/Task/Result/Git history.
+ */
 function evaluateExecutionReady(value: unknown): boolean {
   const input = isObject(value) ? value : undefined;
   if (input === undefined) laneFail('RESULT_INVALID', 'execution milestone input must be an object');
-  ensureNoUnknownFields(input, new Set(['plannedSliceIds', 'plannedSlices', 'planned_slice_ids', 'durableFacts', 'durable_facts']), 'execution_milestone');
+  ensureNoUnknownFields(
+    input,
+    new Set([
+      'plannedSliceIds', 'plannedSlices', 'planned_slice_ids',
+      'durableFacts', 'durable_facts',
+      'taskGraph', 'gitRoot', 'integratedBasis', 'replanImpact',
+    ]),
+    'execution_milestone',
+  );
   const rawSlices = input.plannedSliceIds ?? input.plannedSlices ?? input.planned_slice_ids;
   const planned = normalizeSliceIds(rawSlices, 'execution_milestone.plannedSliceIds');
   const rawFacts = input.durableFacts ?? input.durable_facts;
   const facts = expectArray(rawFacts, 'execution_milestone.durableFacts');
-  const integrated = new Set<string>();
+
+  // (FM C3 reliability closure) The milestone is a STAGE-level question: every
+  // supplied planned Slice must belong to ONE Stage, so several Stages can never
+  // be spliced into one readiness answer.
+  const stageIds = new Set(planned.map(sliceStageOf));
+  if (stageIds.size !== 1) {
+    laneFail('RESULT_INVALID', 'execution_milestone planned Slice ids must all belong to a single Stage');
+  }
+  const stageId = [...stageIds][0];
+
+  // 1) Accepted-Plan classification + integrated read basis (closed, fail
+  //    closed). An absent graph keeps the retained legacy default.
+  const graph = closeAcceptedPlanGraph(input.taskGraph);
+  const rawGitRoot = input.gitRoot;
+  const gitRoot = rawGitRoot === undefined ? undefined : nonEmptyString(rawGitRoot, 'execution_milestone.gitRoot');
+  const integratedBasis = closeIntegratedBasis(input.integratedBasis);
+
+  // 1a) (FM C3 reliability closure) The accepted graph is the ONLY authority for
+  //     the Stage's planned Slice set. The supplied set must cover EVERY planned
+  //     Slice the accepted Plan classifies for the Stage, so a caller can never
+  //     reach readiness by naming only a convenient pure subset and silently
+  //     omitting implementation-missing Slices. A supplied Slice the graph does
+  //     not know is reported per-Slice below.
+  if (graph !== undefined) {
+    const stageSlices = new Set<string>();
+    for (const taskId of graph.task_ids) stageSlices.add(taskSliceOf(taskId));
+    const plannedSet = new Set(planned);
+    const omitted = [...stageSlices]
+      .filter((sliceId) => sliceStageOf(sliceId) === stageId && !plannedSet.has(sliceId))
+      .sort();
+    if (omitted.length > 0) {
+      laneFail(
+        'RESULT_BINDING_MISMATCH',
+        `execution_milestone planned Slice set omits the accepted Plan Slice(s) ${omitted.join(', ')} of Stage ${stageId} — the whole Stage planned set must be evaluated (a pure subset can never reach EXECUTION_READY_FOR_REVIEW)`,
+      );
+    }
+  }
+
+  // 2) Durable integration Git facts (MES-validated, Slice-scoped,
+  //    accepted-bound). A malformed known fact is never silently ignored.
+  //
+  //    (FM C3 reliability closure) All bindings of ONE Slice form a COHORT: the
+  //    current-generation fact and legitimate older historical facts may coexist
+  //    in any array order, so the index is a SET of exact (ref, digest) tuples —
+  //    never a last-write / newest-wins overwrite.
+  const integrationCohort = new Map<string, Set<string>>();
   for (const [index, raw] of facts.entries()) {
     if (!isObject(raw)) laneFail('RESULT_INVALID', `execution_milestone.durableFacts[${index}] must be an object`);
-    // All durable facts entering this seam must already be MES-validated.  A
-    // malformed known fact is not silently ignored; unrelated valid facts are
-    // simply irrelevant to this stage-level barrier.
     let fact: MesFactEnvelope;
     try {
       fact = validateMesFactEnvelope(raw);
@@ -842,16 +1384,69 @@ function evaluateExecutionReady(value: unknown): boolean {
     }
     if (fact.fact_kind !== 'git' || fact.git_subkind !== 'integration') continue;
     const scope = ensureSliceScope(fact, 'integration Git fact');
-    // A Git integration fact is Slice-scoped; task scopes are not accepted at
-    // the Stage execution barrier.
     if (fact.scope?.task_id !== undefined) laneFail('RESULT_INVALID', 'integration Git fact must be Slice-scoped, not Task-scoped');
     ensureNormalAcceptedBinding(fact, 'integration Git fact');
-    integrated.add(scope.sliceId);
+    const planBinding = isObject(fact.plan_binding) ? (fact.plan_binding as Record<string, unknown>) : undefined;
+    const ref = typeof planBinding?.accepted_plan_ref === 'string' ? planBinding.accepted_plan_ref : undefined;
+    const digest = typeof planBinding?.plan_digest === 'string' ? planBinding.plan_digest : undefined;
+    if (ref === undefined || digest === undefined) {
+      laneFail('RESULT_BINDING_MISMATCH', `execution_milestone integration Git fact for ${scope.sliceId} does not bind an accepted Plan ref + digest`);
+    }
+    const cohort = integrationCohort.get(scope.sliceId) ?? new Set<string>();
+    cohort.add(planBindingKey(ref, digest));
+    integrationCohort.set(scope.sliceId, cohort);
   }
-  return planned.every((sliceId) => integrated.has(sliceId));
+
+  // 3) Current-generation integration (order-independent): a Slice counts as
+  //    integrated under the supplied accepted graph iff SOME fact of its cohort
+  //    binds exactly (graph.accepted_plan_ref, graph.accepted_plan_digest). A
+  //    cohort without a current-generation fact is HISTORICAL, not forged: it is
+  //    reported per-Slice as a precise PLAN_GAP, never auto-carried-forward.
+  //    Without a supplied graph the retained legacy default counts any reliable
+  //    integration fact (there is no generation to bind).
+  const integrated = new Set<string>();
+  const historicalCohorts = new Map<string, ReadonlySet<string>>();
+  if (graph === undefined) {
+    for (const sliceId of integrationCohort.keys()) integrated.add(sliceId);
+  } else {
+    const currentKey = planBindingKey(graph.accepted_plan_ref, graph.accepted_plan_digest);
+    for (const [sliceId, cohort] of integrationCohort) {
+      if (cohort.has(currentKey)) integrated.add(sliceId);
+      else historicalCohorts.set(sliceId, cohort);
+    }
+  }
+
+  // 3a) (FM C3 §2.0 impact closure) A historical cohort is resolved through the
+  //     RAW replan-impact facts the caller supplied (previous / candidate
+  //     accepted-Plan projection facts + completed Task ids + reliable
+  //     accepted-outcome evidence). The ONE impact owner classifies; the lane
+  //     only re-closes every root / scope / current-graph / Git / ref / digest
+  //     binding. No facts supplied → the per-Slice historical PLAN_GAP applies.
+  const historicalResolution =
+    graph !== undefined && historicalCohorts.size > 0 && input.replanImpact !== undefined
+      ? resolveHistoricalIntegrations(input.replanImpact, graph, stageId, gitRoot, integratedBasis, historicalCohorts)
+      : undefined;
+
+  // 4) Per-Slice readiness (pure / mixed / implementation classification).
+  return planned.every((sliceId) => evaluatePlannedSliceReady(
+    sliceId,
+    graph,
+    facts,
+    gitRoot,
+    integratedBasis,
+    integrated,
+    historicalCohorts,
+    historicalResolution,
+  ));
 }
 
-/** Return whether every planned Slice has a durable integration Git fact. */
+/**
+ * Return whether every planned Slice is complete in the current integrated code
+ * reality: implementation-missing Slices via their durable integration Git fact;
+ * pure `EXISTING_SEAM` Slices via their re-readable seam refs; mixed Slices via
+ * both. Without a supplied accepted graph the retained legacy default still
+ * requires the integration fact for every planned Slice.
+ */
 export function isExecutionReadyForReview(value: unknown): boolean {
   return evaluateExecutionReady(value);
 }
@@ -859,7 +1454,7 @@ export function isExecutionReadyForReview(value: unknown): boolean {
 /** Assert and return the closed Stage execution milestone. */
 export function assertExecutionReadyForReview(value: unknown): 'EXECUTION_READY_FOR_REVIEW' {
   if (!evaluateExecutionReady(value)) {
-    laneFail('RESULT_INVALID', 'EXECUTION_READY_FOR_REVIEW requires an INTEGRATED durable fact for every planned Slice');
+    laneFail('RESULT_INVALID', 'EXECUTION_READY_FOR_REVIEW requires every implementation-missing planned Slice to be INTEGRATED and every pure/mixed EXISTING_SEAM obligation to be re-proven at the current integrated snapshot basis');
   }
   return 'EXECUTION_READY_FOR_REVIEW';
 }
