@@ -2,21 +2,21 @@
  * @proofloop/runtime — mechanical catalog family: Execute Slice lane start.
  *
  * ONE high-level semantic event `execute.lane.start` (R2-B / G6, ADR-026 /
- * E2E-33 / STATIC-41, tech-spec/contracts.md §2.1.3 / §5.1,
- * architecture #/entities/planning-acceptance-succession / work-lineage).
+ * E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity / §5.1,
+ * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession / work-lineage).
  *
  * Caller-owned (semantic sources that cannot be derived from current durable
  * state):
  *   - the Brain-authorized transition subject (`stage_id`, `slice_id`);
  *   - the existing lane `actionToken` (Brain-assigned lane token; each new
- *     lane binding requires a unique token — contracts.md §5.1 / §4.3).
+ *     lane binding requires a unique token — .agents/contracts/framework/execution.md#/entities/stage-readiness / §4.3).
  * The NORMAL execution binding (`authority_refs`, current mechanical worktree
  * `git_basis`, and — when the execution basis differs from the accepted Plan
  * text basis A — the explicit Brain-confirmed `authorized_execution_basis`)
  * comes from the event binding. The accepted Plan text basis A is used ONLY to
  * read/verify the exact accepted Plan blob; the execution basis B is never
  * forced to equal A and the repository's latest HEAD is never silently
- * substituted for it (contracts.md §5.3 / E2E-19). The explicit authorization
+ * substituted for it (.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership / E2E-19). The explicit authorization
  * and the Slice's real required dependency set are separate: a Brain-confirmed
  * `authorized_execution_basis` may carry an EMPTY `dependency_output_refs`
  * when that set is empty; the Runtime CLOSES the lane's REAL required basis
@@ -60,15 +60,17 @@
  * Markdown itself, and never persists anything but the derived fact delta.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import * as path from 'node:path';
 import { canonicalWorktreePath } from '../git-worktree';
 import {
-  isCycleBearingPlanAcceptanceGeneration,
-  resolvePlanAcceptanceGenerationTips,
+  resolveCurrentAcceptedGeneration,
   resolveWorkLineageTips,
   workLineageKeyOf,
 } from './binding';
+import {
+  resolveCurrentOpenCycle,
+} from './cycle';
 import { verifyProjectReadySupportError } from './terminal';
 import { readAcceptedPlanExecutionGraph } from './accepted-plan-reader';
 import { materializeFail } from './materialization-error';
@@ -89,99 +91,21 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
 
 /** The one lane-start event kind. */
 export const LANE_START_EVENT_KIND = 'execute.lane.start';
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-/** Deterministic opaque identity of one semantic lane-start source. */
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
-
 /** Cycle anchor: ANY cycle-bearing PVR/PA planning fact (same set as store). */
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
-}
-
-function isClosedCycle(context: readonly MesFactEnvelope[], cycle: string): boolean {
-  return context.some(
-    (fact) =>
-      fact.fact_kind === 'project_ready' &&
-      fact.delivery_cycle_id === cycle &&
-      verifyProjectReadySupportError(fact, context) === undefined,
-  );
-}
-
-/** Resolve the unique current open delivery cycle (fail closed). */
-function resolveCurrentOpenCycle(eventKind: string, current: readonly MesFactEnvelope[]): string {
-  const openCycles = new Set<string>();
-  for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isClosedCycle(current, cycle)) openCycles.add(cycle);
-  }
-  if (openCycles.size > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} cannot resolve a unique current open delivery cycle（multiple open cycles: ${[...openCycles].sort().join(', ')}）— no-write`,
-      eventKind,
-    );
-  }
-  if (openCycles.size === 1) return [...openCycles][0];
-  materializeFail(
-    'binding-mismatch',
-    `semantic event ${eventKind} has no open delivery cycle — no lane can start before an accepted Plan generation exists, no-write`,
-    eventKind,
-  );
-}
-
-/** Resolve the unique current accepted generation of one (stage, cycle) cohort. */
-function resolveCurrentAcceptedGeneration(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  cycle: string,
-): MesFactEnvelope {
-  const resolved = resolvePlanAcceptanceGenerationTips(current);
-  if (!resolved.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve accepted-generation tips: ${resolved.error}`, eventKind);
-  }
-  const cohort = resolved.tips.filter(
-    (fact) =>
-      fact.scope?.stage_id === stageId &&
-      fact.plan_binding?.binding_stage === 'accepted' &&
-      fact.plan_binding.delivery_cycle_id === cycle &&
-      isCycleBearingPlanAcceptanceGeneration(fact),
-  );
-  if (cohort.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current accepted Plan generation for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — lane start requires an accepted Plan, no-write`,
-      eventKind,
-    );
-  }
-  if (cohort.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohort.length} accepted generations for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no-write`,
-      eventKind,
-    );
-  }
-  return cohort[0];
-}
+/**
+ * (S23-C-T01 / DEV-01) Cycle / accepted-generation resolution is the ONE shared
+ * implementation in `./binding`. This family contributes only its own wording.
+ */
+const LANE_TEXTS = {
+  noOpenCycle: 'no lane can start before an accepted Plan generation exists',
+  noAcceptedGeneration: 'lane start requires an accepted Plan',
+  noWorkAttempt: 'lane start',
+};
 
 /** Validate the NORMAL binding carries the mechanical worktree Git basis. */
 function bindingGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBasis {
@@ -336,8 +260,16 @@ export const laneStartHandler: MesSemanticEventHandler = (event, context): MesSe
     materializeFail('unreadable', `semantic event ${eventKind} requires a canonical project root to read the accepted Plan blob — no-write`, eventKind);
   }
 
-  const cycle = resolveCurrentOpenCycle(eventKind, context.current);
-  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(
+    eventKind,
+    context.current,
+    // (S43-B-T02 gen8 / PO-S43-B-03) The request Stage this handler already
+    // validated from its own payload: the no-open-cycle diagnosis may only use
+    // facts of THIS Stage. Selection / generation / closedness are unchanged.
+    { requestStageId: stageId },
+    LANE_TEXTS,
+  );
+  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle, LANE_TEXTS);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
     materializeFail('binding-mismatch', `semantic event ${eventKind} accepted generation ${JSON.stringify(generation.fact_id)} carries no accepted binding — no-write`, eventKind);
@@ -425,7 +357,7 @@ export const laneStartHandler: MesSemanticEventHandler = (event, context): MesSe
     gitBasisHead,
   });
 
-  // Slice classification (contracts.md §4.1.1 / §4.3 / §5.1): a pure
+  // Slice classification (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §4.3 / §5.1): a pure
   // EXISTING_SEAM Slice has NO implementation lane — its obligations are
   // re-proven on the current integrated code reality, so opening a Work/Task
   // lane would fabricate candidate/completion history. A mixed Slice authorizes

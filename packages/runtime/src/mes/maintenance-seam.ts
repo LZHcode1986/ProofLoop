@@ -3,13 +3,13 @@
  * seam (S06-R-D-T01).
  *
  * The independent, bounded, auditable implementation entry for the S06
- * integrity hard-freeze maintenance lane (contracts.md §2.1.5
- * mes-maintenance-recovery-boundary, §3.1 mes-integrity-recovery-branch,
- * §4.2 JIT Work Packet, §5.1.2 MES maintenance implementation branch, §5.3
- * Git worktree lifecycle; architecture.md #/entities/
- * mes-maintenance-recovery-boundary + mes-maintenance-recovery-flow +
- * mes-remediation-risk; acceptance E2E-24 / E2E-26 / STATIC-33; contracts
- * §2.2.4a for the eventual controlled recovery transaction which is NOT
+ * The independent, bounded, auditable implementation entry for the S06
+ * integrity hard-freeze maintenance lane (.agents/contracts/framework/runtime.md#/entities/mes-maintenance-recovery-boundary,
+ * .agents/contracts/framework/runtime.md#/entities/mes-integrity-recovery-branch,
+ * .agents/contracts/framework/execution.md#/entities/jit-work-packet,
+ * .agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership;
+ * acceptance E2E-24 / E2E-26 / STATIC-33; .agents/contracts/framework/runtime.md#/entities/append-only-no-backfill
+ * for the eventual controlled recovery transaction which is NOT
  * executed by this seam).
  *
  * The seam is ENTRY ONLY. It machine-verifies the exact MES_MAINTENANCE
@@ -20,13 +20,13 @@
  * / controller. The real `.proofloop/mes` is consumed strictly as a
  * READ-ONLY frozen tuple; `MES_MAINTENANCE` is an execution mode, not a
  * phase / status / Gate / second state machine. Any failure keeps
- * quarantine, is no-write and is never retried (contracts §2.1.5).
+ * quarantine, is no-write and is never retried (.agents/contracts/framework/runtime.md#/entities/mes-maintenance-recovery-boundary).
  *
  * Entry tuple (all fresh re-readable; any failure → typed no-entry blocker):
  *   1. recovery candidate Thin Plan ref — canonical root-relative and
  *      root-bound re-readable; the frozen S06 accepted Plan
  *      (`delivery/stages/<stage>/plan.md`) is never a valid substitute
- *      (contracts §4.2); byte-freshness is bound against the canonical
+ *      (.agents/contracts/framework/execution.md#/entities/jit-work-packet); byte-freshness is bound against the canonical
  *      project-root Git-tracked candidate at the canonical root HEAD — a
  *      carry-forward maintenance worktree at an older predecessor Plan
  *      commit is not the freshness basis;
@@ -68,7 +68,7 @@ import { canonicalPathWithinRoot, PathReadError, readRootBoundFile } from '../pa
 import { isCanonicalAuthorityRef, isCanonicalRootRelativeRef } from './binding';
 import { resolveGitRoot, readGitHead } from '../git-source';
 
-/** The only execution mode this seam admits (contracts §2.1.5 / §5.1.2). */
+/** The only execution mode this seam admits (.agents/contracts/framework/runtime.md#/entities/mes-maintenance-recovery-boundary / .agents/contracts/framework/runtime.md#/entities/mes-maintenance-recovery-boundary). */
 export const MES_MAINTENANCE_MODE = 'MES_MAINTENANCE' as const;
 
 
@@ -144,7 +144,7 @@ export type MaintenanceSeamErrorCode =
   | 'MAINTENANCE.AUTHORIZATION_MISSING'
   | 'MAINTENANCE.AUTHORIZATION_MISMATCH';
 
-/** Typed no-entry blocker (structured blocker fields, contracts §7). */
+/** Typed no-entry blocker (structured blocker fields, .agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules). */
 export class MaintenanceSeamError extends Error {
   public readonly code: MaintenanceSeamErrorCode;
   public readonly route_code: 'RUNTIME_BLOCKER' = 'RUNTIME_BLOCKER';
@@ -482,7 +482,7 @@ function verifyGitBasis(root: string, basis: MaintenanceGitBasis): string {
   // The MES_MAINTENANCE entry requires a root-bound ISOLATED evidence
   // worktree: the MAIN worktree (identity '.') is never admissible — the
   // S06 hard-freeze keeps main / S06-C / S06-D worktrees zero-write
-  // (contracts §5.3 Git worktree lifecycle; recovery-plan-r3 §MES_MAINTENANCE
+  // (.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership Git worktree lifecycle; recovery-plan-r3 §MES_MAINTENANCE
   // execution binding).
   if (basis.worktree === '.') {
     seamFail(
@@ -631,7 +631,7 @@ export function verifyMaintenanceEntry(root: string, context: MaintenanceEntryCo
       ['stageId'],
     );
   }
-  // contracts §4.2: plan_ref in MES_MAINTENANCE is EXACTLY the current
+  // .agents/contracts/framework/execution.md#/entities/jit-work-packet: plan_ref in MES_MAINTENANCE is EXACTLY the current
   // recovery candidate Thin Plan. Any other ref — the frozen accepted Plan
   // (`delivery/stages/S06/plan.md`), a stale candidate (recovery-plan-r2.md)
   // or any other file — is a typed no-entry blocker.
@@ -651,7 +651,7 @@ export function verifyMaintenanceEntry(root: string, context: MaintenanceEntryCo
     if (typeof ref !== 'string' || !isCanonicalAuthorityRef(ref) || !ref.startsWith('tech-spec/')) {
       seamFail(
         'MAINTENANCE.ENTRY_INVALID',
-        'authority_refs entries must be canonical tech-spec authority refs (e.g. tech-spec/contracts.md#/entities/mes-maintenance-recovery-boundary)',
+        'authority_refs entries must be canonical tech-spec authority refs (e.g. tech-spec/contracts.md#/entities/<product-contract-entity>)',
         ['authority_refs'],
       );
     }
@@ -667,7 +667,7 @@ export function verifyMaintenanceEntry(root: string, context: MaintenanceEntryCo
   // Bind the CURRENT Git-tracked recovery candidate Plan (same-path semantics
   // + freshness): a file that kept the path but lost the recovery candidate
   // semantics (NORMAL / accepted_plan_ref) or drifted from the Git-tracked
-  // candidate is a typed no-entry blocker (contracts §4.2).
+  // candidate is a typed no-entry blocker (.agents/contracts/framework/execution.md#/entities/jit-work-packet).
   verifyRecoveryPlanCandidate(root, basis.plan_ref, gitRoot);
   verifyMaintenanceQuarantine(root);
   const actionToken = verifyAuthorization(basis.actionToken, laneActionToken);

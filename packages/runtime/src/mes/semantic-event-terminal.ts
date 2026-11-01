@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — mechanical catalog family: PROJECT_READY terminal
- * (R5-B / G6, ADR-026 / E2E-33 / STATIC-41, tech-spec/contracts.md §5.1 /
- * §2.2.2, architecture #/entities/mes-operational-transaction-boundary /
+ * (R5-B / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/execution.md#/entities/stage-readiness /
+ * §2.2.2, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary /
  * delivery-cycle-semantics).
  *
  * Brain owns the `PROJECT_READY` authorization and the canonical planned
@@ -20,7 +20,7 @@
  *     bindings (ambiguous / missing → typed no-write);
  *   - fail closed when the current cycle has an open legal HUMAN_REQUIRED
  *     condition (resolveHumanRequiredConditions) — a terminal never closes a
- *     cycle with an unresolved user-decision pause (contracts §5.1);
+ *     cycle with an unresolved user-decision pause (.agents/contracts/framework/execution.md#/entities/stage-readiness);
  *   - resolve the current terminal chain tip (the unique non-referenced
  *     cycle-bearing `project_ready` terminal in the current durable set) and
  *     derive `supersedes_project_ready_ref` (null for a new chain root; the
@@ -37,13 +37,16 @@
  * payload under the same deterministic terminal fact_id is a typed conflict.
  */
 import {
-  isCycleBearingPlanAcceptanceGeneration,
-  resolvePlanAcceptanceGenerationTips,
+  probeCurrentAcceptedGeneration,
 } from './binding';
+import {
+  isCycleClosed,
+} from './cycle';
 import { verifyProjectReadySupportError } from './terminal';
 import { resolveHumanRequiredConditions } from './human-required-oracle';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import { materializeFail } from './materialization-error';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import type {
   MesSemanticEvent,
   MesSemanticEventCatalogEntry,
@@ -51,80 +54,10 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis } from './types';
+import { isNonEmptyString } from './semantic-event-common';
 
 /** The one PROJECT_READY event kind. */
 export const PROJECT_READY_EVENT_KIND = 'project.ready';
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
-}
-
-function isClosedCycle(context: readonly MesFactEnvelope[], cycle: string, eventKind: string): boolean {
-  const terminal = context.find(
-    (fact) => fact.fact_kind === 'project_ready' && fact.delivery_cycle_id === cycle,
-  );
-  if (terminal === undefined) return false;
-  if (!Array.isArray(terminal.planned_stage_ids) || terminal.planned_stage_ids.length === 0) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} legal terminal closure is not re-readable — no-write`, eventKind);
-  }
-  return true;
-}
-
-/** Resolve the unique current open delivery cycle (fail closed). */
-function resolveCurrentOpenCycle(eventKind: string, current: readonly MesFactEnvelope[]): string {
-  const openCycles = new Set<string>();
-  for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isClosedCycle(current, cycle, eventKind)) openCycles.add(cycle);
-  }
-  if (openCycles.size > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} cannot resolve a unique current open delivery cycle（multiple open cycles: ${[...openCycles].sort().join(', ')}）— no-write`,
-      eventKind,
-    );
-  }
-  if (openCycles.size === 1) return [...openCycles][0];
-  materializeFail(
-    'binding-mismatch',
-    `semantic event ${eventKind} has no open delivery cycle — PROJECT_READY requires an accepted Plan generation, no-write`,
-    eventKind,
-  );
-}
-
-/** The unique current accepted generation of one (stage, cycle) cohort. */
-function resolveCurrentAcceptedGeneration(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  cycle: string,
-): MesFactEnvelope | undefined {
-  const resolved = resolvePlanAcceptanceGenerationTips(current);
-  if (!resolved.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve accepted-generation tips: ${resolved.error}`, eventKind);
-  }
-  const cohort = resolved.tips.filter(
-    (fact) =>
-      fact.scope?.stage_id === stageId &&
-      fact.plan_binding?.binding_stage === 'accepted' &&
-      fact.plan_binding.delivery_cycle_id === cycle &&
-      isCycleBearingPlanAcceptanceGeneration(fact),
-  );
-  if (cohort.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohort.length} accepted generations for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no-write`,
-      eventKind,
-    );
-  }
-  return cohort.length === 1 ? cohort[0] : undefined;
-}
 
 /** The terminal's git basis from the event binding (closed shape). */
 function terminalGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBasis {
@@ -142,7 +75,7 @@ function terminalGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBas
   if (!isNonEmptyString(branch)) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.branch must be a non-empty string — no-write`, eventKind);
   }
-  if (!isNonEmptyString(worktree) || worktree.startsWith('/') || worktree.startsWith('./') || worktree.includes('../') || worktree.includes('\\')) {
+  if (!isCanonicalWorktreeIdentity(worktree)) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.worktree must be a canonical root-relative path — no-write`, eventKind);
   }
   return { head, branch, worktree };
@@ -215,7 +148,9 @@ export const projectReadyHandler: MesSemanticEventHandler = (event, context) => 
   // though there is no OPEN cycle left.
   const allCycles = new Set<string>();
   for (const fact of context.current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
+    // Candidate cycles come from the cycle-anchored PLANNING bindings; whether
+    // a candidate is CLOSED is decided only by the owner below.
+    if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') continue;
     const cycle = fact.plan_binding?.delivery_cycle_id;
     if (isNonEmptyString(cycle)) allCycles.add(cycle);
   }
@@ -228,7 +163,9 @@ export const projectReadyHandler: MesSemanticEventHandler = (event, context) => 
   }
   const openCycles = new Set<string>();
   for (const cycle of allCycles) {
-    if (!isClosedCycle(context.current, cycle, eventKind)) openCycles.add(cycle);
+    // (S23-C-T01 / DEV-01) The ONE owner decides closedness over the FULL
+    // accepted-stage support closure: a residual terminal never closes a cycle.
+    if (!isCycleClosed(context.current, cycle)) openCycles.add(cycle);
   }
   let cycle: string;
   if (allCycles.size === 1) {
@@ -266,7 +203,7 @@ export const projectReadyHandler: MesSemanticEventHandler = (event, context) => 
   }
 
   // Open HUMAN_REQUIRED condition of the CURRENT cycle blocks the terminal
-  // (contracts §5.1: "open HUMAN_REQUIRED condition 存在时 terminal write
+  // (.agents/contracts/framework/execution.md#/entities/stage-readiness: "open HUMAN_REQUIRED condition 存在时 terminal write
   // fail closed"). Historical-cycle conditions never count.
   const openConditions = resolveHumanRequiredConditions(context.current, { currentCycleId: cycle });
   if (openConditions.length > 0) {
@@ -280,7 +217,7 @@ export const projectReadyHandler: MesSemanticEventHandler = (event, context) => 
   // Every planned Stage must carry a durable accepted-Plan generation of the
   // SAME cycle (the terminal's support cohort closes against these).
   for (const stageId of planned) {
-    resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
+    probeCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
   }
 
   // Derive the terminal predecessor from the current chain (never caller-

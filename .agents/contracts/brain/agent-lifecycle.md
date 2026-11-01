@@ -72,10 +72,9 @@ User presence is not a lifecycle condition: a user who stops sending messages do
 下一动作均不是 Worker/CV lifecycle 的 close predicate。Integration 与
 `INTEGRATED` 是 Brain/Host 的下游事务，不是 Worker/CV close 的替代条件。
 
-Planner 的 `CANDIDATE_PLAN_READY` 只结束当前 action；Planner 保持 continuation 或
-passive 状态。在 map-absent 分支下，Planner 创建 `delivery/project-stage-map.md`
+Planner 的 `CANDIDATE_PLAN_READY` 仅结束本次 action，不构成 `close_when`。在 map-absent 分支下，Planner 创建 `delivery/project-stage-map.md`
 属于本 action 的合法 output，不因自身输出自动使 Planner 失效；候选 Map 与 candidate
-Plan 在机械 Git boundary（如 `stage-plan` boundary）内容不变时保持 live/passive 状态。
+Plan 在机械 Git boundary（如 `stage-plan` boundary）内容不变时不改变 Planner 语义绑定，也不触发关闭/重置。
 外部 Authority、Map、Stage selection、相关 code reality、branch、trust root 或合法
 scope 的真实变化使旧 Planner fail closed。没有新的 Planner instruction、`idle`、`done`
 或 Link `sent` 不能单独关闭 Planning lifecycle。
@@ -91,6 +90,7 @@ Result 只能由当前 Link reply 加对应 role template 进入 lifecycle。Bra
 - Agent 不生成、不裁剪、不从 Agent Name、pane/session、Link message id 或其他
   transport id 派生 token；不能证明新 token 对当前 lane 唯一时 fail closed，返回
   已有 typed `RUNTIME_BLOCKER` 或 `RESULT_BINDING_MISMATCH`；
+- 不定义 `actionToken` 的 one-shot packet/Result（如 General 普通直派分支）不生成、也不校验 lane token；token 生成/校验仅适用于 schema 定义该字段的 packet/Result（lane 规则见 `framework/execution.md#/entities/task-acceptance-barrier`）；
 - Result 的 role schema、闭集字段、scope、Stage/Slice/Task、mode-specific Plan/Authority、Git basis 与当前 transaction/recovery basis 必须一致；Result id/digest 仅在对应 role template 或 MES fact kind 明确定义时校验。对 `fact_kind: result`，仍执行 MES Contract/Runtime 现有 identity/digest 规则；通用 lifecycle 不为没有这些字段的 Reviewer envelope 发明 identity/hash；SPV Result 必须严格绑定 candidate Plan、referenced Project Stage Map entry 与 exact Git basis；`MES_MAINTENANCE` Worker/CV/Review Result 必须额外绑定 frozen/forensic/audit tuple 与 quarantine/Brain authorization。
 - 缺失、截断、重复、unknown key 或 schema 错误返回 `RESULT_INVALID`；binding、snapshot、token 以及对应 schema 已定义的 digest 错误返回 `RESULT_BINDING_MISMATCH`；两者均 no-write；
 - reply 只出现一次且关联当前 packet；`sent`、pane 状态、Agent state、claim clarification 和
@@ -98,27 +98,15 @@ Result 只能由当前 Link reply 加对应 role template 进入 lifecycle。Bra
 
 `NORMAL` 下 formal Result 由 Brain 校验并转化为经授权的 semantic event，由 MES operational transaction layer materialize；Brain 不组装 full snapshot、retention 或 canonical relation identity。
 `RECOVERY_REBASELINE` 下 Planner/SPV Result 与 `MES_MAINTENANCE` 下 Worker/CV/Review Result 都是结构化 Link evidence：前者绑定 recovery-aware candidate Plan、Map/Authority/Git exact tuple，后者绑定 recovery candidate、current Authority/Git、frozen/forensic/audit exact tuple 与 bounded authorization；两者都不要求或声称 current NORMAL MES work identity/resultRef。`PLAN_READY` 在 maintenance/recovery Authority closure、isolated implementation/CV/Review、fresh exact-bound recovery candidate/SPV 与 controlled recovery transaction 之前不 materialize 为 MES PVR/PA 或 `recovery_baseline`。
-Stage Reviewer envelope 按 `.agents/contracts/brain/stage-review.md` 作为 Brain 接纳前的 role-specific structured input，不要求预先存在 durable `resultRef`；只有 normal Stage Review 且 Brain 发起对应 semantic event 时，MES transaction layer 才按 fact kind materialize `fact_kind: result`、Finding/Stage relation 与既有 identity/digest 规则。Maintenance Review 只接纳 Git/Link evidence，不 materialize MES Finding/Stage/terminal fact。accepted Stage/Finding 支持事实所需的 `result_ref` 由 transaction layer 从 canonical durable relation 产生或 exact-validate。
+Stage Reviewer envelope 按 `.agents/contracts/brain/stage-review.md` 作为 Brain 接纳前的 role-specific structured input，不要求预先存在 durable `resultRef`；只有 normal Stage Review 且 Brain 发起 Review PASS Evidence publish 时，accepted Stage 的正式接纳才经 flow-evidence-owner 发布为 Evidence unit（accepted-stage support 视图由单一 owner 重建），MES 只为 Execute family materialize。Maintenance Review 只接纳 Git/Link evidence，不 materialize MES Finding/Stage/terminal fact。accepted Stage/Finding 支持事实所需的 `result_ref` 由 Evidence publish 的单一 owner 从 canonical durable relation 产生或 exact-validate。
 
 ### 4.1 Worker Task Result ACK
 
 Worker 在 Slice lane 内执行被投影的 current Task。每个 Step 由 Brain 按 Execute Flow Contract（`.agents/contracts/brain/execute.md`）选择并投影 current Task（完整 selection/projection 由 execute.md 唯一持有）；Worker 只执行被投影的 current Task，不自行选择或重排 successor，不接收 future Task body。Brain 只接纳 Result 并返回非 durable、
 closed `TASK_RESULT_ACK`：
 
-```yaml
-kind: TASK_RESULT_ACK
-executionMode: NORMAL | MES_MAINTENANCE
-stageId: <stage-id>
-sliceId: <slice-id>
-taskId: <task-id>
-actionToken: <current Slice-lane dispatch token>
-resultId: <opaque id from submitted Task Result>
-resultDisposition: ACCEPTED | REJECTED
-continuationDisposition: CONTINUE | PAUSE
-acceptedResultRef: <NORMAL + ACCEPTED only>
-validatedGitBasis: <validated Result/evidence basis>
-reasonCode: <required for REJECTED or PAUSE>
-```
+envelope 的完整字段闭集（字段名/大小写/类型/必填与条件/enums/闭集组合）唯一由 `.agents/skills/worker/references/worker-template.md`「Brain acceptance ACK（transport/control，非 Result）」持有，本 lifecycle 不复制字段清单；闭集组合与 `actionToken`/`resultId` 幂等规则另见 `.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier`。
+机械入口：ACK 与 Result 的构造/接收端校验经 `packages/runtime/src/envelope/worker-cv-family.ts` 同源入口（同一实现提供 construct 与 validate）；字段闭集由 worker-template / task-acceptance-barrier 持有，本 lifecycle 不复制。
 
 只允许 `ACCEPTED + CONTINUE`、`ACCEPTED + PAUSE`、`REJECTED + PAUSE`。ACK 不得包含 `next_task_id`、`next_action`、`recommended_action`、producer instruction、Receipt、Gate 或 admission credential。`NORMAL + ACCEPTED` 必须有 `acceptedResultRef`；`MES_MAINTENANCE` 或 REJECTED 禁止该字段；`validatedGitBasis` 必填；`MES_MAINTENANCE` 的 ACK 只表示 Brain 接纳 Git/Link evidence，不表示 MES Task completion；`ACCEPTED + CONTINUE` 不得有 `reasonCode`。
 
@@ -127,7 +115,7 @@ reasonCode: <required for REJECTED or PAUSE>
 不同 payload 返回 `RESULT_INVALID`；stale token 返回 `RESULT_BINDING_MISMATCH`。
 ACK 丢失或 Brain 重启时，`NORMAL` 先从可靠接纳依据（MES 记录或其他可重读可靠来源）重建等价 ACK，再按需恢复安全 MES projection；`MES_MAINTENANCE` 从 recovery Plan、Git refs/commits、frozen digest/count 与 forensic/audit 重建，不创建 ack-log、maintenance result store 或第二 result store。
 
-`ACCEPTED + CONTINUE` 后，下一 Task 的选择 / projection 只按 `execute.md` §2.2；准备消费 predecessor 或复用旧成果时读取 `tech-spec/contracts.md` §§2.0、4.3。本 lifecycle 只处理 ACK 后的 continuation，不在 ACK 中携带 successor 指令。
+`ACCEPTED + CONTINUE` 后，下一 Task 的选择 / projection 只按 `execute.md` §2.2；准备消费 predecessor 或复用旧成果时读取 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`、`.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier`。本 lifecycle 只处理 ACK 后的 continuation，不在 ACK 中携带 successor 指令。
 
 ## 5. Continuation branches
 
@@ -149,7 +137,7 @@ Planner continuation 绑定同一语义 Planning basis：
 
 在 map-absent 分支下（active `delivery/project-stage-map.md` 缺失），Planner 首次创建公共 Map 属于本 action 的正向 output，不因自身写入 Map 输出而自动判定为 basis 变化使 Planner 失效。
 
-`stage-plan` mechanical Git boundary 只记录相同 candidate blob（包含 candidate Plan 与 candidate Map entry）推进 HEAD 时，内容未发生实质变更，不单独使 Planner continuation 失效；候选 Map 与 candidate Plan 在机械 Git boundary 前后保持 live/passive 状态。
+`stage-plan` mechanical Git boundary 只记录相同 candidate blob（包含 candidate Plan 与 candidate Map entry）推进 HEAD 时，内容未发生实质变更，不单独使 Planner continuation 失效；候选 Map 与 candidate Plan 在机械 Git boundary 前后不改变 Planner 语义绑定，也不触发关闭/重置。
 
 外部 Authority、既有 Map、Stage selection、相关 code reality、branch、trust root 或合法 planning write scope 发生真实变化时，旧 Planner 必须 fail closed，进入 fresh/recovery，不沿用旧结论，也不依赖 hidden session 恢复。accepted Plan binding 建立后，当前 Stage Planning 正常关闭。
 
@@ -187,6 +175,8 @@ Brain 形成 FINDING_DISPOSITION：
 - 若接纳 problem claim，Brain 确定 route 并指派 repair owner（如 General 或 Worker）或 route Planning / Research；
 - repair owner 自主决定 bounded HOW，Brain 与 Reviewer 均不替代 repair owner 构造 technical repair design。
 
+Brain 仲裁 Reviewer Finding 并指派 repair owner 后，若当前没有新的有效 Review action，Reviewer 的既有 lifecycle binding 按 §3 保持有效，Brain 直接推进 repair owner 的工作；该保留不产生 Herdr Link 消息或 ACK。需要 claim clarification 时按本节既有条件处理；修复完成后，依据当前 Git、Plan、Authority 与 Reviewer binding 选择 recheck 或 fresh/reset。
+
 Repair owner 完成修复后，Brain 只重读本次 recheck 所需的 Git、Result/Finding、Plan、Authority 和 basis，并按以下条件选择 continuation 或 fresh：
 
 - `code-verifier` / `stage-reviewer`：target/basis、Stage/Slice/Plan/snapshot、identity
@@ -210,7 +200,7 @@ LOSS_DETECTED → REHYDRATE → BINDING_CHECK → RECOVER | REUSE | FRESH
 ```
 
 `LOSS_DETECTED` 包括 Agent/pane/session 丢失、Brain 重启、Link reply 丢失和 Host
-退出。Brain 先读取 `tech-spec/contracts.md` §2.0「恢复依据」，仅对受影响 role 按下列 mode-specific 输入重建 basis，再执行 binding check 与 Result revalidation：
+退出。Brain 先读取 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「恢复依据」，仅对受影响 role 按下列 mode-specific 输入重建 basis，再执行 binding check 与 Result revalidation：
 
 - `NORMAL`：canonical Authority、`delivery/project-stage-map.md`（active Map entry）、Planner candidate Plan（含 `project_stage_map_ref`）或 Execute/CV/Review accepted Plan、可靠接纳成果与结构化 Result/Finding、Git/worktree reality，可信 MES facts 参与追溯；`MES_MAINTENANCE` 不读取 normal work/result facts。
 - `RECOVERY_REBASELINE`：root-bound forensic incident + read-only audit + current recovery Authority + candidate Plan/Map/Git tuple；`MES_MAINTENANCE`：recovery candidate Plan + current Technical Authority + Git candidate/integration evidence + frozen snapshot exact digest/count + forensic/audit refs + Brain bounded authorization；两者不读取或声称 current NORMAL MES work/result，`PLAN_READY` 在 baseline/maintenance evidence closure 前不写 MES。
@@ -222,7 +212,7 @@ LOSS_DETECTED → REHYDRATE → BINDING_CHECK → RECOVER | REUSE | FRESH
 | Reviewer session/Agent 丢失或 trust 不可证明 | fresh Reviewer | 完整独立初审；不恢复历史未接纳推论 |
 | One-shot 缺少有效 Result | fresh one-shot 或 typed blocker | 不把旧状态当完成 |
 | binding/scope/snapshot/target/basis（含 Map basis）改变或缺失 | `fresh` 或对应 recovery | 返回 `LIFECYCLE_CONTINUATION_BLOCKED` 或 `REVIEW_RESET_REQUIRED`；不依赖 hidden session |
-| unsafe shared MES writer integrity incident | 先读 `tech-spec/contracts.md` §2.0「故障影响」判定当前 lifecycle 动作；writer 修复入口读 `mes.md` 的 `mes-maintenance-recovery-boundary` | public status is observation only；按该 boundary 复核 maintenance binding / quarantine / authorization，保留现场，不自动 retry/history surgery |
+| unsafe shared MES writer integrity incident | 先读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」判定当前 lifecycle 动作；writer 修复入口读 `mes.md` 的 `mes-maintenance-recovery-boundary` | public status is observation only；按该 boundary 复核 maintenance binding / quarantine / authorization，保留现场，不自动 retry/history surgery |
 
 Recovery 不覆盖用户已有 code、Evidence、projection 或其他 durable artifact；不使用
 checkout、重写、stash 或隐藏 session 清理未知状态。若 Map basis 丢失或无法从 candidate Plan
@@ -254,6 +244,6 @@ pane/session、claim clarification 和旧 Result 不作为新 cycle 的 authorit
   scope 已由对应 owner 核对；
 - branch 与当前 role、identity、snapshot、review basis 相符；
 - Result 已完成 schema、digest、scope、唯一性和 `actionToken` 校验；
-- formal 业务结论已经由 MES transaction layer 按模式 materialize，或 maintenance/recovery evidence 已满足其独立 seam 的 no-write/审计规则，或 typed blocker/no-write 已保留并给出恢复方向；
+- formal 业务结论已经由 Evidence publish（flow-evidence-owner）按模式发布，或 maintenance/recovery evidence 已满足其独立 seam 的 no-write/审计规则，或 typed blocker/no-write 已保留并给出恢复方向；
 - 没有用 Agent narrative、Link delivery、pane/session、claim clarification、checkbox 或 progress
   投影替代 MES/Git authority。

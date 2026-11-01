@@ -3,14 +3,14 @@
  * resolver (S02-A-T01).
  *
  * Parses the canonical project-level Rolling-Wave Map artifact
- * (`delivery/project-stage-map.md`, tech-spec/contracts.md §4.0) — a closed
+ * (`delivery/project-stage-map.md`, .agents/contracts/framework/planning.md#/entities/project-stage-map-contract) — a closed
  * Markdown table whose columns are Stage / depends_on / 目标（独立交付
  * outcome）/ entry criteria / Authority refs — into typed `StageMapEntry`
  * values, and resolves a Thin Plan's `project_stage_map_ref`
- * (`delivery/project-stage-map.md#<stage-id>`, contracts §4.1) to the
+ * (`delivery/project-stage-map.md#<stage-id>`, .agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract) to the
  * referenced entry.
  *
- * This is a PURE function seam (STATIC-21 / contracts §4.1):
+ * This is a PURE function seam (STATIC-21 / .agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract):
  *   - it reads no MES facts, writes no store, touches no Git state and never
  *     reads any Authority text other than the Map markdown passed in;
  *   - a Thin Plan binds the Map entry through the ref + the same candidate
@@ -20,14 +20,14 @@
  *     rejected, and readiness is never part of a typed entry.
  *
  * Every failure is a typed `StageMapResolutionError` carrying tech-spec
- * contracts §7 `PLAN_GAP` semantics: missing/empty artifact, invalid map
+ * .agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules `PLAN_GAP` semantics: missing/empty artifact, invalid map
  * ref, malformed table shape, duplicate stage ids, an operational-readiness
  * column, or an unknown entry id — never guessed or papered over.
  */
 import { isCanonicalStageId } from './stage-id';
 import { isCanonicalAuthorityRef } from '../mes/binding';
 
-/** Single canonical active project-map path (STATIC-21 / contracts §4.0). */
+/** Single canonical active project-map path (STATIC-21 / .agents/contracts/framework/planning.md#/entities/project-stage-map-contract). */
 export const CANONICAL_PROJECT_STAGE_MAP_PATH = 'delivery/project-stage-map.md' as const;
 
 /** The closed set of typed fields a Map entry carries (PO-S02-A-01). */
@@ -52,7 +52,7 @@ export const STAGE_MAP_ENTRY_FIELDS: readonly StageMapEntryField[] = [
  * the raw (trimmed) cell texts: `depends_on` / `goal` / `entry_criteria` /
  * `authority_refs` are predicate definitions or compressed ref cells, so the
  * seam keeps them opaque instead of inventing a grammar the Authority does
- * not define (contracts §4.0). Operational readiness is never a field.
+ * not define (.agents/contracts/framework/planning.md#/entities/project-stage-map-contract). Operational readiness is never a field.
  */
 export interface StageMapEntry {
   /** Canonical Stage ID (`^S\d+$`); unique within one Map. */
@@ -252,7 +252,7 @@ export function parseStageMap(mapMarkdown: string): readonly StageMapEntry[] {
  *
  * @throws {StageMapResolutionError} for invalid map refs, missing/empty
  *   artifacts, malformed tables, duplicate stage ids and unknown entries
- *   (contracts §7 `PLAN_GAP` semantics — no second operational state source).
+ *   (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules `PLAN_GAP` semantics — no second operational state source).
  */
 export function resolveStageMapEntry(mapMarkdown: string, ref: string): StageMapEntry {
   if (typeof ref !== 'string' || !isCanonicalAuthorityRef(ref)) {

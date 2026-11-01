@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — mechanical catalog family: HUMAN_REQUIRED resolution
- * (R5-C / G6, ADR-026 / E2E-33 / STATIC-41, tech-spec/contracts.md §2.2.4 /
- * §5.1, architecture #/entities/mes-operational-transaction-boundary).
+ * (R5-C / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/human-required-condition /
+ * §5.1, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
  *
  * Brain-owned Finding-level HUMAN_REQUIRED condition closure. ONE high-level
  * semantic event `human_required.resolve` makes the Runtime:
@@ -26,10 +26,11 @@
  * plan binding / work identity / digest.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import { materializeFail } from './materialization-error';
 import { resolveHumanRequiredResolutionLegalityError } from './human-required-oracle';
 import { planningAcceptanceHandler } from './semantic-event-planning';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import type {
   MesSemanticEvent,
   MesSemanticEventCatalogEntry,
@@ -37,25 +38,10 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
 
 /** The one HUMAN_REQUIRED-resolution event kind. */
 export const HUMAN_REQUIRED_RESOLUTION_EVENT_KIND = 'human_required.resolve';
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
 
 /** The git basis for the durable resolution record. */
 function resolutionGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBasis {
@@ -73,7 +59,7 @@ function resolutionGitBasis(event: MesSemanticEvent, eventKind: string): MesGitB
   if (!isNonEmptyString(branch)) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.branch must be a non-empty string — no-write`, eventKind);
   }
-  if (!isNonEmptyString(worktree) || worktree.startsWith('/') || worktree.startsWith('./') || worktree.includes('../') || worktree.includes('\\')) {
+  if (!isCanonicalWorktreeIdentity(worktree)) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.worktree must be a canonical root-relative path — no-write`, eventKind);
   }
   return { head, branch, worktree };

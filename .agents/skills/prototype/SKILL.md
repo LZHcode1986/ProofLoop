@@ -18,9 +18,7 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 
 ## Entry conditions
 
-- Brain 派发一个 bounded prototype request，packet 携带 Hard Part ID、Prototype ID、Base Ref、Branch Name、
-  Worktree Path、Tech Spec Refs、Validation Question、Success/Failure Criteria、Environment、Cleanup Continuation、
-  Checkpoint Commit、External Research Status；
+- Brain 派发一个 bounded prototype request，packet 字段、类型与必填以 `.agents/contracts/brain/prototype.md` §Required fields 为唯一来源；
 - `.agents/contracts/brain/prototype.md` 是字段与结果的唯一 Contract；
   `.agents/contracts/brain/technical-unknown.md` 定义 Brain 的跨阶段路由与结果吸收边界；Prototype 不直接写 Architecture Authority；
 - lifecycle 为 continuation：见 `.agents/contracts/brain/agent-lifecycle.md` §5（含 §5.3 研究分支）；本 Skill
@@ -32,24 +30,20 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 1. 读取 Hard Part question、成功/失败标准、环境约束和 packet 指定的 worktree/branch 绑定。
 2. 查阅本地代码、版本和依赖；缺少外部事实时返回 `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED`。
 3. 构造最小实验或 fixture，执行实际命令并记录 expected/actual result、约束和 remaining unknowns。
-4. 返回 Contract 规定的 `TECHNICAL_RESULT_READY` 结果，或带 `route_code`、`subtype`、`invalidation_scope`、
-   `resume_target` 的 typed blocker。
+4. 返回契约规定的结构化 Result（schema 见 `.agents/contracts/brain/prototype.md` §Expected results）；无法得出结论或需要研究/遇到运行环境失败时返回对应的 typed blocker（触发时机见下节）。
 
 ## Mode / branch
 
 字段与枚举读 Contract，不在此复制第二份 schema：
 
-- 正常完成：`TECHNICAL_RESULT_READY`（producer=`Prototype`）+ `status: VALIDATED | ASSUMPTION_REJECTED`；`ASSUMPTION_REJECTED` 是实验结果，Brain 按 `technical-unknown.md` 路由并由当前 owner 吸收。
+- 正常完成：`TECHNICAL_RESULT_READY`（producer=`Prototype`）+ `status` 闭集；`ASSUMPTION_REJECTED` 是实验结果，Brain 按 `technical-unknown.md` 路由并由当前 owner 吸收。完整字段/闭集见 `.agents/contracts/brain/prototype.md` §Normal completion。
 - `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED`：见下节。
-- `TECHNICAL_UNKNOWN / PROTOTYPE_INCONCLUSIVE`、`RUNTIME_BLOCKER`：带 `route_code`/`subtype`/`resume_target` 的
-  typed blocker。
+- `TECHNICAL_UNKNOWN / PROTOTYPE_INCONCLUSIVE`、`RUNTIME_BLOCKER`：typed blocker，字段/闭集见 `.agents/contracts/brain/prototype.md` §Expected results。
 
 ## RESEARCH_REQUIRED 与原绑定 continuation
 
-- Prototype 返回 `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED`（携带 `research_question`、`suggested_owner: Researcher`、
-  `resume_target.owner: Prototype`）时，Brain 以独立 one-shot lifecycle 调度 `researcher`（见 lifecycle §5.3）。
-- Researcher 返回并被验证后，只有 Prototype ID、Hard Part、worktree、Base Ref、Validation Question、
-  Context/Plan/snapshot 仍 current 时，原 Prototype 才可 continuation；否则 fresh/recovery。
+- Prototype 返回 `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED` 时，Brain 以独立 one-shot lifecycle 调度 `researcher`（见 lifecycle §5.3）。Result 字段、`suggested_owner`/`resume_target` 规则见 `.agents/contracts/brain/prototype.md` §Research required。
+- Researcher 返回并被验证后，只有原 prototype binding（Prototype ID、Hard Part、worktree、Base Ref、Validation Question、Plan/Authority、snapshot）仍 current 时，原 Prototype 才可 continuation；否则 fresh/recovery。currentness 规则见 `.agents/contracts/brain/prototype.md` §Research continuation 与 lifecycle §5.3。
 - Researcher 不变成长驻协作者，也不通过第二通道返回；Prototype 不在等待研究期间自行推进或臆造结论。
 
 ## Mutation boundary
@@ -83,6 +77,7 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 ## Result discipline
 
 - Result 字段、枚举和 route code 只读 Prototype Contract，不发明第二份 schema。
+- 机械接口：Prototype Dispatch/Result（normal completion 与三类 route）的发送前构造/校验与接收端校验经 `packages/runtime/src/envelope/research-prototype-message.ts` 同源入口（同一 schema 驱动 construct/validate；字段闭集、status 枚举与路由对见 `.agents/contracts/brain/prototype.md`，本 Skill 不复制）。
 - `actionToken` 与当前 dispatch 一致；不自行发明、复用旧 token 或用 message id 代替。
 - 跨 Agent 只经 Herdr Link 回复原 dispatch；Link envelope 保持 `herdr-link/1` opaque，Agent Name、pane/session
   与 Link message id 只用于临时路由，不写入 Runtime-owned authority。

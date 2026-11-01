@@ -64,6 +64,6 @@ resume_target:
 ## Persistence rules
 
 - Researcher and Prototype never write PRD, Tech Spec, MES, Git boundary, or another Agent's result.
-- Brain is the only route/authorization owner; MES operational transaction layer is the only durable operational fact mutator. A verified result is evidence for the current owner; it does not directly mutate `tech-spec/architecture.md`, `tech-spec/contracts.md`, `tech-spec/acceptance.md`, a Thin Plan, or MES.
+- Brain is the only route/authorization owner; MES operational transaction layer is the only durable operational fact mutator（`.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary`）. A verified result is evidence for the current owner; it does not directly mutate `tech-spec/architecture.md`, `tech-spec/contracts.md`, `tech-spec/acceptance.md`, a Thin Plan, or MES.
 - If the verified conclusion changes a canonical decision, the appropriate Propose owner updates that one canonical owner and invalidates real downstream work as required.
 - No separate Hard Part phase, status, extra Gate, or fifth lifecycle is created; technical results are absorbed by the current owner.

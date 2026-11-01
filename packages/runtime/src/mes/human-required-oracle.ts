@@ -1,5 +1,5 @@
 /**
- * HUMAN_REQUIRED condition oracle (A4 / contracts.md §2.2.4).
+ * HUMAN_REQUIRED condition oracle (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition).
  *
  * Pure projection predicate — NO durable open fact is created. The durable
  * basis of a HUMAN_REQUIRED condition is the Brain arbitration event: an

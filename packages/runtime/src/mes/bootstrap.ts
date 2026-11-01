@@ -34,7 +34,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { isSha256Hex, VNEXT_REF_GRAMMAR_RE, CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import { canonicalPathWithinRoot, openNoFollowRead, readRootBoundFile } from '../path-guard';
 import { MES_SCHEMA_VERSION } from './types';
 import type { MesFactEnvelope, MesGitBasis } from './types';
@@ -61,7 +61,7 @@ export type MesAnomalyCounterKey = (typeof MES_ANOMALY_COUNTERS)[number];
 
 /**
  * Closed per-Stage phase set for the status tuple
- * (contracts.md §5.1): the phase is VALIDATED, never derived or migrated
+ * (.agents/contracts/framework/execution.md#/entities/stage-readiness): the phase is VALIDATED, never derived or migrated
  * (HP-001 / STATIC-05).
  */
 export const MES_STATUS_PHASES = [
@@ -502,10 +502,10 @@ export function readMesSeedRecord(root: string): MesSeedRecord | null {
  * Missing or mismatched expected facts fail closed; corrupt records still
  * fail closed rather than guessing.
  */
-export function isMesSeeded(root: string): boolean {
+export function isMesSeeded(root: string, select?: (rawFacts: readonly unknown[]) => readonly unknown[]): boolean {
   const record = readMesSeedRecord(root);
   if (record === null) return false;
-  return snapshotMatchesExpected(root, seedRecordToInput(record));
+  return snapshotMatchesExpected(root, seedRecordToInput(record), select);
 }
 
 /** Reconstruct the seed input from a persisted seed record. */
@@ -529,14 +529,50 @@ function seedRecordToInput(record: MesSeedRecord): MesBootstrapSeedInput {
  * operational facts may coexist without changing the seeded state. Missing or
  * mismatched expected facts remain fail-closed; corrupt records/snapshots
  * still fail closed rather than guessing.
+*
+ * (pointer-first repair) An optional working-set `select` (the DAILY
+ * observation path) checks the expected seed-owned facts per-fact against
+ * the SCOPED working set:
+ *   - an expected seed fact that falls INSIDE the read range must match
+ *     byte-identically (in-range corruption still fails closed);
+ *   - an expected seed fact OUTSIDE the range is satisfied when it is STILL
+ *     PRESENT in the durable raw snapshot (a legacy plain seed fact of a
+ *     completed old Stage — readable offline, never part of the daily global
+ *     read set, so it must not gate the daily observation) and unsatisfied
+ *     when it is GENUINELY ABSENT (a missing/crash store keeps failing
+ *     closed: `readRawFacts()` container-validates without per-fact
+ *     validation, so presence is provable without validating the polluted
+ *     out-of-range carriers that the selection excludes).
+ * The write path / direct API calls keep the default FULL read.
  */
-function snapshotMatchesExpected(root: string, validated: MesBootstrapSeedInput): boolean {
+function snapshotMatchesExpected(
+  root: string,
+  validated: MesBootstrapSeedInput,
+  select?: (rawFacts: readonly unknown[]) => readonly unknown[],
+): boolean {
   const store = new MesSnapshotStore(root);
-  const actual = store.read();
   const expected = buildSeedFacts(validated);
+  if (select === undefined) {
+    const actual = store.read();
+    return expected.every((expectedFact) => {
+      const matches = actual.filter((fact) => fact.fact_id === expectedFact.fact_id);
+      return matches.length === 1 && canonicalStringify(matches[0]) === canonicalStringify(expectedFact);
+    });
+  }
+  const selected = store.readScoped(select);
+  const rawPresence = new Set(
+    store
+      .readRawFacts()
+      .map((raw) => (typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>).fact_id : undefined))
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
   return expected.every((expectedFact) => {
-    const matches = actual.filter((fact) => fact.fact_id === expectedFact.fact_id);
-    return matches.length === 1 && canonicalStringify(matches[0]) === canonicalStringify(expectedFact);
+    const inRange = selected.filter((fact) => fact.fact_id === expectedFact.fact_id);
+    if (inRange.length > 0) {
+      return inRange.length === 1 && canonicalStringify(inRange[0]) === canonicalStringify(expectedFact);
+    }
+    // Out-of-range expected seed fact: satisfied iff still durable in raw.
+    return rawPresence.has(expectedFact.fact_id);
   });
 }
 
@@ -730,6 +766,24 @@ export function readMesSnapshotFacts(root: string): MesFactEnvelope[] {
   return new MesSnapshotStore(root).read();
 }
 
+/**
+ * (S19-A-T01 / PO-S19-A-01) Range-scoped snapshot-facts read for the daily
+ * observation entry: identical root-bound / container fail-closed semantics as
+ * `readMesSnapshotFacts`, but only the facts returned by the caller's
+ * working-set selector are parsed into validated envelopes — the daily
+ * observation's read set IS the selection (the write path keeps using the full
+ * `readMesSnapshotFacts` to preserve unrelated facts).
+ */
+export function readMesSnapshotFactsScoped(
+  root: string,
+  select: (rawFacts: readonly unknown[]) => readonly unknown[],
+): MesFactEnvelope[] {
+  if (typeof root !== 'string' || root.length === 0) {
+    seedFail('escape', 'store root must be a non-empty path');
+  }
+  return new MesSnapshotStore(root).readScoped(select);
+}
+
 /** Root-relative MES initialization metadata location (same MES dir as seed/snapshot). */
 export const MES_INIT_REL = path.join('.proofloop', 'mes', 'init.json');
 
@@ -875,8 +929,27 @@ export function readMesInitRecord(root: string): MesInitRecord | null {
 }
 
 /**
+ * (post-terminal conformance audit repair) True when the store's readable
+ * durable facts carry a legal `recovery_baseline` fact: an authorized
+ * controlled recovery established the current MES basis. A post-recovery
+ * store is initialized by that recovery epoch — no `init.json` / seed
+ * reconstruction is required, and a retained legacy seed record whose
+ * seed-owned facts were superseded (append-only-no-backfill) is
+ * non-authorizing compatibility history, never a corrupt seed.
+ */
+function hasLegalRecoveryBaseline(
+  root: string,
+  select?: (rawFacts: readonly unknown[]) => readonly unknown[],
+): boolean {
+  const facts = select === undefined ? readMesSnapshotFacts(root) : readMesSnapshotFactsScoped(root, select);
+  return facts.some((fact) => fact.fact_kind === 'recovery_baseline');
+}
+
+/**
  * True when the MES infrastructure is initialized: a valid init record
- * exists, OR a valid existing seed-backed store exists.
+ * exists, OR a valid existing seed-backed store exists, OR the durable facts
+ * carry a legal `recovery_baseline` post-recovery epoch (which supersedes the
+ * retained legacy seed epoch).
  *
  * For a seed-backed store this requires the SAME complete-legality as
  * `isMesSeeded`: a valid seed record AND every expected seed-owned fact
@@ -886,18 +959,30 @@ export function readMesInitRecord(root: string): MesInitRecord | null {
  * fails closed rather than guessing. Corrupt / unreadable records also
  * fail closed.
  */
-export function isMesInitialized(root: string): boolean {
+export function isMesInitialized(
+  root: string,
+  select?: (rawFacts: readonly unknown[]) => readonly unknown[],
+): boolean {
   if (typeof root !== 'string' || root.length === 0) {
     seedFail('escape', 'store root must be a non-empty path');
   }
   if (readMesInitRecord(root) !== null) return true;
+  // (post-terminal conformance audit repair) A store whose readable durable
+  // facts carry a legal `recovery_baseline` epoch is a post-recovery store:
+  // the authorized controlled recovery established the current MES basis, so
+  // the store is initialized WITHOUT creating `init.json` and without
+  // rewriting seed/snapshot. A retained legacy seed record whose seed-owned
+  // facts were superseded by that recovery epoch (and deliberately not
+  // backfilled) is non-authorizing compatibility history — never a
+  // corrupt-seed failure.
+  if (hasLegalRecoveryBaseline(root, select)) return true;
   const seedRecord = readMesSeedRecord(root);
   if (seedRecord === null) return false;
   // Existing seed-backed store: must be a legal, complete store (seed record
   // + matching seed-owned snapshot facts). A store whose snapshot is missing
   // or inconsistent with its seed is NOT initialized — fail closed; never
   // let a broken seed become initialized by presence of the record alone.
-  if (!isMesSeeded(root)) {
+  if (!isMesSeeded(root, select)) {
     seedFail(
       'corrupt-seed',
       'existing seed-backed store is not fully seeded (seed record / snapshot facts mismatch) — not initialized',
@@ -915,6 +1000,10 @@ export function isMesInitialized(root: string): boolean {
  * - A valid existing seed-backed store (no init record, `isMesSeeded`
  *   holds): considered initialized WITHOUT creating `init.json` and without
  *   rewriting seed/snapshot (mes.md "MES initialization" / Step 4.2).
+ * - A post-recovery store (legal durable `recovery_baseline` epoch, no init
+ *   record): considered initialized WITHOUT creating `init.json` and without
+ *   rewriting seed/snapshot; a retained legacy seed record superseded by the
+ *   recovery epoch is non-authorizing compatibility history.
  * - A present seed-backed store that is NOT fully seeded (seed record
  *   parses but snapshot misses/mismatches expected seed-owned facts): fail
  *   closed — never legalize an inconsistent store by writing init.json,
@@ -924,7 +1013,7 @@ export function isMesInitialized(root: string): boolean {
  * - A present-but-corrupt init record: fail closed (never silently rewritten).
  *
  * @returns the current init record, or `null` when the store is
- * seed-backed (no init.json created).
+ * seed-backed or post-recovery (no init.json created).
  * @throws {MesBootstrapError} on any fail-closed condition.
  */
 export function initializeMes(root: string): MesInitRecord | null {
@@ -933,6 +1022,11 @@ export function initializeMes(root: string): MesInitRecord | null {
   }
   const existingInit = readMesInitRecord(root);
   if (existingInit !== null) return existingInit;
+  // (post-terminal conformance audit repair) A post-recovery store is
+  // initialized by its authorized controlled recovery epoch: no `init.json`
+  // is created and the retained legacy seed record / snapshot are never
+  // rewritten or backfilled (append-only-no-backfill).
+  if (hasLegalRecoveryBaseline(root)) return null;
   const seedRecord = readMesSeedRecord(root);
   if (seedRecord !== null) {
     // Seed-backed store: only a fully legal store (matching seed-owned

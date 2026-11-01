@@ -22,6 +22,8 @@ import * as path from 'node:path';
 import { canonicalPathWithinRoot } from '../path-guard';
 import { readRootBoundFile } from '../vnext';
 import { BOUNDARY_TYPES } from '../git-boundary';
+import { EVIDENCE_FAMILY_KEYS } from '../evidence/flow-evidence';
+import { canonicalStringify } from '../canonical';
 
 // ============================================================
 // Version / schema
@@ -68,13 +70,18 @@ export const CLI_EXIT = {
 export const CANONICAL_DOMAINS = [
   // CLI cutover: the remaining domains are the mechanical deterministic
   // Git boundary adapter, the dedicated mechanical Integration adapter, the
-  // mechanical Git worktree seam (create/list/remove) and the mechanical MES
+  // mechanical Git worktree seam (create/list/remove), the mechanical MES
   // persistence adapter (`mes materialize`; high-level semantic events only —
-  // never routing, dispatch or next action).
+  // never routing, dispatch or next action) and the controlled Flow Evidence
+  // mechanical entry (`evidence publish|read`; the ONLY public entry that can
+  // select the controlled `evidence-publish` purpose — public `boundary close`
+  // can never choose that purpose or a destination).
   'boundary',
   'integration',
   'worktree',
   'mes',
+  'evidence',
+  'envelope',
 ] as const;
 
 export type CanonicalDomain = (typeof CANONICAL_DOMAINS)[number];
@@ -89,6 +96,8 @@ export const DOMAIN_REGISTRY: Readonly<Record<CanonicalDomain, DomainRegistryEnt
   integration: { domain: 'integration', operations: ['apply'] },
   worktree: { domain: 'worktree', operations: ['create', 'list', 'remove'] },
   mes: { domain: 'mes', operations: ['materialize'] },
+  evidence: { domain: 'evidence', operations: ['publish', 'read'] },
+  envelope: { domain: 'envelope', operations: ['construct', 'validate'] },
 };
 
 export function isCanonicalDomain(value: string): value is CanonicalDomain {
@@ -111,6 +120,20 @@ export interface CliCommand {
 export interface CliFinding {
   readonly code: string;
   readonly message: string;
+  /**
+   * (claim-3 / PO-S11-A-11 + contracts §9.1) Optional ACTUAL Git/evidence
+   * state captured at an in-transaction publish failure — head / staged
+   * index / worktree dirty set / published unit paths. Carried on the public
+   * typed persistence outcome so the Brain-facing result can distinguish a
+   * zero-write refusal from a failure that preserved partial worktree/index
+   * material (never a retry/reset/stash, never "rolled back").
+   */
+  readonly state_report?: {
+    readonly head: string;
+    readonly index: readonly string[];
+    readonly worktree: readonly string[];
+    readonly published: readonly string[];
+  };
 }
 
 export interface CliRef {
@@ -147,43 +170,48 @@ export function okEnvelope(command: CliCommand, result: unknown): CliEnvelope {
   return { ...baseEnvelope(command), ok: true, result, findings: [] };
 }
 
-export function errorEnvelope(command: CliCommand, code: string, message: string): CliEnvelope {
+export function errorEnvelope(
+  command: CliCommand,
+  code: string,
+  message: string,
+  stateReport?: CliFinding['state_report'],
+): CliEnvelope {
   return {
     ...baseEnvelope(command),
     ok: false,
     result: null,
-    findings: [{ code, message }],
+    findings: [
+      {
+        code,
+        message,
+        ...(stateReport !== undefined ? { state_report: stateReport } : {}),
+      },
+    ],
   };
 }
 
 /**
- * Canonical JSON serialization: recursively sorts object keys so that
- * logically equal envelopes produce byte-identical stdout regardless of
- * property insertion order; arrays keep element order; `undefined` values are
- * dropped (JSON semantics).  Output is a single line of canonical JSON.
+ * Canonical JSON serialization now lives in the low-level seam
+ * `../canonical` (S23-A-T01 / B1) so the Runtime core no longer depends on this
+ * CLI module. The old public value API is preserved here unchanged — this is a
+ * re-export of the single implementation, never a second copy.
  */
-export function canonicalStringify(value: unknown): string {
-  return JSON.stringify(sortKeys(value));
-}
-
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sortKeys);
-  }
-  if (typeof value === 'object' && value !== null) {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const entry = (value as Record<string, unknown>)[key];
-      if (entry !== undefined) sorted[key] = sortKeys(entry);
-    }
-    return sorted;
-  }
-  return value;
-}
+export { canonicalStringify };
 
 /** stdout must carry exactly one canonical JSON envelope line. */
 export function emitEnvelope(envelope: CliEnvelope): void {
   console.log(canonicalStringify(envelope));
+}
+
+/**
+ * `--wire` stdout body (S43-B-T01 / PO-S43-B-01): exactly ONE canonical JSON
+ * line carrying the SAME-source validated BARE packet — never the canonical
+ * `CliEnvelope` result wrapper and never the `{kind,payload}` request wrapper.
+ * The caller only reaches this after the packet was accepted by the closed
+ * entry's own validate of the same kind.
+ */
+export function emitPacket(packet: unknown): void {
+  console.log(canonicalStringify(packet));
 }
 
 // ============================================================
@@ -345,10 +373,26 @@ export interface ParsedCliArgs {
    * request input mode and leave this false.
    */
   readonly jsonOutput?: boolean;
+  /**
+   * `--wire` (S43-B-T01 / PO-S43-B-01): declared for the closed
+   * `envelope construct` operation only. On success the dispatcher emits the
+   * SAME-source validated BARE packet — never the `{kind,payload}` request
+   * wrapper and never the canonical `CliEnvelope` result wrapper. Every other
+   * domain/operation must refuse the flag typed (never silently ignore it).
+   */
+  readonly wire?: boolean;
+  /**
+   * `--evidence-basis <closed-json>`: optional closed observation input of the
+   * read-only `proofloop status` entry (PO-S11-A-14). The SAME owner-declared
+   * exact-ref shape the evidence read entry consumes; a malformed basis is a
+   * typed no-write BEFORE any read and a missing basis leaves the status
+   * behavior unchanged.
+   */
+  readonly evidenceBasis?: string | undefined;
 }
 
-const VALUE_FLAGS = new Set(['--project-root', '--root', '--request', '--stage']);
-const BOOLEAN_FLAGS = new Set(['--help', '--version', '--detail']);
+const VALUE_FLAGS = new Set(['--project-root', '--root', '--request', '--stage', '--evidence-basis']);
+const BOOLEAN_FLAGS = new Set(['--help', '--version', '--detail', '--wire']);
 
 /**
  * Parse the closed flag set only.  Unknown flags / missing values throw; the
@@ -362,9 +406,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let requestPath: string | undefined;
   let jsonInput: string | undefined;
   let stage: string | undefined;
+  let evidenceBasis: string | undefined;
   let detail = false;
   let jsonOutput = false;
-
+  let wire = false;
   let index = 0;
   while (index < argv.length) {
     const token = argv[index];
@@ -378,6 +423,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         if (flag === '--help') help = true;
         if (flag === '--version') version = true;
         if (flag === '--detail') detail = true;
+        if (flag === '--wire') wire = true;
         index += 1;
         continue;
       }
@@ -396,6 +442,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         if (flag === '--project-root' || flag === '--root') projectRoot = value;
         if (flag === '--request') requestPath = value;
         if (flag === '--stage') stage = value;
+        if (flag === '--evidence-basis') evidenceBasis = value;
         continue;
       }
       if (flag === '--json') {
@@ -432,6 +479,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     stage,
     detail,
     jsonOutput,
+    wire,
+    evidenceBasis,
   };
 }
 
@@ -456,6 +505,16 @@ export interface CliRequestInput {
   readonly stage?: string | undefined;
   readonly slice?: string | undefined;
   /**
+   * slice-output only: the attempt-scoped Work identity tag (canonical
+   * 64-hex) of THIS attempt. REQUIRED for slice-output; REJECTED for every
+   * other boundary type. The durable candidate ref derives as
+   * `proofloop-<stage>-<slice>-<attempt_scope>`; a legacy/plain Work identity
+   * omits the field and keeps the plain ref.
+   */
+  readonly attempt_scope?: string | undefined;
+  /** Worktree Prototype lane identity (canonical Hard Part id, for example `HP-014`). */
+  readonly hard_part_id?: string | undefined;
+  /**
    * slice-output only: other-Slice declared dirty files. Tolerance scope
    * ONLY — never selected/staged/committed by this boundary.
    */
@@ -468,6 +527,12 @@ export interface CliRequestInput {
   readonly paths?: readonly string[] | undefined;
   readonly description?: string | undefined;
   readonly expected_branch?: string | undefined;
+  /**
+   * artifact-archive full-Stage form ONLY: the trusted archive cycle-key
+   * (canonical path segment) naming `delivery/archive/<archive_cycle_key>/<stage>/`.
+   * REJECTED for every other boundary type.
+   */
+  readonly archive_cycle_key?: string | undefined;
   /**
    * Integration apply fields (dedicated mechanical Integration transaction):
    * candidate_ref / candidate_base_ref are the Git refs of the CV `PASS`
@@ -493,6 +558,23 @@ export interface CliRequestInput {
   readonly event_kind?: string | undefined;
   readonly payload?: Record<string, unknown> | undefined;
   readonly binding?: Record<string, unknown> | undefined;
+  /** Flow Evidence closed request fields (PO-S11-A-14..16): `family` +
+   * `subject` + exact `basis` source refs (publish) or the owner-declared
+   * closed `evidence_basis` observation input (read). There is NO destination
+   * path, NO durable facts array, NO snapshot and NO current chain pointer —
+   * the derived unit path/identity/relations are resolved by the Runtime.
+   */
+  readonly family?: string | undefined;
+  readonly subject?: Record<string, unknown> | undefined;
+  readonly basis?: readonly { ref?: string; path?: string; sha256?: string }[] | undefined;
+  readonly evidence_basis?: Record<string, unknown> | undefined;
+  readonly expected_git_basis?: Record<string, unknown> | undefined;
+  /**
+   * Envelope domain request fields (S15-E-T01): the closed message kind plus
+   * the envelope content (`payload`). The entry only constructs/validates
+   * through the registry — no MES/Git/file write, no route, no dispatch.
+   */
+  readonly kind?: string | undefined;
 }
 
 /**
@@ -514,11 +596,13 @@ const REQUEST_KNOWN_FIELDS_BY_DOMAIN: Readonly<Record<string, ReadonlySet<string
     'expected_head',
     'stage',
     'slice',
+    'attempt_scope',
     'other_slice_declared_files',
     'tolerated_paths',
     'paths',
     'description',
     'expected_branch',
+    'archive_cycle_key',
     'expected_worktree',
   ]),
   // Integration apply (dedicated mechanical Integration transaction):
@@ -546,19 +630,51 @@ const REQUEST_KNOWN_FIELDS_BY_DOMAIN: Readonly<Record<string, ReadonlySet<string
   // the high-level event kind, its caller-owned payload and the NORMAL
   // execution binding only — the durable fact delta never appears in a request.
   mes: new Set(['domain', 'operation', 'event_kind', 'payload', 'binding']),
+  // Flow Evidence mechanical entry (`evidence publish|read`): the closed
+  // request carries family/subject/exact source refs (publish) or the
+  // owner-declared evidence_basis observation input (read). NO destination
+  // path, durable facts, snapshot or current chain pointer may enter.
+  evidence: new Set([
+    'domain',
+    'operation',
+    'family',
+    'subject',
+    'basis',
+    'evidence_basis',
+    'expected_git_basis',
+    'event_kind',
+    'payload',
+    'binding',
+  ]),
+  // Envelope mechanical entry (S15-E-T01): the closed request carries only
+  // the closed message kind and the envelope content (`payload`); the entry
+  // constructs/validates through the registry and never writes/routes.
+  envelope: new Set(['domain', 'operation', 'kind', 'payload']),
 };
 
 /**
  * Operation-scoped closed field sets: `worktree` create/list/remove each
  * register their own mutation surface. `worktree create` accepts only
- * durable/plan-derived identity (`stage`/`slice`/`base_ref`) — there is NO
- * caller-defined target-path field; `remove` accepts only `stage`/`slice`;
- * `list` takes no mutation request body.
+ * durable/plan-derived identity — Slice (`stage`/`slice`/`base_ref`) or
+ * Prototype (`hard_part_id`/`base_ref`) — there is NO caller-defined
+ * target-path/branch field; `remove` accepts only `stage`/`slice` or
+ * `hard_part_id`; `list` takes no mutation request body.
  */
 const REQUEST_KNOWN_FIELDS_BY_OPERATION: Readonly<Record<string, ReadonlySet<string>>> = {
-  'worktree:create': new Set(['domain', 'operation', 'stage', 'slice', 'base_ref']),
-  'worktree:remove': new Set(['domain', 'operation', 'stage', 'slice']),
+  'worktree:create': new Set(['domain', 'operation', 'stage', 'slice', 'hard_part_id', 'base_ref']),
+  'worktree:remove': new Set(['domain', 'operation', 'stage', 'slice', 'hard_part_id']),
   'worktree:list': new Set(['domain', 'operation']),
+  // Flow Evidence publish: family + closed stage subject + exact source refs +
+  // the closed semantic event (event_kind/payload/binding) + expected basis.
+  // The unit destination path, durable facts, snapshot and current chain
+  // pointer are NEVER request fields (PO-S11-A-15).
+  'evidence:publish': new Set([
+    'domain', 'operation', 'family', 'subject', 'basis',
+    'event_kind', 'payload', 'binding', 'expected_git_basis',
+  ]),
+  // Flow Evidence read: only the owner-declared closed `evidence_basis`
+  // observation input (exact-ref shape, PO-S11-A-14).
+  'evidence:read': new Set(['domain', 'operation', 'evidence_basis']),
 };
 
 const REQUEST_BASE_FIELDS = new Set(['domain', 'operation']);
@@ -594,6 +710,88 @@ function validateMaintenanceBindingShape(value: unknown): string | undefined {
   }
   const count = record.frozen_fact_count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count <= 0) return 'frozen_fact_count must be a positive integer';
+  return undefined;
+}
+/** Closed shape of the observation-surface `evidence_basis` input
+ * (PO-S11-A-14, runtime.md#/entities/flow-evidence-owner): the SAME closed
+ * exact-ref shape the owner's exact reader consumes — commit + root-relative
+ * path + content sha256 + scope + trusted source refs. This is a CLI closed
+ * input, never a durable fact array, snapshot or current chain pointer; a
+ * malformed basis fails closed typed BEFORE any read and a missing basis
+ * leaves the status/observation behavior unchanged. */
+const EVIDENCE_BASIS_FIELDS = new Set([
+  'commit', 'path', 'sha256', 'scope', 'trusted_source_refs',
+]);
+const EVIDENCE_SCOPE_FIELDS = new Set(['kind', 'stage_id', 'delivery_cycle_id']);
+const EVIDENCE_BASIS_SHA1_RE = /^[a-f0-9]{40}$/;
+const EVIDENCE_BASIS_SHA256_RE = /^[a-f0-9]{64}$/;
+const EVIDENCE_BASIS_STAGE_RE = /^S\d+$/;
+const EVIDENCE_BASIS_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
+export function validateEvidenceBasisShape(value: unknown): string | undefined {
+  // (S30-A-T02 / PO-S30-A-08) The observation basis is EITHER one exact-ref
+  // basis OR a NON-EMPTY list of them: a terminal observation names its
+  // terminal unit plus the exact Stage carriers it relates to, each keeping its
+  // OWN scope / trust check (a wide merged scope is never pretended). An empty
+  // list is a typed no-write.
+  if (Array.isArray(value)) {
+    if (value.length === 0) return 'must be a non-empty list of closed exact-ref bases';
+    for (let index = 0; index < value.length; index += 1) {
+      const entryError = validateEvidenceBasisShape(value[index]);
+      if (entryError !== undefined) return `[${index}]: ${entryError}`;
+    }
+    return undefined;
+  }
+  if (typeof value !== 'object' || value === null) {
+    return 'must be a closed object';
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!EVIDENCE_BASIS_FIELDS.has(key)) return `unknown field "${key}"`;
+  }
+  if (typeof record.commit !== 'string' || !EVIDENCE_BASIS_SHA1_RE.test(record.commit)) {
+    return 'commit must be a 40-char lowercase hex SHA-1';
+  }
+  if (typeof record.sha256 !== 'string' || !EVIDENCE_BASIS_SHA256_RE.test(record.sha256)) {
+    return 'sha256 must be a 64-char lowercase hex SHA-256';
+  }
+  if (!isCanonicalRootRelativeRequestPath(record.path)) {
+    return 'path must be a canonical root-relative ref';
+  }
+  const scope = record.scope;
+  if (typeof scope !== 'object' || scope === null || Array.isArray(scope)) {
+    return 'scope must be a closed object';
+  }
+  const scopeRecord = scope as Record<string, unknown>;
+  for (const key of Object.keys(scopeRecord)) {
+    if (!EVIDENCE_SCOPE_FIELDS.has(key)) return `scope unknown field "${key}"`;
+  }
+  if (scopeRecord.kind !== 'stage' && scopeRecord.kind !== 'delivery') {
+    return 'scope.kind must be one of stage | delivery';
+  }
+  if (typeof scopeRecord.delivery_cycle_id !== 'string' || scopeRecord.delivery_cycle_id.length === 0) {
+    return 'scope.delivery_cycle_id must be a non-empty string';
+  }
+  // Kind-specific closure (shared with the exact reader, PO-S11-A-02/01a/14):
+  // a stage scope requires the canonical stage_id; a delivery scope must NEVER
+  // carry a stage_id (cycle-bound scope only) — an extra stage_id on a
+  // delivery scope is an ambiguous/malformed scope, typed no-write before any
+  // read, never silently ignored.
+  if (scopeRecord.kind === 'stage') {
+    if (typeof scopeRecord.stage_id !== 'string' || !EVIDENCE_BASIS_STAGE_RE.test(scopeRecord.stage_id)) {
+      return 'stage scope requires a canonical stage id (S<digits>)';
+    }
+  } else if (scopeRecord.stage_id !== undefined) {
+    return 'delivery scope must not carry a stage_id (cycle-bound scope only)';
+  }
+  if (!Array.isArray(record.trusted_source_refs) || record.trusted_source_refs.length === 0) {
+    return 'trusted_source_refs must be a non-empty array';
+  }
+  for (const ref of record.trusted_source_refs as unknown[]) {
+    if (typeof ref !== 'string' || ref.length === 0 || EVIDENCE_BASIS_CONTROL_RE.test(ref)) {
+      return 'trusted_source_refs entries must be non-empty control-free strings';
+    }
+  }
   return undefined;
 }
 
@@ -673,6 +871,47 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
       }
       continue;
     }
+    // Flow Evidence (PO-S11-A-14..16): the closed request shape for the
+    // controlled mechanical entry — family/subject/basis (publish) and the
+    // owner-declared `evidence_basis` (read). No destination path, durable
+    // facts, snapshot or current chain pointer may enter a request.
+    if (domain === 'evidence') {
+      if (key === 'family') {
+        if (typeof record[key] !== 'string' || record[key].length === 0 || !(EVIDENCE_FAMILY_KEYS as readonly string[]).includes(record[key] as string)) {
+          return {
+            ok: false,
+            code: 'RUNTIME.INPUT_INVALID',
+            message: `request field "family" must be one of the closed evidence family set (${EVIDENCE_FAMILY_KEYS.join('|')})`,
+          };
+        }
+        continue;
+      }
+      if (key === 'subject') {
+        if (typeof record[key] !== 'object' || record[key] === null || Array.isArray(record[key])) {
+          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "subject" must be a closed stage/delivery subject object' };
+        }
+        continue;
+      }
+      if (key === 'basis') {
+        if (!Array.isArray(record[key]) || record[key].length === 0 || record[key].some((entry) => typeof entry !== 'object' || entry === null || Array.isArray(entry))) {
+          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "basis" must be a non-empty array of closed exact-ref source objects' };
+        }
+        continue;
+      }
+      if (key === 'evidence_basis') {
+        const basisError = validateEvidenceBasisShape(record[key]);
+        if (basisError !== undefined) {
+          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: `request field "evidence_basis" is not the owner-declared closed exact-ref shape: ${basisError}` };
+        }
+        continue;
+      }
+      if (key === 'expected_git_basis') {
+        if (typeof record[key] !== 'object' || record[key] === null || Array.isArray(record[key])) {
+          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "expected_git_basis" must be a closed {head, branch, worktree} object' };
+        }
+        continue;
+      }
+    }
     if (typeof record[key] !== 'string') {
       return {
         ok: false,
@@ -697,6 +936,8 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
     expected_head: record.expected_head as string | undefined,
     stage: record.stage as string | undefined,
     slice: record.slice as string | undefined,
+    attempt_scope: record.attempt_scope as string | undefined,
+    hard_part_id: record.hard_part_id as string | undefined,
     paths: Array.isArray(record.paths) ? record.paths as string[] : undefined,
     other_slice_declared_files: Array.isArray(record.other_slice_declared_files)
       ? record.other_slice_declared_files as string[]
@@ -706,6 +947,7 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
       : undefined,
     description: record.description as string | undefined,
     expected_branch: record.expected_branch as string | undefined,
+    archive_cycle_key: record.archive_cycle_key as string | undefined,
     candidate_ref: record.candidate_ref as string | undefined,
     candidate_base_ref: record.candidate_base_ref as string | undefined,
     execution_mode: record.execution_mode as
@@ -720,6 +962,14 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
     event_kind: record.event_kind as string | undefined,
     payload: record.payload === undefined ? undefined : (record.payload as Record<string, unknown>),
     binding: record.binding === undefined ? undefined : (record.binding as Record<string, unknown>),
+    family: record.family as string | undefined,
+    subject: record.subject === undefined ? undefined : (record.subject as Record<string, unknown>),
+    basis: Array.isArray(record.basis)
+      ? (record.basis as { ref?: string; path?: string; sha256?: string }[])
+      : undefined,
+    evidence_basis: record.evidence_basis === undefined ? undefined : (record.evidence_basis as Record<string, unknown>),
+    expected_git_basis: record.expected_git_basis === undefined ? undefined : (record.expected_git_basis as Record<string, unknown>),
+    kind: record.kind as string | undefined,
   };
   return { ok: true, request };
 }

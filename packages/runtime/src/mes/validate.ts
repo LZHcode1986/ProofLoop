@@ -12,8 +12,8 @@
  * root-relative Git paths — traversal (`..`), absolute and backslash forms
  * are rejected (mirrors the fact-kind binding validator).
  *
- * Binding rules follow the Contracts Authority (tech-spec/contracts.md §2.2 /
- * §2.2.1) and the MES Contract: execution-bound facts (work/result/git) must
+ * Binding rules follow the Framework MES contract (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity /
+ * .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary): execution-bound facts (work/result/git) must
  * carry an `accepted` Plan binding and a Git basis; `work`/`result` also
  * carry a MES work identity, `result` a durable `result_ref`; `candidate` is
  * pre-accept planning verification with `accepted_plan_ref: null`; an
@@ -31,6 +31,7 @@ import {
   acceptedStageSupportShapeError,
   projectReadyClosedGitBasisError,
 } from './binding';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import {
   MES_SCHEMA_VERSION,
   MES_FACT_KINDS,
@@ -72,7 +73,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
  * True when `value` contains any C0 control character (U+0000–U+001F), DEL
  * (U+007F), or Unicode line/paragraph separators (U+2028/U+2029). The
  * fail-closed guard prevents newline/control injection into durable fact
- * content (contracts §7 typed outcome, no-write).
+ * content (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules typed outcome, no-write).
  */
 function hasControlCharacter(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -192,6 +193,10 @@ const ENVELOPE_KNOWN_FIELDS = new Set([
   'blocked_by_task_id',
   'result_id',
   'result_payload_digest',
+  // S21-D-T01 / REQ-5: the ONE authorized REQ-5 basis-version field (NEW NORMAL
+  // Slice-level CV `result` facts only; per-kind closure + value/position rules
+  // in validateKindBinding).
+  'basis_diff_digest',
   'git_subkind',
   'candidate_ref',
   'candidate_base_ref',
@@ -319,7 +324,12 @@ function validateGitBasisInto(
   checkUnknownFields(obj, GIT_BASIS_KNOWN_FIELDS, path, errors);
   expectNonEmptyString(obj.head, `${path}.head`, errors);
   expectNonEmptyString(obj.branch, `${path}.branch`, errors);
-  expectNonEmptyString(obj.worktree, `${path}.worktree`, errors);
+  if (!isCanonicalWorktreeIdentity(obj.worktree)) {
+    errors.push({
+      path: `${path}.worktree`,
+      message: 'Expected a canonical root-relative worktree path',
+    });
+  }
   return obj as unknown as MesGitBasis;
 }
 
@@ -435,6 +445,55 @@ function validatePlanBindingInto(
 }
 
 /**
+ * Closed per-kind Execute payload fields (S03-A-T01; extended by S21-D-T01 with
+ * the Contracts §2.6 REQ-5 exception field `basis_diff_digest` on `result`).
+ *
+ * Every closed Execute-kind payload field is valid ONLY on its owning kind: a
+ * cross-kind known field (e.g. `result_id` on a task fact, `task_status` on a
+ * git fact) fails closed — knowing the field name is not enough.
+ *
+ * This constant is the SINGLE machine source of the per-kind closure: the
+ * validator feeds it into the cross-kind rejection below, and the read-path
+ * mirror test (`flow-evidence-read-path.test.ts`, PO-S21-D-14) compares its own
+ * durable-only mirror against it FIELD-BY-FIELD (exact equality — a missing OR
+ * an extra field fails; a containment check is never enough).
+ */
+export const MES_PER_KIND_PAYLOAD_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  task: ['task_status', 'depends_on_task_ids', 'blocked_by_task_id'],
+  result: ['result_id', 'result_payload_digest', 'changed_files', 'changed_file_digests', 'basis_diff_digest'],
+  git: ['git_subkind', 'candidate_ref', 'candidate_base_ref', 'commit_sha', 'changed_files'],
+  finding: ['verifier_verdict', 'finding_evidence_refs', 'claimed_route_code'],
+  finding_disposition: [
+    'disposition_ref',
+    'finding_ref',
+    'finding_disposition',
+    'claimed_route_code',
+    'accepted_route_code',
+    'basis_refs',
+    'reason',
+    'resume_target',
+  ],
+  human_required_resolution: [
+    'source_finding_ref',
+    'source_disposition_ref',
+    'resolution_kind',
+    'resolution_plan_acceptance_ref',
+    'basis_refs',
+    'reason',
+  ],
+  project_ready: ['planned_stage_ids'],
+  recovery_baseline: [
+    'recovery_id',
+    'preimage_status',
+    'source_snapshot_sha256',
+    'source_fact_count',
+    'forensic_ref',
+    'audit_ref',
+    'audit_sha256',
+  ],
+};
+
+/**
  * Kind/binding consistency rules:
  *  - `plan_binding` fact kind requires a Plan binding;
  *  - execution-bound facts (`work` / `result` / `git`) must bind an
@@ -449,44 +508,9 @@ function validateKindBinding(
   errors: FieldError[],
 ): void {
 
-  // Per-kind payload field closure (S03-A-T01): every closed Execute-kind
-  // payload field is valid ONLY on its owning kind. A cross-kind known
-  // field (e.g. result_id on a task fact, task_status on a git fact) fails
-  // closed — knowing the field name is not enough, the kind binding owns it.
-  const perKindPayload: Record<string, readonly string[]> = {
-    task: ['task_status', 'depends_on_task_ids', 'blocked_by_task_id'],
-    result: ['result_id', 'result_payload_digest', 'changed_files', 'changed_file_digests'],
-    git: ['git_subkind', 'candidate_ref', 'candidate_base_ref', 'commit_sha', 'changed_files'],
-    finding: ['verifier_verdict', 'finding_evidence_refs', 'claimed_route_code'],
-    finding_disposition: [
-      'disposition_ref',
-      'finding_ref',
-      'finding_disposition',
-      'claimed_route_code',
-      'accepted_route_code',
-      'basis_refs',
-      'reason',
-      'resume_target',
-    ],
-    human_required_resolution: [
-      'source_finding_ref',
-      'source_disposition_ref',
-      'resolution_kind',
-      'resolution_plan_acceptance_ref',
-      'basis_refs',
-      'reason',
-    ],
-    project_ready: ['planned_stage_ids'],
-    recovery_baseline: [
-      'recovery_id',
-      'preimage_status',
-      'source_snapshot_sha256',
-      'source_fact_count',
-      'forensic_ref',
-      'audit_ref',
-      'audit_sha256',
-    ],
-  };
+  // Per-kind payload field closure (single machine source: the module-level
+  // MES_PER_KIND_PAYLOAD_FIELDS table above — never a second copy here).
+  const perKindPayload = MES_PER_KIND_PAYLOAD_FIELDS;
   const allPayloadFields = Object.values(perKindPayload).flat();
   const allowedForKind = perKindPayload[kind] ?? [];
   for (const field of allPayloadFields) {
@@ -522,7 +546,7 @@ function validateKindBinding(
     });
   }
   // (S06-D-T01) Per-kind `supersedes_project_ready_ref` position rule
-  // (contracts §5.1 / current-terminal-currentness-oracle /
+  // (.agents/contracts/framework/execution.md#/entities/stage-readiness / .agents/contracts/framework/runtime.md#/entities/current-terminal-currentness-oracle /
   // delivery-cycle-semantics + STATIC-30/STATIC-31): the terminal successor
   // edge is a `project_ready` TERMINAL-ONLY top-level field — non-null refs
   // chain cycle-bearing terminals within one delivery cycle lineage, while
@@ -537,7 +561,7 @@ function validateKindBinding(
   }
   // (S06 post-recovery Authority update) Per-kind
   // `supersedes_plan_acceptance_ref` position rule (contracts §2.2.2 /
-  // architecture #/entities/planning-acceptance-succession): the accepted-Plan
+  // .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession): the accepted-Plan
   // generation successor edge is `plan_acceptance`-ONLY at the envelope top
   // level. Any other fact kind carrying it is a position violation /
   // cross-kind payload and fails closed.
@@ -547,7 +571,7 @@ function validateKindBinding(
       message: `supersedes_plan_acceptance_ref is plan_acceptance-only; only a cycle-bearing accepted generation carries the top-level predecessor edge (${kind} facts must not carry it)`,
     });
   }
-  // (Change C) Per-kind `supersedes_work_ref` position rule (contracts §2.1.6 /
+  // (Change C) Per-kind `supersedes_work_ref` position rule (.agents/contracts/framework/execution.md#/entities/work-attempt-currentness /
   // architecture planning-acceptance-succession Work-attempt currentness,
   // STATIC-36): the Work-attempt successor edge is `work`-ONLY at the envelope
   // top level. Any other fact kind carrying it is a position violation /
@@ -566,7 +590,7 @@ function validateKindBinding(
     if (scope === undefined || !isObject(scope) || typeof scope.stage_id !== 'string') {
       errors.push({ path: 'scope.stage_id', message: 'stage fact requires a canonical stage scope' });
     }
-    // Accepted `stage` support shape is ALL-OR-NOTHING (contracts.md §2.1.1
+    // Accepted `stage` support shape is ALL-OR-NOTHING (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary
     // / §2.2, S04-A-T01): a stage fact carrying any accepted relation field
     // without the complete accepted shape fails closed no-write. The single
     // shared validator is owned by binding.ts; the store write boundary
@@ -577,7 +601,7 @@ function validateKindBinding(
     }
   }
   if (kind === 'project_ready') {
-    // Closed terminal payload (contracts.md §5.1 / acceptance E2E-06):
+    // Closed terminal payload (.agents/contracts/framework/execution.md#/entities/stage-readiness / acceptance E2E-06):
     // planned_stage_ids is a canonical `^S\d+$` Stage-ID set — non-empty,
     // de-duplicated, ascending stable order (the Brain obtains the planned
     // set from the active Project Stage Map; MES never reads the Map).
@@ -707,7 +731,7 @@ function validateKindBinding(
           errors.push({
             path: `mes_fact.authority_refs[${i}]`,
             message:
-              'project_ready authority_refs must be canonical tech-spec refs (e.g. tech-spec/contracts.md#5.1)',
+              'project_ready authority_refs must be canonical tech-spec refs (e.g. tech-spec/contracts.md#/entities/<product-contract-entity>)',
           });
         }
       }
@@ -774,11 +798,11 @@ function validateKindBinding(
             'planning_verification_result fact must bind a candidate Plan (binding_stage: "candidate", accepted_plan_ref: null)',
         });
       }
-      // YAML machinery (contracts.md §2.2.2): verifier role, SPV dispatch
+      // YAML machinery (.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession): verifier role, SPV dispatch
       // token, planning work identity and the MES-generated durable ref are
       // all required on the pre-accept fact.
       // verifier_role is a CLOSED value: only 'stage-plan-verifier' is
-      // legal (mes.md / contracts.md §2.2.2).
+      // legal (mes.md / .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession).
       const verifierRole = envelope.verifier_role;
       if (verifierRole === undefined) {
         errors.push({
@@ -888,7 +912,7 @@ function validateKindBinding(
     });
   }
   if (kind === 'task') {
-    // Closed payload (contracts.md §5.1 / S03-A-T01): task_status is
+    // Closed payload (.agents/contracts/framework/execution.md#/entities/stage-readiness / S03-A-T01): task_status is
     // validated, never derived; depends_on_task_ids is a canonical task-id
     // set without duplicates; blocked_by_task_id is a canonical single
     // value written by Brain only on a real block. The dependency / blocked
@@ -961,7 +985,7 @@ function validateKindBinding(
     return;
   }
   if (kind === 'finding') {
-    // Verifier closed verdict + claim (contracts.md §2.2.3 / E2E-20 side).
+    // Verifier closed verdict + claim (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract / E2E-20 side).
     const verdict = envelope.verifier_verdict;
     if (
       typeof verdict !== 'string' ||
@@ -1007,7 +1031,7 @@ function validateKindBinding(
     return;
   }
   if (kind === 'finding_disposition') {
-    // Brain-owned arbitration per contracts.md §2.2.3 YAML (closed fields);
+    // Brain-owned arbitration per .agents/contracts/framework/runtime.md#/entities/finding-disposition-contract YAML (closed fields);
     // VERIFIER_OVERREACH forces accepted_route_code null and no automatic
     // repair / Replan / HUMAN_REQUIRED.
     expectNonEmptyString(envelope.disposition_ref, 'mes_fact.disposition_ref', errors);
@@ -1075,7 +1099,7 @@ function validateKindBinding(
     return;
   }
   if (kind === 'human_required_resolution') {
-    // A4 / contracts.md §2.2.4: Brain-owned Finding-level HUMAN_REQUIRED
+    // A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition: Brain-owned Finding-level HUMAN_REQUIRED
     // condition closure. REPLAN requires an exact fresh PA target; RESUME
     // forbids any Plan target (the resolution record itself is the closure
     // evidence). Reference resolution (source_disposition_ref → qualifying
@@ -1158,7 +1182,7 @@ function validateKindBinding(
     if (kind === 'result' && envelope.result_ref === undefined) {
       errors.push({ path: 'result_ref', message: 'result fact requires a durable result_ref' });
     }
-    // (Change C) Work-attempt successor edge value shape (contracts §2.1.6):
+    // (Change C) Work-attempt successor edge value shape (.agents/contracts/framework/execution.md#/entities/work-attempt-currentness):
     // null = lineage root; string = exact durable fact_id (non-empty, no
     // control characters). Chain resolution / cross-fact validity is the
     // store-boundary machine closure (no-write on a broken lineage invariant).
@@ -1204,6 +1228,32 @@ function validateKindBinding(
           path: 'mes_fact.result_payload_digest',
           message: 'Expected 64-char lowercase hex SHA-256 digest',
         });
+      }
+      // (S21-D-T01 / REQ-5) `basis_diff_digest` is the ONE schema field the
+      // Contracts §2.6 exception allows: the canonical SHA-256 of the ACTUAL
+      // controlled CV change snapshot ({head, worktree tree}) for a NEW NORMAL
+      // Slice-level CV `result` fact. It is Runtime-derived (never caller-owned),
+      // optional (historical facts lack it and stay readable: absence is legal),
+      // and closed to every other kind — the per-kind closure above already
+      // rejects it elsewhere; here the value shape and the CV-result position
+      // (Slice-scoped, never Task-scoped) are enforced.
+      if (envelope.basis_diff_digest !== undefined) {
+        const basis = envelope.basis_diff_digest;
+        if (typeof basis !== 'string' || !isSha256Hex(basis)) {
+          errors.push({
+            path: 'mes_fact.basis_diff_digest',
+            message: 'Expected 64-char lowercase hex SHA-256 digest',
+          });
+        }
+        const basisScope = envelope.scope as Record<string, unknown> | undefined;
+        const sliceScoped =
+          isObject(basisScope) && typeof basisScope.slice_id === 'string' && basisScope.task_id === undefined;
+        if (!sliceScoped) {
+          errors.push({
+            path: 'mes_fact.basis_diff_digest',
+            message: 'basis_diff_digest is only valid on a NORMAL Slice-level CV result fact (Slice scope, no task_id)',
+          });
+        }
       }
     }
     // git kind (S03-A-T01): closed execute payload is ALL-OR-NOTHING — the

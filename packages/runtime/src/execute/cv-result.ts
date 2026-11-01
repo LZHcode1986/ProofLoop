@@ -27,8 +27,10 @@
  *     lifecycle signal only and is never substituted for a verdict),
  *     verification_type ∈ {initial, recheck}, canonical stage/slice ids,
  *     root-relative planRef, canonical authorityRefs, closed gitBasis {head
- *     40-hex, candidateRef, diffRef}, resultRef required under NORMAL and
- *     forbidden under non-NORMAL modes, non-empty summary, the closed
+ *     40-hex, candidateRef, diffRef}, NORMAL resultRef is an OPTIONAL
+ *     non-identity claimant (omitted on the first legal NORMAL submission;
+ *     format-checked when present and forbidden under non-NORMAL modes),
+ *     non-empty summary, the closed
  *     acceptance list fields, claimed_route_code closed (or null),
  *     FINDINGS-only fields (failed_criterion / failure_signature /
  *     required_recheck_scope) and recheck-only fields
@@ -59,7 +61,7 @@
 import { SchemaValidationError, CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
 import { isCanonicalAuthorityRef, isCanonicalRootRelativeRef } from '../mes/binding';
 import { MES_RESUME_TARGETS } from '../mes/types';
-import type { MesResumeTarget } from '../mes/types';
+import type { MesFactEnvelope, MesResumeTarget } from '../mes/types';
 import { MAINTENANCE_LANE_PLAN_REF, MAINTENANCE_LANE_STAGE } from '../mes/maintenance-seam';
 
 /** Closed CV verdicts (code-verifier-template; HP-005). */
@@ -83,6 +85,44 @@ export const CV_CLAIMED_ROUTE_CODES = [
   'EVIDENCE_GAP',
 ] as const;
 export type CvClaimedRouteCode = (typeof CV_CLAIMED_ROUTE_CODES)[number];
+
+/**
+ * Canonical closed CV Result field-name set (code-verifier-template「允许的结果」;
+ * intentionally mixed snake/camel). This validator is the single schema source:
+ * it consumes this exact list as its closed field set, and the envelope family
+ * re-exports it (S15-J-T01 / PO-S15-J-01) — no second hand-maintained list.
+ */
+export const CV_RESULT_FIELDS: readonly string[] = [
+  'execution_mode',
+  'actionToken',
+  'verdict',
+  'stage_id',
+  'slice_id',
+  'verification_type',
+  'planRef',
+  'authorityRefs',
+  'gitBasis',
+  'resultRef',
+  'maintenanceBinding',
+  'summary',
+  'acceptance_refs_checked',
+  'failed_acceptance_refs',
+  'invalid_tests',
+  'counterexamples',
+  'scope_violations',
+  'forbidden_substitutions',
+  'regression_failures',
+  'claimed_route_code',
+  'failed_criterion',
+  'failure_signature',
+  'required_recheck_scope',
+  'previous_failure_signature',
+  'repair_diff_basis',
+  'subtype',
+  'reason',
+  'invalidation_scope',
+  'resume_target',
+];
 /**
  * Lifecycle signal requesting a fresh full initial — NOT a verdict. It can
  * never be substituted for PASS / FINDINGS / BLOCKED inside the result
@@ -138,7 +178,12 @@ export interface CvResultEnvelope {
   readonly planRef: string;
   readonly authorityRefs: string[];
   readonly gitBasis: CvGitBasis;
-  /** NORMAL: required root-relative MES result ref; maintenance: omitted. */
+  /** NORMAL: OPTIONAL non-identity claimant — omitted on the first legal NORMAL
+   * submission (the durable result_ref is materializer-derived, never
+   * predicted/faked); a present ref is format-checked but never consumed for
+   * the durable identity nor the payload digest (the digest definition stays
+   * byte-identical to the pre-patch owner, preserving old-to-new replay).
+   * Maintenance: omitted. */
   readonly resultRef?: string;
   /** MES_MAINTENANCE only; omitted for NORMAL. */
   readonly maintenanceBinding?: CvMaintenanceBinding;
@@ -172,12 +217,29 @@ export type CvGateState =
   | 'FINDINGS'
   | 'BLOCKED';
 
-export const CV_GATE_STATES: readonly CvGateState[] = [
-  'READY_TO_INTEGRATE',
-  'PASS_PENDING_CANDIDATE_REF',
-  'FINDINGS',
-  'BLOCKED',
-];
+/**
+ * Executable gate-state mapping — the single source for the closed gate-state
+ * set: every closed verdict maps to the gate state(s) `gateCvResult` can
+ * produce for it. A non-PASS verdict is returned through its mapping entry;
+ * PASS splits on candidate-ref durability. `CV_GATE_STATES` is DERIVED from
+ * this mapping and `gateCvResult` executes it, so the exported description and
+ * the gate are single-source (S15-K-T01 / PO-S15-K-01).
+ */
+const CV_GATE_STATE_MAP = {
+  PASS: ['READY_TO_INTEGRATE', 'PASS_PENDING_CANDIDATE_REF'],
+  FINDINGS: ['FINDINGS'],
+  BLOCKED: ['BLOCKED'],
+} as const satisfies Record<CvVerdict, readonly CvGateState[]>;
+
+/**
+ * Closed gate state set — never a route code, never INTEGRATED itself.
+ *
+ * DERIVED from the executable gate-state mapping (`CV_GATE_STATE_MAP`) that
+ * `gateCvResult` itself executes: the non-PASS states come from the mapping's
+ * verdict entries and the two PASS states from its PASS entry — never a copied
+ * literal gate-state list.
+ */
+export const CV_GATE_STATES: readonly CvGateState[] = Object.values(CV_GATE_STATE_MAP).flat();
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -258,37 +320,7 @@ function expectStageAndSlice(
   }
 }
 
-const CV_RESULT_KNOWN_FIELDS = new Set([
-  'execution_mode',
-  'actionToken',
-  'verdict',
-  'stage_id',
-  'slice_id',
-  'verification_type',
-  'planRef',
-  'authorityRefs',
-  'gitBasis',
-  'resultRef',
-  'maintenanceBinding',
-  'summary',
-  'acceptance_refs_checked',
-  'failed_acceptance_refs',
-  'invalid_tests',
-  'counterexamples',
-  'scope_violations',
-  'forbidden_substitutions',
-  'regression_failures',
-  'claimed_route_code',
-  'failed_criterion',
-  'failure_signature',
-  'required_recheck_scope',
-  'previous_failure_signature',
-  'repair_diff_basis',
-  'subtype',
-  'reason',
-  'invalidation_scope',
-  'resume_target',
-]);
+const CV_RESULT_KNOWN_FIELDS = new Set(CV_RESULT_FIELDS);
 
 const GIT_BASIS_KNOWN_FIELDS = new Set(['head', 'candidateRef', 'diffRef']);
 
@@ -508,11 +540,25 @@ export function validateCvResult(value: unknown): CvResultEnvelope {
     validateGitBasisInto(obj.gitBasis, 'cv_result.gitBasis', errors);
 
     const resultRef = obj.resultRef;
+    // NORMAL resultRef is an OPTIONAL non-identity claimant: the first legal
+    // NORMAL submission OMITS it — the durable result_ref is materializer-
+    // derived from the replay tuple only after acceptance, so requiring it
+    // here would force the CV to predict/fake an identity that does not exist
+    // yet. When present it must still be a canonical root-relative ref, but it
+    // is never consumed for the durable identity nor the payload digest (the
+    // digest definition is unchanged from the pre-patch owner, so old
+    // submissions carrying resultRef replay byte-identically against
+    // unmodified snapshots; different-semantic-payload conflicts keep
+    // holding). Non-NORMAL (MES_MAINTENANCE) must omit it entirely (omit-ref
+    // discipline).
     if (executionMode === 'NORMAL') {
-      if (typeof resultRef !== 'string' || !isCanonicalRootRelativeRef(resultRef)) {
+      if (
+        resultRef !== undefined &&
+        (typeof resultRef !== 'string' || !isCanonicalRootRelativeRef(resultRef))
+      ) {
         errors.push({
           path: 'cv_result.resultRef',
-          message: 'resultRef is required under NORMAL and must be a canonical root-relative MES result ref',
+          message: 'resultRef must be omitted on the first NORMAL submission or be a canonical root-relative ref when present (the durable result_ref is materializer-derived, never caller-supplied)',
         });
       }
     } else if (resultRef !== undefined) {
@@ -674,11 +720,13 @@ export function gateCvResult(
   opts: { readonly candidateRefDurable: boolean },
 ): { readonly state: CvGateState } {
   if (result.verdict !== 'PASS') {
-    return { state: result.verdict };
+    return { state: CV_GATE_STATE_MAP[result.verdict][0] };
   }
-  return opts.candidateRefDurable
-    ? { state: 'READY_TO_INTEGRATE' }
-    : { state: 'PASS_PENDING_CANDIDATE_REF' };
+  return {
+    state: opts.candidateRefDurable
+      ? CV_GATE_STATE_MAP.PASS[0]
+      : CV_GATE_STATE_MAP.PASS[1],
+  };
 }
 
 /** Convenience closed-predicate view of the gate. */
@@ -687,4 +735,243 @@ export function isReadyToIntegrate(
   opts: { readonly candidateRefDurable: boolean },
 ): boolean {
   return gateCvResult(result, opts).state === 'READY_TO_INTEGRATE';
+}
+// ---------------------------------------------------------------------------
+// Durable CV basis reading (S21-D-T02 / PO-S21-D-05 / PO-S21-D-06)
+// ---------------------------------------------------------------------------
+
+/**
+ * ONE durable CV record as it is re-read from the facts (never recomputed).
+ *
+ * `basis_diff_digest` is `'absent'` when the durable fact does not carry the
+ * REQ-5 basis field (a pre-patch / historical record). It is NEVER inferred —
+ * a fact without the field carries no reviewable basis evidence.
+ */
+export interface CvBasisItem {
+  readonly result_fact_id: string;
+  readonly result_ref: string | null;
+  readonly verdict: CvVerdict;
+  readonly head: string;
+  readonly basis_diff_digest: string | 'absent';
+}
+
+/** The exact live basis a caller asks about (`head` + REQ-5 basis digest). */
+export interface CvLiveBasis {
+  readonly head: string;
+  readonly basis_diff_digest: string;
+}
+
+/**
+ * Closed reading of the durable CV evidence of ONE Slice lane.
+ *
+ * `verdict` is the judgment derived from the facts ALONE (`PASS` when a CV
+ * result has no finding bound to its `result_ref`, the finding's
+ * `verifier_verdict` when one is bound, `none` when there is no usable CV
+ * record). `trustworthy` is the PO-S21-D-06 currentness predicate: exactly one
+ * record, carrying a basis, and — when a live basis was requested — exactly
+ * matching it with no conflicting judgment. A caller that must not act on an
+ * ambiguous round checks this flag and fails closed.
+ */
+export interface CvBasisReading {
+  readonly verdict: CvVerdict | 'none';
+  readonly basis: { readonly head: string; readonly basis_diff_digest: string | 'absent' } | null;
+  readonly items: readonly CvBasisItem[];
+  readonly trustworthy: boolean;
+  readonly reason: string;
+}
+
+function isSliceLevelCvResult(fact: MesFactEnvelope, stageId: string, sliceId: string): boolean {
+  return (
+    fact.fact_kind === 'result' &&
+    fact.scope?.stage_id === stageId &&
+    fact.scope?.slice_id === sliceId &&
+    fact.scope?.task_id === undefined
+  );
+}
+
+/** Read one durable CV record + the verdict its bound finding owns (if any). */
+/** Findings bound to ONE CV result through `finding_evidence_refs → result_ref`. */
+function boundFindings(
+  resultRef: string | null,
+  findings: readonly MesFactEnvelope[],
+): MesFactEnvelope[] {
+  if (resultRef === null) {
+    return [];
+  }
+  return findings.filter(
+    (finding) =>
+      finding.fact_kind === 'finding' &&
+      Array.isArray(finding.finding_evidence_refs) &&
+      finding.finding_evidence_refs.includes(resultRef),
+  );
+}
+
+/** Read one durable CV record + the verdict its bound finding owns (if any). */
+function readCvItem(fact: MesFactEnvelope, findings: readonly MesFactEnvelope[]): CvBasisItem {
+  const resultRef = typeof fact.result_ref === 'string' ? fact.result_ref : null;
+  const bound = boundFindings(resultRef, findings);
+  const verdicts = new Set(bound.map((finding) => finding.verifier_verdict));
+  const verdict: CvVerdict =
+    verdicts.size === 0
+      ? 'PASS'
+      : verdicts.size === 1 && (CV_VERDICTS as readonly unknown[]).includes([...verdicts][0])
+        ? ([...verdicts][0] as CvVerdict)
+        : 'BLOCKED';
+  return {
+    result_fact_id: fact.fact_id,
+    result_ref: resultRef,
+    verdict,
+    head: typeof fact.git_basis?.head === 'string' ? fact.git_basis.head : 'absent',
+    basis_diff_digest: typeof fact.basis_diff_digest === 'string' ? fact.basis_diff_digest : 'absent',
+  };
+}
+
+/**
+ * Brain-overturned round (finding-disposition-contract): EVERY finding this CV
+ * result produced is durably rejected by a `VERIFIER_OVERREACH` disposition
+ * bound to the finding's own `fact_id`. Such a result no longer answers its
+ * basis and leaves the currentness candidate set — the verifier lane re-answers
+ * the same basis. A PASS round (no bound finding) and a partially-arbitrated
+ * round are NEVER excluded: only a fully-overturned round stops answering.
+ */
+function isOverturnedCvResult(
+  fact: MesFactEnvelope,
+  findings: readonly MesFactEnvelope[],
+  dispositions: readonly MesFactEnvelope[],
+): boolean {
+  const resultRef = typeof fact.result_ref === 'string' ? fact.result_ref : null;
+  const bound = boundFindings(resultRef, findings);
+  if (bound.length === 0) {
+    return false;
+  }
+  return bound.every((finding) =>
+    dispositions.some(
+      (disposition) =>
+        disposition.fact_kind === 'finding_disposition' &&
+        disposition.finding_ref === finding.fact_id &&
+        disposition.finding_disposition === 'VERIFIER_OVERREACH',
+    ),
+  );
+}
+/**
+ * Brain-closed EVIDENCE_GAP round (finding-disposition-contract): EVERY finding
+ * this CV result produced is durably ACCEPTed with accepted_route_code
+ * `EVIDENCE_GAP` — the adjudicated defect lives in the artifact/evidence layer
+ * OUTSIDE the lane tree, so the legal repair cannot change the lane basis and
+ * the verifier lane re-answers it. Such a round leaves the currentness
+ * candidate set exactly like a fully-overturned one. An ACCEPTed round under
+ * any OTHER route code (IMPLEMENTATION_DEFECT, …) still answers: the lane tree
+ * owns that defect and a same-basis PASS must stay blocked. A PASS round (no
+ * bound finding), a partially-arbitrated round and a mixed-route round are
+ * NEVER excluded.
+ */
+function isEvidenceGapClosedCvResult(
+  fact: MesFactEnvelope,
+  findings: readonly MesFactEnvelope[],
+  dispositions: readonly MesFactEnvelope[],
+): boolean {
+  const resultRef = typeof fact.result_ref === 'string' ? fact.result_ref : null;
+  const bound = boundFindings(resultRef, findings);
+  if (bound.length === 0) {
+    return false;
+  }
+  return bound.every((finding) =>
+    dispositions.some(
+      (disposition) =>
+        disposition.fact_kind === 'finding_disposition' &&
+        disposition.finding_ref === finding.fact_id &&
+        disposition.finding_disposition === 'ACCEPTED' &&
+        disposition.accepted_route_code === 'EVIDENCE_GAP',
+    ),
+  );
+}
+/**
+ * Derive the CV judgment + basis version of one Slice lane from durable facts.
+ *
+ * Binding is read ONLY through the existing `finding_evidence_refs → result_ref`
+ * relation, and the current round is matched ONLY by the exact `(head,
+ * basis_diff_digest)` pair — never by insertion order, write time or identity
+ * lexicography (PO-S21-D-06).
+ *
+ * A CV result whose EVERY bound finding is durably rejected as
+ * VERIFIER_OVERREACH was overturned by Brain arbitration and leaves the
+ * currentness candidate set entirely; so does a round whose EVERY bound
+ * finding is durably ACCEPTed with accepted_route_code EVIDENCE_GAP — the
+ * adjudicated defect lives outside the lane tree (artifact/evidence layer),
+ * so the verifier lane re-answers the same basis (finding-disposition-
+ * contract). ACCEPTed rounds under any other route code, a PASS round (no
+ * bound finding) and a partially-arbitrated round still answer by their own
+ * verdict.
+ */
+export function readCvBasis(
+  facts: readonly MesFactEnvelope[],
+  query: { readonly stage_id: string; readonly slice_id: string; readonly basis?: CvLiveBasis },
+): CvBasisReading {
+  const findings = facts.filter((fact) => fact.fact_kind === 'finding');
+  const dispositions = facts.filter((fact) => fact.fact_kind === 'finding_disposition');
+  const records = facts.filter((fact) => isSliceLevelCvResult(fact, query.stage_id, query.slice_id));
+  const items = records
+    .filter(
+      (fact) =>
+        !isOverturnedCvResult(fact, findings, dispositions) &&
+        !isEvidenceGapClosedCvResult(fact, findings, dispositions),
+    )
+    .map((fact) => readCvItem(fact, findings));
+
+  const scoped =
+    query.basis === undefined
+      ? items
+      : items.filter(
+          (item) =>
+            item.head === query.basis!.head && item.basis_diff_digest === query.basis!.basis_diff_digest,
+        );
+
+  if (scoped.length === 0) {
+    return {
+      verdict: 'none',
+      basis: null,
+      items: scoped,
+      trustworthy: false,
+      reason:
+        query.basis === undefined
+          ? 'no durable CV result fact for this Slice lane'
+          : `no durable CV result fact matches the live basis ${JSON.stringify(query.basis)}`,
+    };
+  }
+  if (scoped.length > 1) {
+    return {
+      verdict: 'none',
+      basis: null,
+      items: scoped,
+      trustworthy: false,
+      reason: `${scoped.length} durable CV result facts answer the same question — multi-meaning round, no currentness`,
+    };
+  }
+
+  const only = scoped[0];
+  if (only.basis_diff_digest === 'absent') {
+    return {
+      verdict: only.verdict,
+      basis: { head: only.head, basis_diff_digest: 'absent' },
+      items: scoped,
+      trustworthy: false,
+      reason: 'the durable CV record carries no basis_diff_digest (historical record) — no reviewable basis evidence',
+    };
+  }
+  if (only.head === 'absent') {
+    return {
+      verdict: only.verdict,
+      basis: null,
+      items: scoped,
+      trustworthy: false,
+      reason: 'the durable CV record carries no git_basis.head',
+    };
+  }
+  return {
+    verdict: only.verdict,
+    basis: { head: only.head, basis_diff_digest: only.basis_diff_digest },
+    items: scoped,
+    trustworthy: true,
+    reason: `single CV record ${JSON.stringify(only.result_fact_id)} answers the live basis`,
+  };
 }

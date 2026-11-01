@@ -2,7 +2,7 @@
  * @proofloop/runtime — closed TASK_RESULT_ACK generation + idempotent-replay
  * mapping (S03-B-T02).
  *
- * Read-side closed mapping per contracts.md §4.3 / E2E-19 / FR-009 /
+ * Read-side closed mapping per .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier / E2E-19 / FR-009 /
  * STATIC-14: input = the durable `result` kind facts (S03-A-T01's closed
  * result_id + result_payload_digest, consumed through the existing
  * `MesSnapshotStore.read` output) + the current submitted payload; output =
@@ -46,14 +46,14 @@ import { isExecuteResult } from '../mes/validate';
 import type { MesFactEnvelope, MesGitBasis } from '../mes/types';
 import type { ValidatedWorkerTaskResult, TaskResultMode } from './task-result';
 
-/** The single ACK kind (contracts.md §4.3 YAML). */
+/** The single ACK kind (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier YAML). */
 export const TASK_RESULT_ACK_KIND = 'TASK_RESULT_ACK' as const;
 
-/** Closed result dispositions (contracts.md §4.3). */
+/** Closed result dispositions (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier). */
 export const ACK_RESULT_DISPOSITIONS = ['ACCEPTED', 'REJECTED'] as const;
 export type AckResultDisposition = (typeof ACK_RESULT_DISPOSITIONS)[number];
 
-/** Closed continuation dispositions (contracts.md §4.3). */
+/** Closed continuation dispositions (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier). */
 export const ACK_CONTINUATION_DISPOSITIONS = ['CONTINUE', 'PAUSE'] as const;
 export type AckContinuationDisposition = (typeof ACK_CONTINUATION_DISPOSITIONS)[number];
 
@@ -170,7 +170,9 @@ export function buildTaskResultAck(input: TaskResultAckInput): TaskResultAck {
   const gitBasis = submitted.gitBasis;
   const digest = submitted.resultPayloadDigest;
   if (
+    typeof mode !== 'string' ||
     (mode !== 'NORMAL' && mode !== 'MES_MAINTENANCE') ||
+    typeof resultId !== 'string' ||
     resultId.length === 0 ||
     typeof actionToken !== 'string' ||
     actionToken.length === 0 ||
@@ -179,7 +181,13 @@ export function buildTaskResultAck(input: TaskResultAckInput): TaskResultAck {
     typeof gitBasis.branch !== 'string' ||
     typeof gitBasis.worktree !== 'string' ||
     typeof digest !== 'string' ||
-    !/^[0-9a-f]{64}$/.test(digest)
+    !/^[0-9a-f]{64}$/.test(digest) ||
+    typeof submitted.stageId !== 'string' ||
+    submitted.stageId.length === 0 ||
+    typeof submitted.sliceId !== 'string' ||
+    submitted.sliceId.length === 0 ||
+    typeof submitted.taskId !== 'string' ||
+    submitted.taskId.length === 0
   ) {
     ackFail('RESULT_INVALID', 'submitted Task Result is not a closed validated envelope');
   }
@@ -187,7 +195,7 @@ export function buildTaskResultAck(input: TaskResultAckInput): TaskResultAck {
   //     shape (taskId present) may produce a Task ACK. slice-ready / repair
   //     are taskless non-ACK results and are rejected here (fail closed,
   //     no partial acceptance).
-  if (submitted.subShape !== 'task') {
+  if (typeof submitted.subShape !== 'string' || submitted.subShape !== 'task') {
     ackFail(
       'RESULT_INVALID',
       'TASK_RESULT_ACK is only produced for a per-task submitted Result (slice-ready / repair are taskless non-ACK results)',
@@ -203,7 +211,7 @@ export function buildTaskResultAck(input: TaskResultAckInput): TaskResultAck {
     );
   }
 
-  // 4) Closed decision combination (contracts.md §4.3).
+  // 4) Closed decision combination (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier).
   const disposition = input.decision.resultDisposition;
   const continuation = input.decision.continuationDisposition;
   if (
@@ -252,7 +260,7 @@ export function buildTaskResultAck(input: TaskResultAckInput): TaskResultAck {
   }
 
   // MES_MAINTENANCE ACKs are rebuilt from recovery Plan + Git refs/commits +
-  // frozen/forensic/audit evidence (contracts §4.3) — never from the MES
+  // frozen/forensic/audit evidence (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier) — never from the MES
   // durable result replay index, so the maintenance lane is exempt from the
   // NORMAL durable-result replay path (no second result store, no ack log).
   const indexEntry = mode === 'MES_MAINTENANCE' ? undefined : replayIndex.get(resultId);

@@ -2,7 +2,7 @@
 /**
  * Public `proofloop boundary close` adapter.
  *
- * Root-model closure (STATIC-40 / tech-spec/contracts.md §1.1 / §5.3):
+ * Root-model closure (STATIC-40 / .agents/contracts/framework/runtime.md#/entities/public-mechanical-cli / .agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership):
  *  - the caller's `root` is ALWAYS the canonical Project Root
  *    (Authority/MES/Plan/status/primary repository identity);
  *  - the mechanical transaction root is resolved from the closed request's
@@ -62,6 +62,10 @@ function requestFromCli(request: CliRequestInput): BoundaryCloseRequest {
     ...(request.paths !== undefined ? { paths: request.paths } : {}),
     ...(request.description !== undefined ? { description: request.description } : {}),
     ...(request.expected_branch !== undefined ? { expected_branch: request.expected_branch } : {}),
+    ...(request.archive_cycle_key !== undefined ? { archive_cycle_key: request.archive_cycle_key } : {}),
+    ...(request.attempt_scope !== undefined
+      ? { attempt_scope: request.attempt_scope }
+      : {}),
   };
 }
 
@@ -97,7 +101,7 @@ function resolveBoundaryTransactionRoot(
         `${boundaryType} is a worktree-targeted boundary and requires an explicit root-relative expected_worktree`,
     );
   }
-  // Lane identity binding (Authority tech-spec/contracts.md §5.3 / STATIC-40):
+  // Lane identity binding (Authority .agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership / STATIC-40):
   // the worktree target must BE this boundary's own canonical lane, so a
   // request cannot freeze Slice A's content into Slice B's worktree.
   if (boundaryType === 'slice-output') {
@@ -176,6 +180,21 @@ export function runBoundaryDomain(
   command: CliCommand,
   request: CliRequestInput,
 ): CliEnvelope {
+  // PO-S11-A-14: public `boundary close` can NEVER be used as an Evidence
+  // purpose — the closed request schema has no destination/purpose fields and
+  // the boundary_type closed set (BOUNDARY_TYPES) is disjoint from the
+  // controlled Evidence purposes. A request attempting to smuggle an
+  // evidence-only field fails closed typed BEFORE any Git access.
+  const EVIDENCE_ONLY_FIELDS = ['family', 'subject', 'basis', 'evidence_basis', 'expected_git_basis'] as const;
+  for (const field of EVIDENCE_ONLY_FIELDS) {
+    if ((request as unknown as Record<string, unknown>)[field] !== undefined) {
+      return errorEnvelope(
+        command,
+        'BOUNDARY.REQUEST_INVALID',
+        `boundary close cannot carry the evidence-only field "${field}" — evidence publish|read is the ONLY mechanical entry for the controlled evidence-publish purpose (destination is never caller-selectable)`,
+      );
+    }
+  }
   if (command.operation !== 'close') {
     return errorEnvelope(
       command,

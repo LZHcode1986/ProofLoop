@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — MES high-level semantic-event seam.
  *
- * Ownership (tech-spec/contracts.md §2.1.2 / architecture
+ * Ownership (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / architecture
  * #/entities/mes-operational-transaction-boundary; ADR-026 / E2E-33 /
  * STATIC-41): Brain/Host expresses only WHAT semantic outcome it accepted or
  * authorized, plus the evidence/basis that cannot be derived from current
@@ -26,6 +26,7 @@
  * `tech-spec/**` and the active Brain/MES Contracts.
  */
 import type { MesFactEnvelope, MesFactKind, MesGitBasis } from './types';
+import type { MesEvidenceBinding } from '../evidence/evidence-binding';
 import {
   LANE_START_ENTRY,
   LANE_START_EVENT_KIND,
@@ -111,10 +112,11 @@ export const MES_SEMANTIC_EVENT_BINDING_KEYS: readonly string[] = [
   'authority_refs',
   'git_basis',
   'authorized_execution_basis',
+  'evidence_binding',
 ];
 
 /**
- * Brain-confirmed authorized execution basis (tech-spec/contracts.md §5.3 /
+ * Brain-confirmed authorized execution basis (.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership /
  * E2E-19): the accepted Plan text basis A is used ONLY to read and verify the
  * exact accepted Plan blob; the execution basis is the code baseline the Brain
  * explicitly confirms carries the required, already-accepted dependency
@@ -172,6 +174,17 @@ export interface MesSemanticEventBinding {
    * never proves the required dependencies are available.
    */
   readonly authorized_execution_basis?: MesAuthorizedExecutionBasis;
+  /**
+   * Optional closed explicit evidence binding (owner:
+   * `.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner` —
+   * subfields: `evidence_refs` + `subject`). ONLY when explicitly provided:
+   * handler context and the transaction validation baseline are extended with
+   * the trusted relation set derived from the named exact Evidence refs
+   * (in-memory, deterministic, NEVER persisted), and MES persistence is
+   * limited to the Execute family. Absent → byte-identical existing behavior
+   * (no implicit/default/auto-detect path, no env switch).
+   */
+  readonly evidence_binding?: MesEvidenceBinding;
 }
 
 /**
@@ -235,11 +248,32 @@ export interface MesSemanticEventMaterialization {
    * narrow materialization result.
    */
   readonly ack?: unknown;
+  /**
+   * (S21-A-T02 / REQ-2①) Optional family-produced NON-DURABLE derived control
+   * content: the per-Task JIT Read Set `execute.task.start` derived from the
+   * digest-verified accepted Plan through the ONE derivation entry. It is the
+   * packet family's construct/validate object, forwarded VERBATIM (never
+   * re-serialized into a second projection); it is never durable, never a
+   * route / next action, and it is ABSENT on the graph-only path (a Task whose
+   * accepted-Plan structure declares no `execution_scope`).
+   */
+  readonly jitReadSet?: unknown;
 }
 
 /** Read-only context handed to a family handler (the single current-state read). */
 export interface MesSemanticEventMaterializationContext {
   readonly current: readonly MesFactEnvelope[];
+  /**
+   * (S42-A-T01 / PO-S42-A-04) INTERNAL exact-replay channel: the materializer
+   * supplies ONE already-CLOSED delivery cycle ONLY after proving that every
+   * fact the family derives for that cycle already exists byte-identically in
+   * the durable snapshot. It never opens a write: the derived facts must be a
+   * byte-identical superset of durable facts, so a new identity on a closed
+   * cycle still fails with the family's original "no open delivery cycle"
+   * no-write. Never caller-supplied, never persisted, never a second closedness
+   * owner (cycle.ts stays the only one).
+   */
+  readonly replayCycle?: string;
   /**
    * Canonical project root of the runtime. Families that read the accepted
    * Plan blob at a durable Git basis (lane start) need this to locate the

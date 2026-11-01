@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — mechanical catalog family: Execute CV Result
- * (R3-B / G6, ADR-026 / E2E-33 / STATIC-41, tech-spec/contracts.md §2.1.3 /
- * §2.2.3, architecture #/entities/mes-operational-transaction-boundary).
+ * (R3-B / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity /
+ * §2.2.3, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
  *
  * Brain owns whether a fresh verifier CV output is accepted and how the flow
  * proceeds; Runtime only verifies the requested acceptance is legally bindable
@@ -23,6 +23,30 @@
  *   - the durable `result` fact identity (`fact_id` / `result_ref`) from the
  *     semantic replay identity, and the `result_payload_digest` from the
  *     S03-A-T01 canonical digest over the validated CV semantic payload;
+ *   - the submitted `resultRef` is an OPTIONAL non-identity claimant: the
+ *     first legal NORMAL submission omits it (the CV never predicts/fakes a
+ *     durable identity that does not exist yet); the durable `result_ref` is
+ *     always derived from the replay tuple and the submitted ref is never
+ *     consumed for it. The submitted ref does NOT enter the payload digest:
+ *     the digest definition stays byte-identical to the pre-patch owner, so
+ *     old accepted submissions (which legally carried resultRef) replay
+ *     byte-identically against unmodified snapshots — no same-identity
+ *     different-digest conflict — while different-semantic-payload conflicts
+ *     keep holding unchanged;
+ *   - (S21-D-T01) the basis-version proof `basis_diff_digest` of a NEW NORMAL
+ *     Slice-level CV `result` fact (tech-spec/contracts.md §2.6 REQ-5 unique
+ *     exception): the canonical sha256 of {recorded head, controlled snapshot
+ *     tree of the lane worktree} — derived on an isolated temporary index
+ *     (`GIT_INDEX_FILE` → `read-tree <head>` + `add -A` + `write-tree`), so an
+ *     ADDED/untracked file, a MODIFICATION, a DELETION and a FILE MODE change
+ *     are all covered and the real index / worktree / ref are never touched.
+ *     It participates in the replay identity of NEW facts, and it is
+ *     mechanically interlocked with the REQUIRED `gitBasis.diffRef` product by
+ *     CONTENT (applied to the recorded head tree on a second isolated index it
+ *     must reproduce the SAME tree; a missing / escaping / non-regular /
+ *     stale / forged / incomplete product is a typed no-write). Facts written
+ *     by the pre-patch owner carry no such field: their REPLAY is matched on
+ *     the pre-patch identity first and stays byte-identical (never back-filled);
  *   - for `FINDINGS`/`BLOCKED`: the required `finding` fact(s) bound to that
  *     durable result (verifier verdict + the CV's non-null claim) — Brain
  *     arbitration is a SEPARATE later event (R3-C), never materialized here.
@@ -35,13 +59,19 @@
  * any attempt to route / choose next action from the verifier claim.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { canonicalStringify } from '../canonical';
+import { canonicalPathWithinRoot, openNoFollowRead } from '../path-guard';
 import {
-  isCycleBearingPlanAcceptanceGeneration,
-  resolvePlanAcceptanceGenerationTips,
-  resolveWorkLineageTips,
-  workLineageKeyOf,
+  resolveCurrentAcceptedGeneration,
+  resolveCurrentWorkTip,
 } from './binding';
+import {
+  resolveCurrentOpenCycle,
+} from './cycle';
 import { materializeFail } from './materialization-error';
 import { validateCvResult, CvResultEnvelope, CvVerdict } from '../execute/cv-result';
 import type {
@@ -51,153 +81,25 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from '../mes/semantic-event-common';
 
 /** The one CV Result event kind. */
 export const CV_RESULT_EVENT_KIND = 'execute.cv_result';
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-/** Deterministic opaque identity of one semantic CV acceptance source. */
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
-
-/** Cycle anchor: ANY cycle-bearing PVR/PA planning fact (same set as store). */
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
-}
-
-function isClosedCycle(context: readonly MesFactEnvelope[], cycle: string): boolean {
-  return context.some(
-    (fact) =>
-      fact.fact_kind === 'project_ready' &&
-      fact.delivery_cycle_id === cycle &&
-      validateClosedProjectReady(context, fact) === undefined,
-  );
-}
-
-/** Local re-implementation of the closed-cycle predicate (same oracle set). */
-function validateClosedProjectReady(context: readonly MesFactEnvelope[], fact: MesFactEnvelope): string | undefined {
-  // Reuse the exported store-side terminal support predicate if present;
-  // otherwise a terminal closes only when the cycle matches and the fact is a
-  // legal project_ready (the full relational closure lives in the store).
-  if (fact.fact_kind !== 'project_ready') return 'not a project_ready fact';
-  if (!Array.isArray(fact.planned_stage_ids) || fact.planned_stage_ids.length === 0) return 'no planned stages';
-  return undefined;
-}
-
-/** Resolve the unique current open delivery cycle (fail closed). */
-function resolveCurrentOpenCycle(eventKind: string, current: readonly MesFactEnvelope[]): string {
-  const openCycles = new Set<string>();
-  for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isClosedCycle(current, cycle)) openCycles.add(cycle);
-  }
-  if (openCycles.size > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} cannot resolve a unique current open delivery cycle（multiple open cycles: ${[...openCycles].sort().join(', ')}）— no-write`,
-      eventKind,
-    );
-  }
-  if (openCycles.size === 1) return [...openCycles][0];
-  materializeFail(
-    'binding-mismatch',
-    `semantic event ${eventKind} has no open delivery cycle — no CV materialization before an accepted Plan generation exists, no-write`,
-    eventKind,
-  );
-}
-
-/** Resolve the unique current accepted generation of one (stage, cycle) cohort. */
-function resolveCurrentAcceptedGeneration(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  cycle: string,
-): MesFactEnvelope {
-  const resolved = resolvePlanAcceptanceGenerationTips(current);
-  if (!resolved.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve accepted-generation tips: ${resolved.error}`, eventKind);
-  }
-  const cohort = resolved.tips.filter(
-    (fact) =>
-      fact.scope?.stage_id === stageId &&
-      fact.plan_binding?.binding_stage === 'accepted' &&
-      fact.plan_binding.delivery_cycle_id === cycle &&
-      isCycleBearingPlanAcceptanceGeneration(fact),
-  );
-  if (cohort.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current accepted Plan generation for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no CV materialization, no-write`,
-      eventKind,
-    );
-  }
-  if (cohort.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohort.length} accepted generations for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no-write`,
-      eventKind,
-    );
-  }
-  return cohort[0];
-}
-
-/** Resolve the unique current Work-lineage tip of the (stage, slice, cycle, generation) lane. */
-function resolveCurrentWorkTip(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  sliceId: string,
-  acceptedBinding: MesPlanBinding & { accepted_plan_ref: string; plan_digest: string },
-): MesFactEnvelope {
-  const tips = resolveWorkLineageTips(current);
-  if (!tips.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve current Work lineage tips: ${tips.error}`, eventKind);
-  }
-  const lineageKey = workLineageKeyOf({
-    schema_version: 2,
-    fact_id: '',
-    fact_kind: 'work',
-    created_by: 'brain',
-    authority_refs: [],
-    scope: { stage_id: stageId, slice_id: sliceId },
-    plan_binding: acceptedBinding,
-    supersedes_work_ref: null,
-  } as MesFactEnvelope);
-  const cohortTips = tips.tips.filter((fact) => workLineageKeyOf(fact) === lineageKey);
-  if (cohortTips.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohortTips.length} current Work tips for the same (stage, slice, cycle, generation) lane — no-write`,
-      eventKind,
-    );
-  }
-  if (cohortTips.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current Work attempt for stage ${JSON.stringify(stageId)} slice ${JSON.stringify(sliceId)} — lane start must precede CV result, no-write`,
-      eventKind,
-    );
-  }
-  return cohortTips[0];
-}
+/**
+ * (S23-C-T01 / DEV-01) Cycle / accepted-generation / Work-tip resolution is the
+ * ONE shared implementation in `./binding`. This family contributes only its own
+ * wording — no private copy may decide currentness again.
+ */
+const CV_TEXTS = {
+  noOpenCycle: 'no CV materialization before an accepted Plan generation exists',
+  noAcceptedGeneration: 'no CV materialization',
+  noWorkAttempt: 'CV result',
+};
 
 /** The S03-A-T01 canonical digest over the validated CV semantic payload. */
 function cvPayloadDigest(result: CvResultEnvelope): string {
@@ -230,6 +132,154 @@ function cvPayloadDigest(result: CvResultEnvelope): string {
   if (result.invalidation_scope !== undefined) payload.invalidation_scope = result.invalidation_scope;
   if (result.resume_target !== undefined) payload.resume_target = result.resume_target;
   return createHash('sha256').update(canonicalStringify(payload), 'utf8').digest('hex');
+}
+
+
+/**
+ * Run one Git plumbing call against either a temporary index
+ * (`GIT_INDEX_FILE` → `indexFile`) or the plain environment (the caller's own
+ * `GIT_INDEX_FILE` is never inherited: a stale value must not redirect an
+ * operation onto the real index). Every failure is a typed no-write.
+ */
+function gitBasisCall(
+  eventKind: string,
+  cwd: string,
+  args: readonly string[],
+  indexFile?: string,
+  failureCode: 'unreadable' | 'binding-mismatch' = 'unreadable',
+): string {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.GIT_INDEX_FILE;
+  if (indexFile !== undefined) env.GIT_INDEX_FILE = indexFile;
+  try {
+    return execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
+  } catch (error) {
+    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
+    materializeFail(
+      failureCode,
+      `semantic event ${eventKind} could not derive the controlled CV basis snapshot (git ${args[0]} failed${stderr === '' ? '' : `: ${stderr}`}) — no-write`,
+      eventKind,
+    );
+  }
+}
+
+/** Read the REQUIRED `gitBasis.diffRef` product as a root-bound regular file. */
+function readDiffRefProduct(eventKind: string, root: string, diffRef: string): Buffer {
+  const opened = openNoFollowRead(root, diffRef);
+  if (!opened.ok) {
+    materializeFail(
+      'unreadable',
+      `semantic event ${eventKind} requires a readable root-bound regular-file gitBasis.diffRef product ${JSON.stringify(diffRef)} (${opened.reason}) — no-write`,
+      eventKind,
+    );
+  }
+  try {
+    return fs.readFileSync(opened.fd);
+  } catch {
+    materializeFail(
+      'unreadable',
+      `semantic event ${eventKind} could not read the gitBasis.diffRef product ${JSON.stringify(diffRef)} — no-write`,
+      eventKind,
+    );
+  } finally {
+    fs.closeSync(opened.fd);
+  }
+}
+
+/**
+ * The ONE basis-version derivation of this module (PO-S21-D-01 / PO-S21-D-03):
+ *
+ *   digest = sha256(canonicalStringify({head, tree}))
+ *
+ * where `tree` is the CONTROLLED SNAPSHOT TREE of the current lane worktree
+ * (`read-tree <head>` + `add -A` + `write-tree` on an isolated temporary
+ * index — untracked files, modifications, deletions and mode changes are all
+ * covered, `.gitignore` is respected, and the real index / worktree / ref are
+ * never written), and the REQUIRED `diffRef` product is interlocked by CONTENT:
+ * applied to the recorded `head` tree on a SECOND isolated temporary index it
+ * must reproduce the very same tree. Any deviation (missing / escaping /
+ * non-regular / unreadable product, a product that is stale, forged or
+ * incomplete — e.g. it omits an untracked file) is a typed no-write.
+ *
+ * The value is never caller-supplied and never read from the environment.
+ */
+function deriveBasisDiffDigest(
+  eventKind: string,
+  root: string | undefined,
+  worktreeRef: string,
+  head: string,
+  diffRef: string,
+): string {
+  if (!isNonEmptyString(root)) {
+    materializeFail(
+      'unreadable',
+      `semantic event ${eventKind} requires the canonical project root to derive the CV basis version — no-write`,
+      eventKind,
+    );
+  }
+  const worktreeAbs = canonicalPathWithinRoot(root as string, worktreeRef);
+  if (worktreeAbs === null) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} lane worktree ${JSON.stringify(worktreeRef)} does not resolve inside the project root — no-write`,
+      eventKind,
+    );
+  }
+  const patchBytes = readDiffRefProduct(eventKind, root as string, diffRef);
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pl-cv-basis-'));
+  try {
+    const snapshotIndex = path.join(tempDir, 'snapshot.index');
+    const patchIndex = path.join(tempDir, 'patch.index');
+    const patchFile = path.join(tempDir, 'basis.patch');
+
+    const observedHead = gitBasisCall(eventKind, worktreeAbs as string, ['rev-parse', 'HEAD']).trim();
+    if (observedHead !== head) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} lane worktree HEAD ${observedHead} does not equal the recorded CV head ${head} — no-write`,
+        eventKind,
+      );
+    }
+
+    gitBasisCall(eventKind, worktreeAbs as string, ['read-tree', head], snapshotIndex);
+    gitBasisCall(eventKind, worktreeAbs as string, ['add', '-A'], snapshotIndex);
+    const tree = gitBasisCall(eventKind, worktreeAbs as string, ['write-tree'], snapshotIndex).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(tree)) {
+      materializeFail(
+        'invalid-derived-fact',
+        `semantic event ${eventKind} derived a non-tree object for the controlled CV snapshot — no-write`,
+        eventKind,
+      );
+    }
+    const digest = createHash('sha256')
+      .update(Buffer.from(canonicalStringify({ head, tree }), 'utf8'))
+      .digest('hex');
+
+    // Content interlock: the recorded diff product must reproduce THIS tree.
+    fs.writeFileSync(patchFile, patchBytes);
+    gitBasisCall(eventKind, worktreeAbs as string, ['read-tree', head], patchIndex);
+    // `--allow-empty` only admits a product with NO hunks at all (a legally
+    // unchanged controlled snapshot); it never loosens the tree comparison
+    // below, so an empty product recorded against a CHANGED worktree still
+    // fails closed (patch tree = head tree != derived tree).
+    gitBasisCall(eventKind, worktreeAbs as string, ['apply', '--cached', '--allow-empty', patchFile], patchIndex, 'binding-mismatch');
+    const patchTree = gitBasisCall(eventKind, worktreeAbs as string, ['write-tree'], patchIndex).trim();
+    if (patchTree !== tree) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} gitBasis.diffRef product ${JSON.stringify(diffRef)} does not reproduce the derived controlled CV snapshot tree — the verification basis is not bound by content, no-write`,
+        eventKind,
+      );
+    }
+    return digest;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -267,8 +317,8 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
   const sliceId = validated.slice_id;
   const verdict = validated.verdict as CvVerdict;
 
-  const cycle = resolveCurrentOpenCycle(eventKind, context.current);
-  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, CV_TEXTS);
+  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle, CV_TEXTS);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
     materializeFail('binding-mismatch', `semantic event ${eventKind} accepted generation ${JSON.stringify(generation.fact_id)} carries no accepted binding — no-write`, eventKind);
@@ -280,29 +330,79 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
       eventKind,
     );
   }
-  const gitBasisHead = generation.git_basis?.head;
-  if (typeof gitBasisHead !== 'string' || validated.gitBasis.head !== gitBasisHead) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} submitted Git basis head does not equal the current accepted generation Git basis (stale Git basis, no-write)`,
-      eventKind,
-    );
-  }
   // CV results are Slice-level verifications; a task-scoped CV claim fails closed.
   if (validated.verification_type !== 'initial' && validated.verification_type !== 'recheck') {
     materializeFail('invalid-field', `semantic event ${eventKind} CV result requires a closed verification_type — no-write`, eventKind);
   }
 
+  // Authority: the accepted generation Git basis is the Plan TEXT provenance
+  // basis only.  The live CV verifies the current Slice Work execution basis,
+  // which may legally differ from the Plan text basis (PRD FR-006/FR-014,
+  // Contracts §5.3, E2E-19).  Resolve the current Work first, then bind BOTH
+  // caller surfaces to that durable execution identity instead of forcing A==B.
   const workTip = resolveCurrentWorkTip(
     eventKind,
     context.current,
     stageId,
     sliceId,
     acceptedBinding as unknown as MesPlanBinding & { accepted_plan_ref: string; plan_digest: string },
+    CV_TEXTS,
   );
+  const workId = workTip.work_id as string;
 
-  // Deterministic, replay-stable durable identities from the semantic source.
-  const identity = sourceIdentityDigest([
+  // The lane token is caller-held/opaque, but lane.start embeds it in the
+  // deterministic Work identity.  Comparing the two caller copies is not
+  // enough: a stale token submitted consistently in both fields must still
+  // fail against the CURRENT Work attempt.
+  const expectedWorkTag = sourceIdentityDigest([
+    stageId,
+    sliceId,
+    cycle,
+    acceptedBinding.verification_result_ref,
+    laneActionToken,
+  ]);
+  const expectedWorkId = `mes:work:${stageId}:${sliceId}:${expectedWorkTag}`;
+  if (workId !== expectedWorkId) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} lane action token does not resolve to the current Work attempt (stale token / non-current lane, no-write; §5.3)`,
+      eventKind,
+    );
+  }
+
+  // Live CV basis relation owner: CV/event -> current Work.  The CV envelope
+  // owns live HEAD + candidate/diff evidence; the semantic-event binding owns
+  // the full mechanical execution tuple.  HEAD must agree with current Work,
+  // and the event tuple must agree on head+branch+worktree.  Neither is
+  // rewritten to the accepted Plan text basis.
+  const workBasis = workTip.git_basis;
+  const eventBasis = event.binding.git_basis;
+  if (workBasis === undefined || eventBasis === undefined || typeof eventBasis !== 'object' || eventBasis === null) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} requires a live execution Git basis on the CV result, event binding and current Work — no-write (§5.3)`,
+      eventKind,
+    );
+  }
+  const eventBasisRec = eventBasis as unknown as Record<string, unknown>;
+  if (
+    validated.gitBasis.head !== workBasis.head ||
+    eventBasisRec.head !== workBasis.head ||
+    eventBasisRec.branch !== workBasis.branch ||
+    eventBasisRec.worktree !== workBasis.worktree
+  ) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} live CV Git basis mismatch: CV result head and event binding.git_basis must match the current Work execution basis (Plan text basis is separate; no-write; §5.3)`,
+      eventKind,
+    );
+  }
+
+  // Deterministic, replay-stable durable identities from the semantic source:
+  // the closed semantic tuple (pre-patch identity input) plus — for NEW facts —
+  // the mechanically derived basis version, so the SAME HEAD with a different
+  // controlled diff can never collide with an older fact.
+  const semanticIdentityParts: readonly string[] = [
     stageId,
     sliceId,
     cycle,
@@ -310,20 +410,15 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     validated.actionToken,
     verdict,
     validated.verification_type,
-  ]);
-  const resultRef = `mes:result:${stageId}:${sliceId}:${identity}`;
-  const resultFactId = `mes:fact:result:${stageId}:${sliceId}:${identity}`;
+  ];
 
-  // Same durable identity already materialized → idempotent replay (byte
-  // stability) or typed conflict (different payload under the same identity).
-  const existingResult = context.current.find(
-    (fact) => fact.fact_kind === 'result' && fact.fact_id === resultFactId,
-  );
-  if (existingResult !== undefined) {
+  /** Replay (byte-stable) / typed conflict of ONE already-durable CV acceptance. */
+  const replayOrConflict = (existingResult: MesFactEnvelope, identity: string): MesSemanticEventMaterialization => {
+    const durableFactId = existingResult.fact_id;
     if (existingResult.result_payload_digest !== cvPayloadDigest(validated)) {
       materializeFail(
         'conflict',
-        `semantic event ${eventKind} durable result ${JSON.stringify(resultFactId)} already exists with a different payload digest — same CV identity, different payload, no-write`,
+        `semantic event ${eventKind} durable result ${JSON.stringify(durableFactId)} already exists with a different payload digest — same CV identity, different payload, no-write`,
         eventKind,
       );
     }
@@ -336,19 +431,48 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     if (existingFindings.length === 0 && verdict !== 'PASS') {
       materializeFail(
         'binding-mismatch',
-        `semantic event ${eventKind} durable result ${JSON.stringify(resultFactId)} exists but its required Finding is missing — inconsistent prior acceptance, no-write`,
+        `semantic event ${eventKind} durable result ${JSON.stringify(durableFactId)} exists but its required Finding is missing — inconsistent prior acceptance, no-write`,
         eventKind,
       );
     }
     return { facts };
-  }
+  };
 
-  const gitBasis = workTip.git_basis;
-  if (gitBasis === undefined) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} current Work attempt carries no Git basis — no-write`, eventKind);
-  }
+  // Resolution order is FIXED (PO-S21-D-02 / PO-S21-D-04, rev11e): derive THIS
+  // basis FIRST, then look for a digest-bearing identity.
+  //
+  // A durable CV fact written by the pre-patch owner carries no basis field and
+  // its identity is the bare semantic tuple; it holds NO reviewable basis
+  // evidence (the durable `git_basis` closure is only head/branch/worktree, and
+  // `gitBasis.diffRef` lives on the event side), so re-deriving today's tree can
+  // never prove "the same historical basis". The historical tuple and a
+  // basis-bound write are therefore DIFFERENT identities: the first basis-bound
+  // write on that tuple appends EXACTLY ONE fact (the historical one stays
+  // readable, byte-identical, never back-filled), and every later replay of the
+  // same basis hits its digest-bearing identity and is idempotent. There is no
+  // second write branch, so the append cannot repeat.
+  // NEW facts carry the Runtime-derived basis version of the controlled change
+  // snapshot; it enters the replay identity (never caller-supplied).
+  const basisDiffDigest = deriveBasisDiffDigest(
+    eventKind,
+    context.root,
+    workBasis.worktree,
+    workBasis.head,
+    validated.gitBasis.diffRef,
+  );
+  const identity = sourceIdentityDigest([...semanticIdentityParts, basisDiffDigest]);
+  const resultFactId = `mes:fact:result:${stageId}:${sliceId}:${identity}`;
+
+  // Same durable identity already materialized → idempotent replay (byte
+  // stability) or typed conflict (different payload under the same identity).
+  const existingResult = context.current.find(
+    (fact) => fact.fact_kind === 'result' && fact.fact_id === resultFactId,
+  );
+  if (existingResult !== undefined) return replayOrConflict(existingResult, identity);
+  const resultRef = `mes:result:${stageId}:${sliceId}:${identity}`;
+
+  const gitBasis = workBasis;
   const planBinding = acceptedBinding as unknown as MesPlanBinding;
-  const workId = workTip.work_id as string;
   const payloadDigest = cvPayloadDigest(validated);
 
   const resultFact: MesFactEnvelope = {
@@ -364,6 +488,7 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     git_basis: gitBasis,
     result_id: `cv-${identity}`,
     result_payload_digest: payloadDigest,
+    basis_diff_digest: basisDiffDigest,
   } as MesFactEnvelope;
 
   const facts: MesFactEnvelope[] = [resultFact];
@@ -409,6 +534,7 @@ export const CV_RESULT_ENTRY: MesSemanticEventCatalogEntry = {
     'fact_id',
     'result_ref',
     'result_payload_digest',
+    'basis_diff_digest',
     'result_id',
     'work_id',
     'plan_binding',
@@ -433,6 +559,7 @@ export const CV_RESULT_ENTRY: MesSemanticEventCatalogEntry = {
     'fact_id',
     'result_ref',
     'result_payload_digest',
+    'basis_diff_digest',
     'result_id',
     'work_id',
     'finding_fact',
@@ -447,12 +574,15 @@ export const CV_RESULT_ENTRY: MesSemanticEventCatalogEntry = {
     'thin_plan_ref',
   ],
   failure_codes: ['invalid-field', 'binding-mismatch', 'conflict', 'invalid-derived-fact', 'unreadable'],
-  replay_identity: ['stage_id', 'slice_id', 'delivery_cycle_id', 'verification_result_ref', 'action_token', 'verdict', 'verification_type'],
+  replay_identity: ['stage_id', 'slice_id', 'delivery_cycle_id', 'verification_result_ref', 'action_token', 'verdict', 'verification_type', 'basis_diff_digest'],
   canonicalization: [
     'result_ref / result fact_id / finding fact_id = sha256(canonicalStringify(replay_identity)) prefixes (no timestamps, no snapshot digest, no insertion order)',
+    'submitted resultRef is never consumed for the durable identity nor the payload digest — the envelope field is an OPTIONAL claimant omitted on the first legal NORMAL submission (durable result_ref is derived from the replay tuple; the digest definition is unchanged from the pre-patch owner, so old submissions carrying resultRef replay byte-identically against unmodified snapshots; different-semantic-payload conflict rule unchanged)',
     'result_payload_digest = S03-A-T01 canonical digest over the validated CV semantic payload',
+    'basis_diff_digest (NEW facts only) = sha256(canonicalStringify({head, tree})) where tree = the controlled snapshot of the lane worktree on an isolated temporary index (GIT_INDEX_FILE: read-tree <head> + add -A + write-tree — untracked/added, modified, deleted and mode-changed paths all covered, .gitignore respected, real index/worktree/ref untouched); it enters the replay identity, and the REQUIRED gitBasis.diffRef product is interlocked by CONTENT (applied to the recorded head tree on a SECOND isolated index it must reproduce the same tree; missing / escaping / non-regular / stale / forged / incomplete ⇒ typed no-write). Caller-supplied values are never adopted',
+    'resolution order is fixed: derive THIS basis first, then match the digest-bearing identity (idempotent replay / typed conflict); a durable fact lacking basis_diff_digest holds no reviewable basis evidence (durable git_basis closure = head/branch/worktree; diffRef is event-side), so its bare tuple is NOT the same identity as a basis-bound write — the FIRST basis-bound write on that tuple appends EXACTLY ONE fact (the historical fact keeps its bytes and identity, never back-filled, never re-derived), and later replays of that basis are idempotent on the digest identity (there is no second write branch, so the append cannot repeat); derivation failure (product missing/escaping/unreadable/tree mismatch, worktree unavailable, HEAD mismatch) is a typed no-write and mints no identity',
     'result_id = cv-<identity> (durable replay key, never caller-supplied)',
-    'accepted binding + Git basis verified against the current accepted generation; Work tip = current lineage tip',
+    'accepted Plan binding verified against the current accepted generation; live CV/result Git basis verified against the current Work execution basis (Plan text basis may differ)',
     'FINDINGS/BLOCKED require a non-null verifier claim; Brain arbitration is a separate later event (never here)',
   ],
 };

@@ -20,7 +20,7 @@ READY_TO_INTEGRATE = CV PASS + durable canonical candidate ref current
 → `MES_MAINTENANCE`: Git evidence integration → evidence cleanup；maintenance 后进入 evidence-only maintenance Review，不形成 MES 状态
 ```
 
-- durable canonical candidate ref（`proofloop-<stage>-<slice>`）由 post-CV-PASS `slice-output` 一次性建立；Integration 只消费该 durable candidate 的补丁，应用进 mode-specific target worktree 并建立 integration commit；`NORMAL` 可形成 `INTEGRATED`，`MES_MAINTENANCE` 只形成 Git evidence，且只集成 CV 实际通过的同一候选成果。
+- durable attempt-scoped candidate ref（`proofloop-<stage>-<slice>-<attempt-scope>`，身份规则见 `.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership`）由 post-CV-PASS `slice-output` 为**该 attempt** 建立；Integration 只消费**当前 attempt** 该 durable candidate 的补丁，应用进 mode-specific target worktree 并建立 integration commit；`NORMAL` 可形成 `INTEGRATED`，`MES_MAINTENANCE` 只形成 Git evidence，且只集成 CV 实际通过的同一候选成果。
 - **CV PASS ≠ Integration completion**：CV `PASS` 只支持进入 Integration；`NORMAL` Integration 成功才形成 `INTEGRATED`，`MES_MAINTENANCE` 成功只形成对应 Git evidence。
 - Integration 是独立步骤，不与 CV、boundary close 或 cleanup 合并。
 
@@ -65,7 +65,7 @@ READY_TO_INTEGRATE = CV PASS + durable canonical candidate ref current
 - `maintenance_binding` 仅在 `MES_MAINTENANCE` 出现，且 frozen snapshot/forensic/audit refs 与 digest/count 必须 exact-match；其他 mode 发送该字段一律拒绝。
 - `expected_head` 是当前 mode-specific target worktree 的 pinned HEAD：mismatch 在任何 Git 写之前失败。
 - `paths` 必须与 candidate 补丁（`candidate_base_ref..candidate_ref`）的精确变更路径集合一致：既不能声明补丁外的路径（scope widening），也不能遗漏补丁内的路径。
-- `candidate_ref` 与 `candidate_base_ref` 都是 Git ref（Phase B 按 Runtime 的 ref 解析规则解析；durable canonical candidate ref 形如 `proofloop-<stage>-<slice>`，由 post-CV-PASS `slice-output` 建立）。
+- `candidate_ref` 与 `candidate_base_ref` 都是 Git ref（Phase B 按 Runtime 的 ref 解析规则解析；durable attempt-scoped candidate ref 形如 `proofloop-<stage>-<slice>-<attempt-scope>`，由 post-CV-PASS `slice-output` 为当前 attempt 建立）；Integration 记录它实际消费的那个 candidate ref，并以 Git 可证明性校验（该 ref 解析到记录的 candidate commit，其相对 `candidate_base_ref` 的补丁等于 `paths`），不以名字等于某个固定 canonical 名为条件。
 
 ## Preconditions
 

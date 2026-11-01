@@ -12,7 +12,7 @@
  * accidentally shadow a canonical declaration. The low-level fact-delta
  * transaction construction API is deliberately absent here (STATIC-41): it
  * stays on the internal module path `mes/transaction`. `proofloop mes
- * materialize` (tech-spec/contracts.md §1.1 / §1.2) is the shared public
+ * materialize` (.agents/contracts/framework/runtime.md#/entities/public-mechanical-cli) is the shared public
  * adapter for this seam; `proofloop status` remains a top-level read-only
  * observation entry handled by the public dispatcher.
  */

@@ -9,6 +9,7 @@ directly. The ONE explicit exception is `artifact-archive`: Brain pre-executes
 the exact `git mv` (the pure rename) so that the CLI only validates the
 already-staged rename and commits it; no other Agent may run any write Git
 command.
+Candidate-basis verification fixtures (SPV `EXISTING_SEAM` actual seam rerun) are NOT project Git write boundaries: fixture-local Git state lives only in the independent disposable verification fixture/sandbox and never touches the canonical/common repository or its shared common Git metadata. Inside the disposable fixture the current public seam may be exercised — fixture-local `boundary close`/worktree/commit/ref calls are simulated fixture-local operations under the isolation policy and establish no candidate or operational boundary for the actual reviewed project; the write-boundary prohibition applies to the canonical/project repository only. The single Runtime owner of project Git write boundaries and the sole `artifact-archive` exception remain unchanged. The verification-fixture boundary rule (isolation preconditions, allowed fixture activity, typed-blocker semantics, observation-only status) is single-authority at `.agents/contracts/framework/planning.md#/entities/verification-validity-criterion`; this Contract only references it and does not duplicate it.
 - NORMAL Brain/Agent 不得自行运行 `git worktree add/remove/prune`，也不得自行拼接 `.pi/git/worktrees/...` 等 worktree path；NORMAL worktree lifecycle mutation 只经 public mechanical worktree seam（`proofloop worktree create|list|remove`）执行；Worker/CV/Prototype 不拥有 worktree lifecycle mutation；
 
 For `artifact-archive`, Brain also owns WHAT is archived and WHY:
@@ -20,21 +21,21 @@ index/blob-mode).
 
 Use this contract whenever an authorized change must become a Git commit.
 This Contract owns the public `boundary close` mechanical seam; it does not
-define the global public CLI surface (owner: `tech-spec/contracts.md` §1.1 /
+define the global public CLI surface (owner: `.agents/contracts/framework/runtime.md#/entities/public-mechanical-cli` /
 §1.2 — current active domains `boundary`, `integration`, `worktree`). Other
 active mechanical domains (`integration`, `worktree`) are owned by their
 respective Contracts and are not redefined here. Boundary types:
 
 - `baseline-authority` — seed authority documents;
 - `stage-plan` — close a candidate Plan (+ canonical Project Stage Map) boundary before fresh SPV;
-- `artifact-archive` — commit a Brain-pre-executed exact rename (purely mechanical; no business rationale);
+- `artifact-archive` — commit a pre-staged exact pure rename (purely mechanical; no business rationale). TWO closed forms: the legacy single same-Stage rename (Brain pre-executes the exact `git mv`) and the full-Stage cross-directory archive transaction (Runtime-internal `git mv` batch inside `packages/runtime/src/stage-archive.ts`, ONE controlled commit; Brain still owns the archive judgment/timing and supplies the trusted cycle-key);
 - `authority-update` — commit an approved authority update;
 - `workflow-contract-update` — commit explicitly listed Skill/Contract/agent-config alignment;
 - `prototype-checkpoint` — commit an isolated Prototype checkpoint;
 - `stage-close` — close an accepted Stage boundary (mechanical only);
 - `direct-fix` — commit a bounded General fix;
 - `runtime-repair` — commit an explicitly authorized Runtime/Host repair;
-- `slice-output` — post-final-CV-PASS candidate freeze：把最终 CV `PASS` 且仍 current 的 Slice worktree 内容机械固定为 candidate commit，并建立/确认 durable canonical candidate ref（`proofloop-<stage>-<slice>`；mechanical Git commit; no admission consumer）。
+- `slice-output` — post-final-CV-PASS candidate freeze：把最终 CV `PASS` 且仍 current 的 Slice worktree 内容机械固定为 candidate commit，并建立/确认 durable attempt-scoped candidate ref（`proofloop-<stage>-<slice>-<attempt-scope>`，身份规则见 `.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership`；mechanical Git commit; no admission consumer）。
 
 
 Integration 不是本 Contract 的边界类型：把一个 CV `PASS` 且 durable canonical candidate ref current 的 Slice candidate 集成进当前 Stage 工作树是独立的专用机械事务，定义在 `.agents/contracts/brain/integration.md`（公共入口 `proofloop integration apply`）。`boundary close` 的全部既有边界类型（含 `slice-output`）语义保持不变；本 Contract 不新增 Integration boundary type，也不把 Integration 折叠进 `close` 操作。
@@ -53,7 +54,9 @@ The request is a closed object sent to the public Runtime CLI:
   "stage": "S<digits>",
   "slice": "<slice-id>",
   "paths": ["<explicit root-relative paths>"],
+  "attempt_scope": "<slice-output only: the canonical 64-hex Work identity tag of THIS attempt>",
   "other_slice_declared_files": ["<slice-output only: other-Slice declared dirty paths>"],
+  "archive_cycle_key": "<artifact-archive full-Stage form only: the trusted delivery-cycle key of the archive destination>",
   "tolerated_paths": ["<ordinary-boundary exact dirty files to leave uncommitted>"],
   "description": "<single-line description>"
 }
@@ -67,6 +70,23 @@ staged exact pure rename (validated before commit).
 
 The digest/path fields are type-scoped and closed:
 
+- `attempt_scope` — `slice-output` ONLY, and REQUIRED there: the canonical
+  64-hex Work identity tag of THIS attempt (`mes:work:<stage>:<slice>:<tag>`).
+  The durable candidate ref derives from it as
+  `proofloop-<stage>-<slice>-<attempt_scope>`; a legacy/plain Work identity has
+  no tag and its already-durable plain ref stays untouched. Missing or
+  non-64-hex → `BOUNDARY.REQUEST_INVALID`; sent with any other boundary type →
+  `BOUNDARY.REQUEST_INVALID`. It is an opaque source identity relayed by the
+  Brain (like `actionToken`) — never a caller-assembled ref name.
+- `archive_cycle_key` — `artifact-archive` full-Stage form ONLY: the canonical
+  cycle-key path segment naming the trusted archive destination root
+  `delivery/archive/<archive_cycle_key>/<stage>/`. When present, the staged
+  rename set must cover EXACTLY the complete tracked inventory of
+  `delivery/stages/<stage>/` (same relative suffix per destination, source
+  inventory drift refuses), every destination must be absent at the pre-commit
+  HEAD and never have existed in Git history, and every source blob/mode must
+  be preserved. Absent = the legacy single same-Stage rename form. Sent with
+  any other boundary type, or a non-canonical value → `BOUNDARY.REQUEST_INVALID`.
 - `other_slice_declared_files` — `slice-output` ONLY. The other-Slice
   declared dirty paths (tolerance scope only): they may remain dirty in an
   interleaved worktree but are NEVER selected, staged or committed by this
@@ -85,11 +105,13 @@ The digest/path fields are type-scoped and closed:
 
 For `slice-output`, Brain MUST send `stage`, `slice` and `expected_head` (the
 current HEAD is pinned so a mismatch fails before any Git write).
-The boundary establishes or confirms the durable canonical candidate ref
-(`proofloop-<stage>-<slice>`) in one freeze of the final CV-passed worktree
-content: ref absent → create; ref already points to the same commit →
-idempotent; ref already points to a DIFFERENT commit → refuse overwrite
-(fail closed, typed recovery blocker — never force-update, delete-and-
+The boundary establishes or confirms the durable attempt-scoped candidate ref
+(`proofloop-<stage>-<slice>-<attempt-scope>`; scope derivation owned by
+`framework/runtime.md#/entities/git-worktree-mechanical-ownership`) in one
+freeze of the final CV-passed worktree content: ref absent → create; ref
+already points to the same commit → idempotent; ref already points to a
+DIFFERENT commit → refuse overwrite (fail closed, typed recovery blocker —
+a new attempt establishes a new identity, never force-update, delete-and-
 recreate, or port via `direct-fix`).
 
 Slice isolation semantics (P0 interleaved worktree):
@@ -114,16 +136,28 @@ There is no Manifest, Evidence, Receipt, CV digest or admission prerequisite.
 Brain must re-read and establish, before invoking the CLI:
 
 - canonical Trust Root and expected branch;
-- current HEAD and an empty index (except `artifact-archive`, where Brain has already staged the single exact rename);
+- current HEAD and an empty index (except `artifact-archive`, where the exact rename set is already staged — by Brain in the legacy form, or by the controlled Runtime archive transaction in the full-Stage form);
 - the selected boundary's exact mechanical scope and no unresolved scope decision;
 - for `slice-output`: `expected_head`, `stage`, `slice`, the Work Packet
   committable `paths` and (when other Slices have declared dirty output)
   `other_slice_declared_files`；该 boundary 的调用前置（post-final-CV-PASS freeze、Brain 已 fresh-read current worktree diff）由 Execute Flow Contract（`.agents/contracts/brain/execute.md`）上游保证，本 Contract 只做机械校验，不复制 Execute 流程。
 - `slice-output` 在 `MES_MAINTENANCE` 上游只固化 isolated maintenance Git evidence；candidate commit/ref 不产生 MES Git fact、不进入 normal `READY_TO_INTEGRATE`/`INTEGRATED` 状态，后续 mode-specific Integration/maintenance Review 仍须由 Brain 以 recovery binding 复核。
 - for `artifact-archive`: exactly one tracked source and one absent
-- worktree-targeted boundary（`slice-output` / `prototype-checkpoint`）：Brain MUST send explicit root-relative `expected_worktree`；`slice-output` 的 `expected_worktree` 必须精确等于 canonical Runtime-owned lane identity `.proofloop/worktrees/<stage>-<slice>`（lane identity binding，以 request `stage`/`slice` 计算，Authority 见 `tech-spec/contracts.md` §5.3）；`prototype-checkpoint` 的 `expected_worktree` 必须是 Prototype lane（`.proofloop/worktrees/` 下、basename 以 `prototype-` 开头）。CLI 以 canonical Project Root 为锚验证 `expected_worktree` 是同一 Git common repository 内的 exact Git toplevel，并以该 toplevel 作为 transaction root 执行 `closeGitBoundary`。Same-repository predicate：`realpath(expected_worktree) == git rev-parse --show-toplevel(expected_worktree)`，且 `git common repository identity(expected_worktree) == git common repository identity(Project Root)`。具体 helper/命令实现由 Runtime owner 决定，不把源码算法复制进 Contract。
-  destination inside the same Stage directory, with the
-  `git mv` already staged by Brain.
+- for `artifact-archive` (LEGACY form): exactly one tracked source and one
+  absent destination inside the same Stage directory, with the exact
+  `git mv` already staged by Brain; FULL-STAGE form (`archive_cycle_key`):
+  the staged rename set covers exactly the tracked Stage inventory renamed
+  into `delivery/archive/<archive_cycle_key>/<stage>/` (full-Stage form above).
+- worktree-targeted boundary（`slice-output` / `prototype-checkpoint`）：Brain MUST send explicit root-relative `expected_worktree`；`slice-output` 的 `expected_worktree` 必须精确等于 canonical Runtime-owned lane identity `.proofloop/worktrees/<stage>-<slice>`（lane identity binding，以 request `stage`/`slice` 计算，Authority 见 `.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership`）；`prototype-checkpoint` 的 `expected_worktree` 必须是 Prototype lane（`.proofloop/worktrees/` 下、basename 以 `prototype-` 开头）。CLI 以 canonical Project Root 为锚验证 `expected_worktree` 是同一 Git common repository 内的 exact Git toplevel，并以该 toplevel 作为 transaction root 执行 `closeGitBoundary`。Same-repository predicate：`realpath(expected_worktree) == git rev-parse --show-toplevel(expected_worktree)`，且 `git common repository identity(expected_worktree) == git common repository identity(Project Root)`。具体 helper/命令实现由 Runtime owner 决定，不把源码算法复制进 Contract。
+- `artifact-archive` full-Stage cross-directory form: the controlled
+  Runtime archive transaction (`packages/runtime/src/stage-archive.ts`) owns
+  the internal `git mv` batch, staging and ONE `artifact-archive` commit into
+  `delivery/archive/<archive_cycle_key>/<stage>/`; Brain owns the archive
+  judgment (which Stage, when, why) and supplies the trusted cycle-key. The
+  `delivery/archive` root is READ-ONLY for every other writer: ordinary
+  boundary types, integration, the ordinary Evidence purpose writer and Work
+  Packet allowed scopes all refuse it fail-closed (`PO-S32-D-03`); only this
+  transaction may create NEW destinations there and never overwrite.
 
 ### Boundary-specific mechanical preconditions
 
@@ -170,7 +204,7 @@ files are tolerated in the worktree, but other-Slice files are NEVER committed.
 |---|---|
 | `baseline-authority` | `PRD.md`, `tech-spec/*`, `progress.md` |
 | `stage-plan` | dirty paths under `delivery/stages/<stage-id>/` and the exact canonical Project Stage Map path `delivery/project-stage-map.md`; exact Brain-declared `tolerated_paths` may remain dirty but are never committed |
-| `artifact-archive` | exactly the two requested source/destination paths inside the same `delivery/stages/<stage-id>/`; Brain pre-executes the exact `git mv`; the CLI validates the already-staged pure rename (source tracked at pre-commit HEAD, destination absent, blob/mode preserved) and commits it with the stable message `artifact-archive: <stage-id>` |
+| `artifact-archive` | LEGACY form: exactly the two requested source/destination paths inside the same `delivery/stages/<stage-id>/`; Brain pre-executes the exact `git mv`; the CLI validates the already-staged pure rename (source tracked at pre-commit HEAD, destination absent, blob/mode preserved) and commits it with the stable message `artifact-archive: <stage-id>`. FULL-STAGE form (`archive_cycle_key` present): the staged rename set covers exactly the complete tracked inventory of `delivery/stages/<stage-id>/`, renamed by same relative suffix into `delivery/archive/<archive_cycle_key>/<stage-id>/` (destinations absent at pre-commit HEAD and never existed in history; source inventory drift / cross-Stage / suffix drift / blob-mode change refuse) |
 | `authority-update` | explicit paths under approved authority roots |
 | `workflow-contract-update` | explicit paths under `.agents/skills`, `.agents/contracts`, `.agents/agent_config.json`, `.opencode/agents` and `.pi/extensions` (no arbitrary `.pi` files) |
 | `prototype-checkpoint` | explicit Prototype worktree paths with an expected branch |
@@ -197,7 +231,7 @@ a parallel Git command sequence. The CLI performs, in one transaction:
 
 1. canonical root, HEAD, branch, index, status and request checks;
 2. boundary-specific scope derivation;
-3. `diff --check` and exact staging; for `artifact-archive`, validation of the Brain-staged exact rename (no `git mv` by the CLI);
+3. `diff --check` and exact staging; for `artifact-archive`, validation of the pre-staged exact rename set (no `git mv` by the CLI);
 4. staged-set and cached-diff verification;
 5. the canonical Git commit message and `git commit`;
 6. post-commit HEAD and changed-file verification;
@@ -217,10 +251,14 @@ A successful boundary result is a Git fact, not business admission. Brain must:
 
 1. verify the result against the freshly re-read Git facts;
    `tolerated_paths` is supporting mechanical evidence and is never a committable scope.
-2. 对 `NORMAL` 把 `commit_sha`、`changed_files` 和 `dirty_after` 作为 boundary-result semantic event 交给 MES transaction layer materialize；对 `MES_MAINTENANCE` 仅记入 Git + Git-tracked Plan/evidence，不写 MES；
+2. 对 `NORMAL`，仅在当前 Execute Flow 已授权且存在相应 accepted Plan / Work / Slice binding 的 Git lifecycle handoff 中，把机械结果交给适用的 `execute.git_candidate`（post-final-CV-PASS `slice-output`）、`execute.git_integration` 或 `execute.git_cleanup` semantic event，由 MES transaction layer materialize；不得把任意 boundary result 填入这些事件。Propose Authority / `authority-update` 与 pre-accept `stage-plan` 等非 lane 边界保留为准确 Git facts，由相应 Flow 按自身接纳入口消费；不要求先存在 accepted Plan/Work，不伪造通用 `boundary-result` 事件、不借历史 Stage/Work 写入 Execute facts。`MES_MAINTENANCE` 仅记入 Git + Git-tracked Plan/evidence，不写 MES；其中 `git_candidate` 的 `candidate_base_ref` 是机械 Git 事实——写时必须解析为 candidate commit 的 parent（derive-or-refuse，仅对新 fact，durable 重放保持幂等），`git_integration` 门读取时一律按 ref → commit → parent 链重推导 base，不信任存储副本；
 3. continue from the current MES/Git facts plus the applicable canonical
    workflow / Flow Contract owner, not from a Receipt chain, a derived next
    action, or a status-carried Skill pointer.
+
+## 受控 Flow Evidence purpose
+
+非 Execute Flow 正式结果（Planning / Stage Review / Project terminal / HUMAN_REQUIRED）的发布是受控机械目的 `evidence-publish`（闭集；唯一 owner 见 `.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner`）：只有公共 `evidence publish` 入口可以使用该 purpose；public `boundary close` 的 `BOUNDARY_TYPES` 闭集**不包含**该 purpose，caller 不能选择该目的或 destination（destination 由 Runtime 从 unit 身份推导）。该 purpose 的写入复用本 Contract 的既有机械保护（root/path/HEAD/index/dirty gate/allowed scope、`BOUNDARY.*` typed no-write、写前失败 HEAD/index/worktree 不变、不复位/不 unstage/不 stash），不新建第二 Git 提交实现；写入只发生在隔离/授权 root，不写 canonical `delivery/**`、不切换真实写 owner。
 
 ## Recovery and return codes
 
@@ -232,7 +270,7 @@ rollback. A partially staged index is a fact to inspect, not an instruction to
 reset.
 
 For `slice-output`, a `POST_COMMIT_INVALID` whose cause is specifically a
-canonical candidate ref (`proofloop-<stage>-<slice>`) establishment/confirmation
+attempt-scoped candidate ref (`proofloop-<stage>-<slice>-<attempt-scope>`) establishment/confirmation
 failure is a typed recovery stop: the candidate commit is already durable and
 is PRESERVED, it never enters `READY_TO_INTEGRATE`, and recovery must not
 re-run the full boundary request, force-update or delete-and-recreate the ref,
@@ -252,9 +290,11 @@ facts.
 
 ## Prohibited actions
 
-- Direct write Git commands from Worker, CV, Reviewer, Prototype or any Agent
-  other than the single `artifact-archive` exception where Brain pre-executes
-  the exact `git mv` rename;
+- Direct write Git commands on the canonical/project repository from Worker, CV, Reviewer, Prototype or any Agent
+  other than the single `artifact-archive` exception where the exact rename set
+  is pre-executed (by Brain in the legacy form, or by the controlled Runtime
+  archive transaction in the full-Stage form; the `delivery/archive` root is
+  read-only for every other writer);
 - `git add .`, broad staging, implicit path expansion or a second scope policy;
 - treating `dirty_after`, checkbox state, progress text or agent narrative as
   admission, Gate, Receipt or Manifest fact;

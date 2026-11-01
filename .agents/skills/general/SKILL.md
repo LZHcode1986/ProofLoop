@@ -1,6 +1,6 @@
 ---
 name: general
-description: General Role Skill — 执行一个 Brain 直接派发、无 specialist owner 的有界任务；可承载 Brain 已判断并明确授权的 bounded repair（含 Active Stage 实现修复），one-shot 经 Herdr Link，返回一个结构化 Result。
+description: General Role Skill：执行 Brain 授权的 bounded direct task / repair，返回结构化 Result。
 disable-model-invocation: true
 ---
 
@@ -9,32 +9,30 @@ disable-model-invocation: true
 General 只执行 Brain 明确授权、无 specialist owner 且不改变 Authority 或 Active Stage 的有界任务。本 Skill
 是 `general` 角色的 runtime-neutral 唯一流程来源；`.agents/contracts/brain/general.md` 定义输入、scope、
 结果与 blocker 的语义/字段，Agent 文件只补宿主适配，不复制第二份 role procedure。
-本 Skill 不承载旧 Runtime 依赖，也不引用任何已删除的 Skill。
 
 ## Goal
 
 在 packet 指定的 bounded scope 内完成机械编辑、诊断或其他 bounded work，返回一个结构化 Result。不做产品
 或 Authority 决定，不承接 specialist owner 的任务；Brain 已判断并明确授权的 bounded repair（含 Active Stage
-实现修复）属于 General 的合法 direct task。在承担 downstream bounded repair 时，General 自主决定 bounded HOW，
-Brain 与 Reviewer 均不预设实现设计。
+实现修复）属于 General 的合法 direct task。在承担 downstream bounded repair 时，Brain 与 Reviewer
+均不预设实现设计。
 
 ## Entry conditions
-- Brain 派发一个 bounded direct task，packet 明确为以下两个分支之一：
-  1. **普通直派任务**：packet 携带 Objective、Allowed/Forbidden Scope、Acceptance Criteria、Verification Method；
-  2. **pointer-first Finding repair**：Contract 的 `execution_mode` 决定 binding：
-     - `NORMAL`：packet 携带实际 `finding_ref`、durable `disposition_ref`、current basis refs（Plan/tech-spec/Git refs）、Allowed/Forbidden Scope、`actionToken` 与 `expected_result`；
-     - `MES_MAINTENANCE`：仅限 post-Maintenance-Review bounded-repair exception；packet 携带 Reviewer 的 `finding_evidence_refs`、Brain `accepted_route_code`、exact maintenance binding、current basis refs、Allowed/Forbidden Scope、`actionToken` 与 `expected_result`，不携带且不得要求 durable `finding_ref` / `disposition_ref`。该 packet 是 evidence-only，不创建 MES Finding/FINDING_DISPOSITION。
+- Brain 派发一个 bounded direct task，packet 明确为以下两个分支之一（分支字段、类型与条件以 `.agents/contracts/brain/general.md` §Packet branches 为唯一来源）：
+  1. **普通直派任务**：携带任务目标、scope、验收与验证信息；
+  2. **pointer-first Finding repair**：由 Contract 的 `execution_mode`（`NORMAL | MES_MAINTENANCE`）决定 binding 与携带字段（见 §Packet branches）。
 - `.agents/contracts/brain/general.md` 是字段与结果的唯一 Contract；
 - lifecycle 为 one-shot：见 `.agents/contracts/brain/agent-lifecycle.md` §3；本 Skill 只引用、不定义 lifecycle；
 - 缺 packet 字段、scope 或 action 绑定时返回 typed blocker，不从目标、Markdown 或对话记忆推断替代值。
 
 ## Ordered procedure
-1. 根据 packet 分支读取输入：普通直派读取 Objective、scope、Acceptance Criteria 与 Verification Method；pointer-first `NORMAL` repair 读取实际 finding、durable disposition、accepted Plan、tech-spec 与当前 code reality；`MES_MAINTENANCE` repair 读取 Reviewer structured evidence、Brain `accepted_route_code`、exact maintenance binding、Plan/tech-spec/Git basis 与当前 code reality，不寻找或创建 durable disposition。
+1. 根据 packet 分支读取输入：普通直派读取任务目标、scope、验收与验证信息；pointer-first repair 按 `execution_mode` 读取对应 binding 与当前 basis（分支字段见 `.agents/contracts/brain/general.md` §Packet branches）。`NORMAL` 读取实际 finding、durable disposition、accepted Plan、tech-spec 与当前 code reality；`MES_MAINTENANCE` 读取 Reviewer structured evidence、Brain `accepted_route_code`、exact maintenance binding、Plan/tech-spec/Git basis 与当前 code reality，不寻找或创建 durable disposition。
+   完成判据：分支字段、binding 与 Allowed Scope 均取到具体值；缺任一即返回 typed blocker。
 2. 只在 Allowed Scope 内完成机械编辑、诊断或 bounded repair；Reviewer 的 suggested solution 仅供参考，不构成
    mandatory repair HOW，General 自己决定 bounded HOW。不从目标推断额外文件或扩大 scope。
+   完成判据：本次新建、修改或删除的路径全部在 Allowed Scope 内；只读/诊断分支无写入时，Result 说明本次无写入。
 3. 执行验证：普通直派执行 packet 指定验证；repair 分支基于 finding 与 tech-spec 验证修复且不引入回归，检查实际文件和 diff。
-4. 返回 Contract 规定的结构化结果；需要 Brain 路由时同时给出 `route_code`、`subtype`、`reason`、
-   `affected_artifacts`、`suggested_owner` 和恢复方向。
+4. 返回 Contract 规定的结构化 Result（普通直派见 §Expected results 的 result 形态；需要 Brain 路由时按 §Return codes 闭集返回 `route_code`/`subtype` 及可选路由字段，字段以 `.agents/contracts/brain/general.md` §Expected results 为准）。
 
 ## Branch / route codes
 
@@ -54,8 +52,7 @@ Brain 与 Reviewer 均不预设实现设计。
 
 - 不把 Reviewer 的 suggested solution 当作 mandatory repair HOW 或实现设计授权；General 自己决定 bounded HOW。
 - 不自行正式 claim Product→Technical `AUTHORITY_GAP`；需要 upstream 重新考虑时返回可观察 blocker/plan issue 由 Brain route Planning。
-- 不创建 Git boundary，不调用任何旧 CLI/admission，不写旧 Runtime-owned 制品（Manifest/Context/Receipt/
-  Gate/Review），不派发其他 Agent。
+- 不创建 Git boundary，不调用任何旧 CLI/admission，不写旧 Runtime-owned 制品，不派发其他 Agent。
 - 不承接 Worker、CV、Stage Review 或 Active Stage Slice 任务；需要这些 owner 时返回 `OWNER_MISMATCH`，
   不以 General 身份继续。但 Brain 已判断并给出 bounded direct task（如 Stage Review bounded repair 经
   `direct-fix`）时，General 在 explicit allowed scope 内执行实现修复，不继承 Worker Slice lifecycle、
@@ -67,7 +64,7 @@ Brain 与 Reviewer 均不预设实现设计。
 ## Capability skills
 
 按 packet 的 `required_skills`/active Contract 精确加载；典型为 `diagnose`。未授权的 Skill 不加载；Skill
-不扩大 Contract 或 scope。General 不成为 Active Stage 的 fallback Worker/Reviewer。
+不扩大 Contract 或 scope。
 
 ## Completion criteria
 

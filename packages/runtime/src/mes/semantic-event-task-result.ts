@@ -3,8 +3,8 @@
  * acceptance.
  *
  * ONE high-level semantic event `execute.task_result.accept` (R3-A / G6,
- * ADR-026 / E2E-33 / STATIC-41, tech-spec/contracts.md §2.1.3 / §4.3 /
- * §5.1, architecture #/entities/mes-operational-transaction-boundary).
+ * ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity / §4.3 /
+ * §5.1, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
  *
  * Brain owns whether a fresh Worker Task Result is accepted and whether the
  * lane continues or pauses; Runtime only verifies that the requested
@@ -21,7 +21,7 @@
  *     completion, so it is not a materializable acceptance);
  *   - the current Slice-lane action token (`lane_action_token`, Brain-held
  *     opaque token; the submitted result's token must equal it — the token is
- *     NOT durable, contracts.md §4.3).
+ *     NOT durable, .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier).
  *
  * Runtime derives (never caller-supplied):
  *   - the current open delivery cycle and the current accepted Plan
@@ -32,6 +32,11 @@
  *   - the durable `result` fact identity (`fact_id` / `result_ref`) from the
  *     semantic replay identity, and the `result_payload_digest` from the
  *     existing S03-A-T01 digest oracle;
+ *   - the durable `result` fact identity from the semantic replay tuple ONLY —
+ *     the submitted envelope's `resultRef` is an OPTIONAL non-identity claimant
+ *     that this family never consumes: the first legal NORMAL submission omits
+ *     it (no pre-constructed durable identity), and a divergent submitted ref
+ *     can never bind the derived identity;
  *   - the TASK_COMPLETE Task fact (via the existing lane builder, whose
  *     TASK_COMPLETE gate requires the accepted durable result bound to the
  *     exact Task);
@@ -39,12 +44,12 @@
  *     TASK_COMPLETE projection write was lost, the equivalent ACK is still
  *     re-emitted and the projection is safely re-derived from that Result bound
  *     to the exact current attempt/task — never inferred from a bare fact
- *     (contracts §2.0 / §4.3, E2E-36);
+ *     (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier, E2E-36);
  *   - the real submission Task fact, minted ONLY as the successor of a
  *     durably recorded IN_PROGRESS start; a record-gap Task (durable PLANNED
  *     or no durable process fact) completes directly without fabricating the
  *     missing PLANNED / IN_PROGRESS / TASK_RESULT_SUBMITTED history
- *     (contracts §2.0 / §4.3 / §5.1);
+ *     (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier / .agents/contracts/framework/execution.md#/entities/stage-readiness);
  *   - the closed TASK_RESULT_ACK envelope via the existing ACK builder over
  *     the durable facts — Brain never supplies raw `durableFacts`.
  *
@@ -57,7 +62,7 @@
  *     obligation classification is IMPLEMENTATION_MISSING (an EXISTING_SEAM
  *     seam Task is already satisfied and never re-completed through a new
  *     implementation Result — mixed Slice authorizes only its missing Tasks,
- *     contracts §4.1.1 / §4.3);
+ *     .agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier);
  *   - the Task is already TASK_COMPLETE (cannot re-accept);
  *   - the lane token is stale (submitted token != current lane token);
  *   - replay with a different payload under the same durable identity is a
@@ -69,13 +74,14 @@
  * envelope, and never persists anything but the derived fact delta.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import {
-  isCycleBearingPlanAcceptanceGeneration,
-  resolvePlanAcceptanceGenerationTips,
-  resolveWorkLineageTips,
-  workLineageKeyOf,
+  resolveCurrentAcceptedGeneration,
+  resolveCurrentWorkTip,
 } from './binding';
+import {
+  resolveCurrentOpenCycle,
+} from './cycle';
 import { verifyProjectReadySupportError } from './terminal';
 import { materializeFail } from './materialization-error';
 import { readAcceptedPlanExecutionGraph } from './accepted-plan-reader';
@@ -84,7 +90,8 @@ import {
   validateWorkerTaskResult,
   TaskResultValidationError,
 } from '../execute/task-result';
-import { buildTaskFact, TASK_STATUSES } from '../execute/lane';
+import { buildTaskFact } from '../execute/lane';
+import { resolveCurrentTaskStatus } from './task-status';
 import {
   isLaneBasisWorktreeReality,
   observeProducedPathInWorktree,
@@ -97,168 +104,27 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
 
 /** The one Task-Result-acceptance event kind. */
 export const TASK_RESULT_ACCEPT_EVENT_KIND = 'execute.task_result.accept';
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-/** Deterministic opaque identity of one semantic acceptance source. */
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
-
 /** Cycle anchor: ANY cycle-bearing PVR/PA planning fact (same set as store). */
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
-}
-
-function isClosedCycle(context: readonly MesFactEnvelope[], cycle: string): boolean {
-  return context.some(
-    (fact) =>
-      fact.fact_kind === 'project_ready' &&
-      fact.delivery_cycle_id === cycle &&
-      verifyProjectReadySupportError(fact, context) === undefined,
-  );
-}
-
-/** Resolve the unique current open delivery cycle (fail closed). */
-function resolveCurrentOpenCycle(eventKind: string, current: readonly MesFactEnvelope[]): string {
-  const openCycles = new Set<string>();
-  for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isClosedCycle(current, cycle)) openCycles.add(cycle);
-  }
-  if (openCycles.size > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} cannot resolve a unique current open delivery cycle（multiple open cycles: ${[...openCycles].sort().join(', ')}）— no-write`,
-      eventKind,
-    );
-  }
-  if (openCycles.size === 1) return [...openCycles][0];
-  materializeFail(
-    'binding-mismatch',
-    `semantic event ${eventKind} has no open delivery cycle — no acceptance before an accepted Plan generation exists, no-write`,
-    eventKind,
-  );
-}
-
-/** Resolve the unique current accepted generation of one (stage, cycle) cohort. */
-function resolveCurrentAcceptedGeneration(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  cycle: string,
-): MesFactEnvelope {
-  const resolved = resolvePlanAcceptanceGenerationTips(current);
-  if (!resolved.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve accepted-generation tips: ${resolved.error}`, eventKind);
-  }
-  const cohort = resolved.tips.filter(
-    (fact) =>
-      fact.scope?.stage_id === stageId &&
-      fact.plan_binding?.binding_stage === 'accepted' &&
-      fact.plan_binding.delivery_cycle_id === cycle &&
-      isCycleBearingPlanAcceptanceGeneration(fact),
-  );
-  if (cohort.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current accepted Plan generation for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no acceptance, no-write`,
-      eventKind,
-    );
-  }
-  if (cohort.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohort.length} accepted generations for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no-write`,
-      eventKind,
-    );
-  }
-  return cohort[0];
-}
-
-/** Resolve the unique current Work-lineage tip of the (stage, slice, cycle, generation) lane. */
-function resolveCurrentWorkTip(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  sliceId: string,
-  acceptedBinding: MesPlanBinding & { accepted_plan_ref: string; plan_digest: string },
-): MesFactEnvelope {
-  const tips = resolveWorkLineageTips(current);
-  if (!tips.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve current Work lineage tips: ${tips.error}`, eventKind);
-  }
-  const lineageKey = workLineageKeyOf({
-    schema_version: 2,
-    fact_id: '',
-    fact_kind: 'work',
-    created_by: 'brain',
-    authority_refs: [],
-    scope: { stage_id: stageId, slice_id: sliceId },
-    plan_binding: acceptedBinding,
-    supersedes_work_ref: null,
-  } as MesFactEnvelope);
-  const cohortTips = tips.tips.filter((fact) => workLineageKeyOf(fact) === lineageKey);
-  if (cohortTips.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohortTips.length} current Work tips for the same (stage, slice, cycle, generation) lane — no-write`,
-      eventKind,
-    );
-  }
-  if (cohortTips.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current Work attempt for stage ${JSON.stringify(stageId)} slice ${JSON.stringify(sliceId)} — lane start must precede result acceptance, no-write`,
-      eventKind,
-    );
-  }
-  return cohortTips[0];
-}
-
-/** Find the current durable status of one Task within one Work attempt. */
-function resolveCurrentTaskStatus(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  taskId: string,
-  workId: string,
-): MesFactEnvelope | undefined {
-  const taskFacts = current.filter(
-    (fact) => fact.fact_kind === 'task' && fact.work_id === workId && fact.scope?.task_id === taskId,
-  );
-  if (taskFacts.length === 0) return undefined;
-  // The status with the highest position in the closed status list is the
-  // current one (append-only Task history; same-machine order is never used).
-  let currentFact = taskFacts[0];
-  for (const fact of taskFacts) {
-    if (fact.task_status !== undefined && currentFact.task_status !== undefined) {
-      const a = TASK_STATUSES.indexOf(fact.task_status);
-      const b = TASK_STATUSES.indexOf(currentFact.task_status);
-      if (a > b) currentFact = fact;
-    }
-  }
-  return currentFact;
-}
+/**
+ * (S23-C-T01 / DEV-01) Cycle / accepted-generation / Work-tip resolution is the
+ * ONE shared implementation in `./binding`. This family contributes only its own
+ * wording — no private copy may decide currentness again.
+ */
+const TASK_RESULT_TEXTS = {
+  noOpenCycle: 'no acceptance before an accepted Plan generation exists',
+  noAcceptedGeneration: 'no acceptance',
+  noWorkAttempt: 'result acceptance',
+};
 
 /**
  * The ONE mechanical Execute Task-Result-acceptance family handler.
@@ -391,8 +257,8 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
   const sliceId = validated.sliceId;
   const taskId = validated.taskId;
 
-  const cycle = resolveCurrentOpenCycle(eventKind, context.current);
-  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, TASK_RESULT_TEXTS);
+  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle, TASK_RESULT_TEXTS);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
     materializeFail('binding-mismatch', `semantic event ${eventKind} accepted generation ${JSON.stringify(generation.fact_id)} carries no accepted binding — no-write`, eventKind);
@@ -475,7 +341,14 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
   // submitted Result.gitBasis == event binding.git_basis == current Work.
   // A stale lane (fresh/recovery/rebind successor) is typed no-write even
   // when the same result identity was accepted earlier.
-  const workTip = resolveCurrentWorkTip(eventKind, context.current, stageId, sliceId, acceptedBinding as unknown as MesPlanBinding & { accepted_plan_ref: string; plan_digest: string });
+  const workTip = resolveCurrentWorkTip(
+    eventKind,
+    context.current,
+    stageId,
+    sliceId,
+    acceptedBinding as unknown as MesPlanBinding & { accepted_plan_ref: string; plan_digest: string },
+    TASK_RESULT_TEXTS,
+  );
   const workId = workTip.work_id as string;
   const expectedWorkTag = sourceIdentityDigest([stageId, sliceId, cycle, acceptedBinding.verification_result_ref, laneActionToken]);
   const expectedWorkId = `mes:work:${stageId}:${sliceId}:${expectedWorkTag}`;
@@ -547,7 +420,7 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
       // attempt + payload digest proven above; `buildTaskFact`'s TASK_COMPLETE
       // gate re-validates ACCEPTED + the exact-task Result), never from the bare
       // result fact alone.
-      const replayTask = resolveCurrentTaskStatus(eventKind, context.current, taskId, workId);
+      const replayTask = resolveCurrentTaskStatus(context.current, taskId, workId);
       const replayDependsOn = replayTask?.depends_on_task_ids ?? graph.edges
         .filter((edge) => edge.kind === 'dependency' && edge.from === taskId)
         .map((edge) => edge.to);
@@ -624,7 +497,7 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
   // the successor of a durably recorded IN_PROGRESS start; a retained
   // TASK_RESULT_SUBMITTED is never duplicated, and the missing PLANNED /
   // IN_PROGRESS / TASK_RESULT_SUBMITTED states are never fabricated.
-  const currentTask = resolveCurrentTaskStatus(eventKind, context.current, taskId, workTip.work_id as string);
+  const currentTask = resolveCurrentTaskStatus(context.current, taskId, workTip.work_id as string);
   if (currentTask?.task_status === 'TASK_COMPLETE') {
     materializeFail(
       'binding-mismatch',
@@ -857,6 +730,7 @@ export const TASK_RESULT_ACCEPT_ENTRY: MesSemanticEventCatalogEntry = {
   replay_identity: ['stage_id', 'slice_id', 'delivery_cycle_id', 'verification_result_ref', 'task_id', 'result_id'],
   canonicalization: [
     'result_ref / result fact_id / TASK_COMPLETE fact_id = sha256(canonicalStringify(replay_identity)) prefixes (no timestamps, no snapshot digest, no insertion order)',
+    'submitted resultRef is never consumed for the durable identity — the envelope field is an OPTIONAL claimant omitted on the first legal NORMAL submission (durable result_ref is materializer-derived from the replay tuple and returned via ACK acceptedResultRef; a divergent submitted ref cannot bind)',
     'result_payload_digest from the S03-A-T01 oracle over the validated Worker Task Result',
     'accepted binding + Git basis verified against the current accepted generation; Work tip = current lineage tip',
     'TASK_COMPLETE only via the lane builder gate (ACCEPTED + durable Result bound to exact Task)',

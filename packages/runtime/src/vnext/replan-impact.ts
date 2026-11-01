@@ -34,7 +34,7 @@
  * structurally impossible (HP-021 forbidden shortcut). See
  * tech-spec/architecture.md §7 Hard Parts and Risk Register
  * (HP-002 Replan impact / three-layer binding) and
- * tech-spec/contracts.md §4 Thin Plan / JIT Work Packet plus §5 state model.
+ * `.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract` / `.agents/contracts/framework/execution.md#/entities/jit-work-packet` plus `.agents/contracts/framework/execution.md#/entities/stage-readiness`.
  *
  * Inputs are pure operational facts: an accepted Thin Plan snapshot (stage_id,
  * plan_ref, plan_digest, stage_contract_digest + stage_contract_semantics,
@@ -203,7 +203,7 @@ export interface ReplanExecutionBindingInput {
 
 /**
  * Reliable accepted-outcome evidence for one completed predecessor Task
- * (contracts §2.0 impact basis / FR-013 / E2E-35 / E2E-38). The caller
+ * (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse impact basis / FR-013 / E2E-35 / E2E-38). The caller
  * supplies the re-readable acceptance conclusion (accepted durable Result ref +
  * payload digest), the ORIGINAL producer provenance (accepted Plan ref + Work
  * identity + Git basis) and the original evidence refs. The classifier never

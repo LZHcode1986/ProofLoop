@@ -1,0 +1,503 @@
+/**
+ * @proofloop/runtime — Stage Review envelope single-source schema
+ * (S15-C-T01 / PO-S15-C-01).
+ *
+ * The `review_result_envelope` (Reviewer → Brain structured verdict) is the
+ * unique message kind of the Stage Review Contract:
+ * `.agents/contracts/brain/stage-review.md`「Envelope schema」(STATIC-29 /
+ * tech-spec contracts §2.1.1). This module declares its closed field set
+ * through the S15-A-T01 envelope mechanism — ONE declaration executed by the
+ * SAME code path for both `construct` (Reviewer send side) and `validate`
+ * (Brain receive side) — with the canonical field names, enums, conditional
+ * presence and the closed `claimed_route_code` set taken verbatim from
+ * `stage-review.md`:
+ *
+ *   - the closed field-name set equals the `review_result_envelope` YAML
+ *     block of stage-review.md (asserted by the family seam);
+ *   - the overall `verdict` and the three axis verdicts
+ *     (`outcome_verdict` / `composition_verdict` / `authority_verdict`) all
+ *     use the closed `PASS | FINDINGS | BLOCKED` enum, each axis declared
+ *     independently — no masking (`stage-review.md` 三轴范围);
+ *   - PASS 禁止携带 `claimed_route_code` / `subtype`（`reason` 仅 BLOCKED），
+ *     FINDINGS/BLOCKED 必须携带 `claimed_route_code` + `subtype`，且 non-PASS
+ *     `finding_evidence_refs` 有序非空、PASS = `[]`（review-result-contract
+ *     Reviewer→Brain evidence handoff）;
+ *   - `claimed_route_code` 闭集不含 `AUTHORITY_GAP`（STATIC-28：Review 是
+ *     downstream verifier，只可 claim 六项下游 route；Planning/SPV 的
+ *     AUTHORITY_GAP 路由从不属于 Review claim）;
+ *   - `maintenanceBinding` 仅 `MES_MAINTENANCE` 必须携带、`NORMAL` 禁止;
+ *   - construct→validate round-trip 成立，binding 字段按字节保留；unknown /
+ *     missing / 非闭集值 typed fail closed（既有 §7 错误码 RESULT_INVALID）;
+ *     本模块不写 MES/Git/文件、不 route、不 dispatch（S15 默认纪律）。
+ *
+ * The `execute.stage_review` semantic event (`basis_refs` caller field, 恒非空,
+ * reviewed by S15-C-T02) is NOT touched here: this module only declares the
+ * envelope closed set; the basis_refs ↔ finding_evidence_refs mapping note
+ * lives in stage-review.md (owner text).
+ *
+ * It also owns the Brain→Stage Reviewer dispatch packet
+ * `stage_reviewer_dispatch` (S15-F-T05 / PO-S15-F-05): the closed set is the
+ * stage-review.md「Required fields」section's 12 existing entries — one field
+ * each, no merge / split / added entry — with the SAME `review_scope` ↔
+ * `execution_mode` pairing rule, and NO field the section does not list
+ * (`target_agent` / `caller` / `expected_result` / `project_root` are
+ * deliberately absent). Executed by the same mechanism as a same-source
+ * construct/validate pair.
+ */
+import { defineEnvelopeSchema, declaredFieldNames, EnvelopeValidationError } from './mechanism';
+import type { EnvelopePayload, EnvelopePresenceCondition } from './mechanism';
+import { isCanonicalRootRelativeRef, isCanonicalAuthorityRef } from '../mes/binding';
+import { isCanonicalStageId } from '@proofloop/kernel';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
+import { MES_RESUME_TARGETS } from '../mes/types';
+
+// ---------------------------------------------------------------------------
+// Canonical closed sets — declared here from stage-review.md (the review
+// envelope is a NEW kind with no existing runtime validator to reuse; the
+// family seam asserts doc == runtime field by field).
+// ---------------------------------------------------------------------------
+
+/** Closed overall / axis verdict enum (`stage-review.md`「Operational verdict」). */
+export const REVIEW_VERDICTS = ['PASS', 'FINDINGS', 'BLOCKED'] as const;
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+
+/** Closed verification-type enum (`stage-review.md`「Required fields」). */
+export const REVIEW_VERIFICATION_TYPES = ['initial', 'recheck'] as const;
+
+/** Closed review-scope enum (`stage-review.md`「Required fields」). */
+export const REVIEW_SCOPES = ['stage', 'maintenance'] as const;
+
+/** Closed execution-mode enum (`stage-review.md`「Required fields」). */
+export const REVIEW_EXECUTION_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
+
+/**
+ * Closed `claimed_route_code` set (stage-review.md「Envelope schema」+ Return
+ * codes; STATIC-28): the six downstream verifier claim routes, NO AUTHORITY_GAP.
+ */
+export const REVIEW_CLAIMED_ROUTE_CODES = [
+  'IMPLEMENTATION_DEFECT',
+  'PLAN_GAP',
+  'TECHNICAL_UNKNOWN',
+  'RUNTIME_BLOCKER',
+  'USER_DECISION_REQUIRED',
+  'EVIDENCE_GAP',
+] as const;
+export type ReviewClaimedRouteCode = (typeof REVIEW_CLAIMED_ROUTE_CODES)[number];
+
+
+
+/**
+ * Closed `review_scope` ↔ `execution_mode` pairing (stage-review.md「Required
+ * fields」: `stage` 只能 `NORMAL`；`maintenance` 只能 `MES_MAINTENANCE`).
+ */
+export const STAGE_REVIEWER_DISPATCH_SCOPE_MODE_PAIRS: readonly (readonly [string, string])[] = [
+  ['stage', 'NORMAL'],
+  ['maintenance', 'MES_MAINTENANCE'],
+];
+
+// ---------------------------------------------------------------------------
+// Shared value predicates (same grammar as the existing seams).
+// ---------------------------------------------------------------------------
+
+function isGitHead(value: unknown): string | null {
+  return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)
+    ? null
+    : 'Expected a 40-char lowercase hex Git HEAD';
+}
+
+function isRootRelativeRef(value: unknown): string | null {
+  return isCanonicalRootRelativeRef(value) ? null : 'Expected a canonical root-relative ref';
+}
+
+/**
+ * SINGLE-SOURCE canonical worktree identity (git-worktree.ts): `.` (repo
+ * root) legal, canonical root-relative otherwise, never the reserved `.git` /
+ * `.proofloop` directory itself.
+ */
+function isCanonicalWorktree(value: unknown): string | null {
+  return isCanonicalWorktreeIdentity(value)
+    ? null
+    : 'Expected a canonical root-relative worktree path (`.`, or a clean root-relative path that is not .git / .proofloop itself)';
+}
+
+/** Reuse the repo-wide canonical Stage ID predicate (kernel validators; ^S\d+$). */
+function isCanonicalStageIdField(value: unknown): string | null {
+  return isCanonicalStageId(value) ? null : 'Expected a canonical Stage ID (^S\\d+$)';
+}
+
+/**
+ * The Technical Authority Pack (`tech-spec/contracts.md` §1 / FR-002 /
+ * STATIC-11): after `PLAN_READY` the downstream normative truth is exactly
+ * these three tech-spec files — `authorityRefs` / `authority_refs` are closed
+ * to this domain. Same closed list the sibling envelope families
+ * (planner-message / spv-result) enforce for their own tech-spec refs.
+ */
+const TECH_SPEC_AUTHORITY_FILES = ['architecture.md', 'contracts.md', 'acceptance.md'] as const;
+
+/**
+ * Tech-spec-only authority ref: `tech-spec/<file>.md#<section/entity>` whose
+ * path resolves into the Technical Authority Pack. A canonical authority ref
+ * outside that Pack — `PRD.md#...`, `delivery/...`, or a non-Pack file under
+ * `tech-spec/` — is NOT a tech-spec ref and fails closed
+ * (SR-S15H-REF-DOMAIN-01; STATIC-11 / STATIC-27 downstream normative refs).
+ */
+function isCanonicalTechSpecRef(value: unknown): string | null {
+  if (!isCanonicalAuthorityRef(value)) return 'Expected a canonical tech-spec authority ref';
+  const hash = value.indexOf('#');
+  const pathPart = value.slice(0, hash);
+  if (!pathPart.startsWith('tech-spec/')) {
+    return 'Expected a tech-spec authority ref of shape tech-spec/<file>.md#<section/entity>';
+  }
+  const file = pathPart.slice('tech-spec/'.length);
+  if (!(TECH_SPEC_AUTHORITY_FILES as readonly string[]).includes(file)) {
+    return 'Expected a tech-spec authority file (architecture.md | contracts.md | acceptance.md)';
+  }
+  return null;
+}
+
+function isSha256Digest(value: unknown): string | null {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+    ? null
+    : 'Expected a 64-char lowercase hex sha256';
+}
+
+function isPositiveFactCount(value: unknown): string | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+    ? null
+    : 'Expected a positive integer fact count';
+}
+
+// ---------------------------------------------------------------------------
+// Conditional presence (stage-review.md conditions, executed by the mechanism
+// for BOTH construct and validate).
+// ---------------------------------------------------------------------------
+
+/** `claimed_route_code` / `subtype`: required on FINDINGS/BLOCKED, PASS 禁止携带. */
+const nonPassClaimPresence: EnvelopePresenceCondition = (received) =>
+  received.verdict === 'PASS' ? 'forbidden' : 'required';
+
+/** `reason` is required exactly for BLOCKED. */
+const blockedReasonPresence: EnvelopePresenceCondition = (received) =>
+  received.verdict === 'BLOCKED' ? 'required' : 'forbidden';
+
+/** `maintenanceBinding` is required exactly under `MES_MAINTENANCE`. */
+const maintenanceBindingPresence: EnvelopePresenceCondition = (received) =>
+  received.execution_mode === 'MES_MAINTENANCE' ? 'required' : 'forbidden';
+
+// ---------------------------------------------------------------------------
+// ONE declaration (single schema source) — the following rules are executed
+// by the shared executor in BOTH construct and validate.
+// ---------------------------------------------------------------------------
+
+export const REVIEW_SCHEMA = defineEnvelopeSchema({
+  name: 'review_result_envelope',
+  fields: [
+    { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
+    { name: 'verdict', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERDICTS] } },
+    { name: 'outcome_verdict', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERDICTS] } },
+    { name: 'composition_verdict', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERDICTS] } },
+    { name: 'authority_verdict', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERDICTS] } },
+    { name: 'verification_type', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERIFICATION_TYPES] } },
+    { name: 'stage', presence: 'required', kind: { kind: 'check', check: isCanonicalStageIdField } },
+    { name: 'review_scope', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_SCOPES] } },
+    { name: 'execution_mode', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_EXECUTION_MODES] } },
+    { name: 'planRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+    {
+      name: 'authorityRefs',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'check', check: isCanonicalTechSpecRef }, nonEmpty: true },
+    },
+    {
+      name: 'maintenanceBinding',
+      presence: maintenanceBindingPresence,
+      kind: {
+        kind: 'object',
+        fields: [
+          { name: 'frozenSnapshotRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+          { name: 'frozenSnapshotSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+          { name: 'frozenFactCount', presence: 'required', kind: { kind: 'check', check: isPositiveFactCount } },
+          { name: 'forensicRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+          { name: 'forensicSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+          { name: 'auditRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+          { name: 'auditSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+        ],
+      },
+    },
+    {
+      name: 'gitBasis',
+      presence: 'required',
+      kind: {
+        kind: 'object',
+        fields: [
+          { name: 'head', presence: 'required', kind: { kind: 'check', check: isGitHead } },
+          { name: 'branch', presence: 'required', kind: { kind: 'string' } },
+          { name: 'worktree', presence: 'required', kind: { kind: 'check', check: isCanonicalWorktree } },
+        ],
+      },
+    },
+    { name: 'reviewSnapshotRef', presence: 'required', kind: { kind: 'string' } },
+    {
+      name: 'claimed_route_code',
+      presence: nonPassClaimPresence,
+      kind: { kind: 'enum', values: [...REVIEW_CLAIMED_ROUTE_CODES] },
+    },
+    { name: 'subtype', presence: nonPassClaimPresence, kind: { kind: 'string' } },
+    { name: 'finding_id', presence: 'required', kind: { kind: 'string' } },
+    {
+      name: 'finding_evidence_refs',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'string' } },
+    },
+    { name: 'affected_stage', presence: 'required', kind: { kind: 'string' } },
+    {
+      name: 'affected_outcomes',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'string' } },
+    },
+    {
+      name: 'affected_artifacts',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'check', check: isRootRelativeRef } },
+    },
+    { name: 'evidence', presence: 'required', kind: { kind: 'string' } },
+    { name: 'suggested_solution', presence: 'optional', kind: { kind: 'string' } },
+    { name: 'reason', presence: blockedReasonPresence, kind: { kind: 'string' } },
+    { name: 'suggested_owner', presence: 'required', kind: { kind: 'string' } },
+    {
+      name: 'invalidation_scope',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'check', check: isRootRelativeRef } },
+    },
+    {
+      name: 'resume_target',
+      presence: 'required',
+      kind: {
+        kind: 'object',
+        fields: [
+          { name: 'owner', presence: 'required', kind: { kind: 'enum', values: [...MES_RESUME_TARGETS] } },
+          { name: 'phase', presence: 'required', kind: { kind: 'string' } },
+          { name: 'stage', presence: 'required', kind: { kind: 'string' } },
+        ],
+      },
+    },
+  ],
+});
+
+// Closed-set description derived from the SAME declaration the schema executes
+// (S15-J-T01 / PO-S15-J-01) — no second hand-maintained field list.
+/** Closed top-level field-name set of `review_result_envelope` (stage-review.md). */
+export const REVIEW_ENVELOPE_FIELDS = declaredFieldNames(REVIEW_SCHEMA);
+
+/**
+ * Cross-field closure (same-shape logic used by BOTH construct and validate —
+ * single source): `finding_evidence_refs` is PASS = `[]` and non-PASS ordered
+ * non-empty (stage-review.md「Return codes」/ review-result-contract).
+ */
+function assertFindingEvidenceRefsClosure(envelope: EnvelopePayload): void {
+  const evidenceRefs = envelope.finding_evidence_refs;
+  const isArray = Array.isArray(evidenceRefs);
+  if (envelope.verdict === 'PASS') {
+    if (!isArray || evidenceRefs.length !== 0) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        'PASS review envelope must carry finding_evidence_refs = [] (PASS 不携带 evidence handoff)',
+        [{ path: 'review_result_envelope.finding_evidence_refs', message: 'PASS requires an empty finding_evidence_refs' }],
+      );
+    }
+    return;
+  }
+  if (!isArray || evidenceRefs.length === 0) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'non-PASS review envelope requires a non-empty ordered finding_evidence_refs',
+      [{ path: 'review_result_envelope.finding_evidence_refs', message: 'Non-PASS requires a non-empty ordered finding_evidence_refs' }],
+    );
+  }
+}
+
+/**
+ * Cross-field closure (same-shape logic used by BOTH construct and validate —
+ * single source): `review_scope` ↔ `execution_mode` pairing
+ * (stage-review.md「Required fields」: `stage` 只能 `NORMAL`；`maintenance`
+ * 只能 `MES_MAINTENANCE`).
+ */
+function assertScopeModePairing(envelope: EnvelopePayload): void {
+  const scope = envelope.review_scope;
+  const mode = envelope.execution_mode;
+  if (scope === 'stage' && mode !== 'NORMAL') {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'review_scope=stage requires execution_mode=NORMAL',
+      [{ path: 'review_result_envelope.execution_mode', message: 'stage review must run under NORMAL' }],
+    );
+  }
+  if (scope === 'maintenance' && mode !== 'MES_MAINTENANCE') {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'review_scope=maintenance requires execution_mode=MES_MAINTENANCE',
+      [{ path: 'review_result_envelope.execution_mode', message: 'maintenance review must run under MES_MAINTENANCE' }],
+    );
+  }
+}
+
+/**
+ * Cross-field closure (same-shape logic used by BOTH construct and validate —
+ * single source): overall `verdict` ↔ three-axis closure, strictly per the
+ * owner text (runtime.md review-result-contract; .agents/contracts/framework/
+ * runtime.md「review-result-contract」)「overall verdict 遵守 no-masking：任一
+ * BLOCKED → BLOCKED，否则任一 FINDINGS → FINDINGS，仅全 PASS → PASS」：
+ *   - 任一轴 BLOCKED ⇒ overall 必须 BLOCKED；
+ *   - 无 BLOCKED 且任一轴 FINDINGS ⇒ overall 必须 FINDINGS；
+ *   - 全 PASS ⇒ overall 必须 PASS。
+ * This makes BLOCKED's existing `reason` requirement apply exactly when an
+ * axis is BLOCKED (no masking ever hides a BLOCKED axis behind an overall
+ * FINDINGS / PASS).
+ */
+function assertVerdictAxisClosure(envelope: EnvelopePayload): void {
+  const verdict = envelope.verdict;
+  const axes = [envelope.outcome_verdict, envelope.composition_verdict, envelope.authority_verdict];
+  const anyBlocked = axes.some((axis) => axis === 'BLOCKED');
+  const anyFindings = axes.some((axis) => axis === 'FINDINGS');
+  const expected = anyBlocked ? 'BLOCKED' : anyFindings ? 'FINDINGS' : 'PASS';
+  if (verdict !== expected) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      `overall verdict ${JSON.stringify(verdict)} must be ${expected} per the no-masking axis closure (任一轴 BLOCKED → BLOCKED；无 BLOCKED 且任一轴 FINDINGS → FINDINGS；仅全 PASS → PASS)`,
+      [{ path: 'review_result_envelope.verdict', message: `overall verdict must be ${expected} per the no-masking axis closure` }],
+    );
+  }
+}
+
+/** The single closed-set executor shared by construct and validate. */
+function assertReviewClosedSet(value: unknown): EnvelopePayload {
+  const envelope = REVIEW_SCHEMA.validate(value);
+  assertFindingEvidenceRefsClosure(envelope);
+  assertScopeModePairing(envelope);
+  assertVerdictAxisClosure(envelope);
+  return envelope;
+}
+
+/**
+ * Fail-closed produce of the SEND content (Reviewer side): validates the
+ * declared envelope through the SAME closed-set executor as `validate` and
+ * returns the input UNTOUCHED — construct output always passes
+ * `validateReviewEnvelope` (round-trip) and preserves every binding value
+ * byte for byte.
+ *
+ * @throws {EnvelopeValidationError} on any closed-set violation.
+ */
+export function constructReviewEnvelope(input: unknown): EnvelopePayload {
+  return assertReviewClosedSet(input);
+}
+
+/**
+ * Receive-side check (Brain side): the SAME closed-set executor as construct
+ * (single schema source).
+ *
+ * @throws {EnvelopeValidationError} on any closed-set violation.
+ */
+export function validateReviewEnvelope(value: unknown): EnvelopePayload {
+  return assertReviewClosedSet(value);
+}
+
+// ---------------------------------------------------------------------------
+// STAGE_REVIEWER_DISPATCH — the Brain→Stage Reviewer dispatch packet
+// (stage-review.md「Required fields」, S15-F-T05 / PO-S15-F-05).
+//
+// The section's 12 existing entries are the unique schema source: one field per
+// entry, no merge / split / added entry, and NO field the section does not list
+// (`target_agent` / `caller` / `expected_result` / `project_root` are
+// deliberately absent). `review_scope` / `execution_mode` /
+// `verification_type` reuse the existing review closed sets; the scope↔mode
+// pairing is the same rule the review envelope already enforces.
+// ---------------------------------------------------------------------------
+
+/** Closed `clean_room_requirement` value set (stage-review.md: yes / no). */
+const STAGE_REVIEWER_DISPATCH_CLEAN_ROOM_VALUES = ['yes', 'no'] as const;
+
+export const STAGE_REVIEWER_DISPATCH_SCHEMA = defineEnvelopeSchema({
+  name: 'stage_reviewer_dispatch',
+  fields: [
+    { name: 'review_scope', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_SCOPES] } },
+    { name: 'execution_mode', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_EXECUTION_MODES] } },
+    { name: 'stage_id', presence: 'required', kind: { kind: 'check', check: isCanonicalStageIdField } },
+    { name: 'plan_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+    { name: 'project_stage_map_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+    {
+      name: 'authority_refs',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'check', check: isCanonicalTechSpecRef } },
+    },
+    { name: 'branch_ref', presence: 'required', kind: { kind: 'string' } },
+    { name: 'tasks_ref', presence: 'required', kind: { kind: 'string' } },
+    { name: 'review_snapshot_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+    { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
+    { name: 'verification_type', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERIFICATION_TYPES] } },
+    {
+      name: 'clean_room_requirement',
+      presence: 'required',
+      kind: { kind: 'enum', values: [...STAGE_REVIEWER_DISPATCH_CLEAN_ROOM_VALUES] },
+    },
+  ],
+});
+
+// Closed-set description derived from the SAME declaration the schema executes
+// (S15-J-T01 / PO-S15-J-01).
+/**
+ * Closed `stage_reviewer_dispatch` field-name set (stage-review.md「Required
+ * fields」, S15-F-T05 / PO-S15-F-05): the section's 12 existing entries, one
+ * field each (no merge / split / added entry).
+ */
+export const STAGE_REVIEWER_DISPATCH_FIELDS = declaredFieldNames(STAGE_REVIEWER_DISPATCH_SCHEMA);
+
+/**
+ * Cross-field closure (same-shape logic used by BOTH construct and validate —
+ * single source): `review_scope` ↔ `execution_mode` pairing
+ * (stage-review.md「Required fields」: `stage` 只能 `NORMAL`；`maintenance`
+ * 只能 `MES_MAINTENANCE`).
+ *
+ * @throws {EnvelopeValidationError} on a scope/mode pairing violation.
+ */
+function assertDispatchScopeModePairing(envelope: EnvelopePayload): EnvelopePayload {
+  const scope = envelope.review_scope;
+  const mode = envelope.execution_mode;
+  const legal = STAGE_REVIEWER_DISPATCH_SCOPE_MODE_PAIRS.some(([s, m]) => scope === s && mode === m);
+  if (!legal) {
+    const expected = STAGE_REVIEWER_DISPATCH_SCOPE_MODE_PAIRS.find(([s]) => s === scope)?.[1] ?? null;
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      `stage_reviewer_dispatch review_scope ${JSON.stringify(scope)} requires execution_mode ${JSON.stringify(
+        expected,
+      )}, got ${JSON.stringify(mode)}`,
+      [{ path: 'stage_reviewer_dispatch.execution_mode', message: 'review_scope must pair with its execution_mode' }],
+    );
+  }
+  return envelope;
+}
+
+/** The single closed-set executor shared by construct and validate. */
+function assertStageReviewerDispatchClosedSet(value: unknown): EnvelopePayload {
+  return assertDispatchScopeModePairing(STAGE_REVIEWER_DISPATCH_SCHEMA.validate(value));
+}
+
+/**
+ * Fail-closed produce of the SEND content: validates the Brain's declared
+ * dispatch input through the single owner declaration and returns it UNTOUCHED
+ * — construct output always passes `validateStageReviewerDispatchEnvelope` and
+ * preserves every binding value byte for byte.
+ *
+ * @throws {EnvelopeValidationError} on any closed-set violation.
+ */
+export function constructStageReviewerDispatchEnvelope(input: unknown): EnvelopePayload {
+  return assertStageReviewerDispatchClosedSet(input);
+}
+
+/**
+ * Receive-side check: the SAME closed-set executor as construct (single
+ * schema source).
+ *
+ * @throws {EnvelopeValidationError} on any closed-set violation.
+ */
+export function validateStageReviewerDispatchEnvelope(value: unknown): EnvelopePayload {
+  return assertStageReviewerDispatchClosedSet(value);
+}

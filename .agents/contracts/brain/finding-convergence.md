@@ -85,7 +85,7 @@ Adapter 按 basis 决定 verifier re-entry
 PASS / 独立新 Finding / 同族 Finding / 既有 typed blocker / VERIFIER_OVERREACH
 ```
 
-同族 Finding 第二次出现时，Brain 不再只转发最新 Finding；必须先形成 synthesis。`synthesis-guided` repair/replan 完成后仍出现同一 family 时，停止自动 owner redispatch，保留 adapter 当前合法的 typed route/blocker，并等待既有 recovery、用户决策或其他明确边界。这里不新增 convergence status，也不依赖通用轮次上限。
+同族 Finding 第二次出现时，Brain 不再只转发最新 Finding；必须先形成 synthesis。`synthesis-guided` repair/replan 完成后仍出现同一 family 时，停止自动重复派发变更，保留 adapter 当前合法的 typed route/blocker 与现有事实。停止重复变更不意味着停止调查：Brain 继续按 `.agents/contracts/brain/workflow.md` §2.1，在当前授权 scope 内协调对应 owner 开展只读根因定位，按证据确认责任层，并选择既有合法的调查、恢复或重新规划入口。再次授权变更必须具备新的可靠依据及相应合法边界；只有确认真实的 `USER_DECISION_REQUIRED` 时，才请求用户决策。这里不新增 convergence status，也不依赖通用轮次上限。
 
 ## 6. Brain synthesis
 
@@ -149,7 +149,7 @@ Brain synthesis 至少必须回答：
 - `USER_DECISION_REQUIRED` 是 verifier 的用户决策 claim。Brain 确认真实产品、权限或验收决策缺口后，才形成已有的 `HUMAN_REQUIRED` Brain-owned operational pause；用户离线或停止发送消息本身不构成该缺口。
 - `VERIFIER_OVERREACH` 是有效终止 disposition：表示 Finding 缺乏 accepted Plan 与 tech-spec 的 normative support，或超出了 Verifier 的审查职责边界（如 Stage Reviewer 依赖 PRD 提出 claim、或要求超出 Plan/tech-spec 约定的实现设计）。此时 `accepted_route_code = null`，不派发 producer repair，不触发 current-stage Replan，也不因 reviewer overreached 触发 `HUMAN_REQUIRED`。该 Finding 被驳回并终结。
 - 独立新 Finding 单独走既有 route；它不继承无关 family 的 repair scope。
-- synthesis-guided 修复后同 family 再现时，Brain 停止自动 redispatch，保留 adapter 当前合法 typed route/blocker；不发明 `UNRESOLVED_CV_FAILURE` 或其他 generic route。
+- 同族再现后的停止与续行统一遵循本 Contract §5；不发明 `UNRESOLVED_CV_FAILURE` 或其他 generic route。
 - 未能重建 history 或 current basis 时，Brain 选择既有 recovery/fresh 或 typed blocker；不以隐藏 synthesis 继续推进。
 
 ## 9. 持久化与恢复

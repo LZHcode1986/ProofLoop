@@ -1,6 +1,6 @@
 ---
 name: planner
-description: STAGE_PLANNING Planner Role Skill — 唯一 Planning 方法来源；读取四类 canonical Authority 与 current code reality，维护公共 Project Stage Map 并产出 candidate Thin Plan（Stage → Slice → Task）；Planner 到 CANDIDATE_PLAN_READY handoff 即结束，不 dispatch SPV、不建立 candidate Git boundary、不产生 PLAN_ACCEPTANCE（post-handoff orchestration 属于 Brain-owned Planning Flow Contract `.agents/contracts/brain/planning.md`）；SPV 只读 falsify 后由 Brain 仲裁收敛为 PLAN_READY|FINDINGS|BLOCKED；Replan 按 carry_forward|invalidated|new/changed 推进。
+description: Planner Role Skill：把 canonical Authority 与当前代码现实翻译成 Stage → Slice → Task 的 candidate Thin Plan。
 disable-model-invocation: true
 ---
 
@@ -10,7 +10,8 @@ disable-model-invocation: true
 
 ## Phase ownership
 
-- **进入**：四类 canonical Authority（PRD、Architecture、Contracts、Acceptance）已就绪，或上一 Stage `STAGE_ACCEPTED` 后进入下一 Stage Planning，或收到 Brain 仲裁接纳的 Replan 请求；`NORMAL` 要求 Authority + current authorization（按 `tech-spec/contracts.md` §2.0「当前授权与历史成果分离」核对 dispatch/Work Packet + actionToken）+ Project Stage Map（若已存在）；writer incident 时先读 §2.0「故障影响」及 §3.1「MES integrity recovery branch（非 phase）」，确认本次 planning write scope 安全后继续 candidate / Map 工作，受影响操作回 Brain；`RECOVERY_REBASELINE` 仅在 `MES_RECOVERY_REQUIRED`、exact pre-image branch 已被 forensic/audit 证伪且 recovery Authority current 时进入。Planning-entry predicate（`MES initialized + current PROPOSE_READY`）只属于 Brain，Planner 不重复检查。
+- **进入**：四类 canonical Authority（PRD、Architecture、Contracts、Acceptance）已就绪，或上一 Stage `STAGE_ACCEPTED` 后进入下一 Stage Planning，或收到 Brain 仲裁接纳的 Replan 请求；`NORMAL` 要求 Authority + current authorization（按 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「当前授权与历史成果分离」核对 dispatch/Work Packet + actionToken）+ Project Stage Map（若已存在）；writer incident 时先读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」及 `.agents/contracts/framework/runtime.md#/entities/mes-integrity-recovery-branch`（非 phase），确认本次 planning write scope 安全后继续 candidate / Map 工作，受影响操作回 Brain；`RECOVERY_REBASELINE` 仅在 `MES_RECOVERY_REQUIRED`、exact pre-image branch 已被 forensic/audit 证伪且 recovery Authority current 时进入。Planning-entry predicate（`MES initialized + current PROPOSE_READY`）只属于 Brain，Planner 不重复检查。
+- **Dispatch packet 机械入口**：接收 Brain 的 `planner_dispatch` packet 后，先经 `packages/runtime/src/envelope/planner-message.ts` 同源入口校验（同一 schema 驱动 construct/validate；字段闭集 owner 是 `.agents/contracts/brain/planning.md` §2.1），校验通过再进入规划；本 Skill 不复制字段清单。
 - **Planner action 终点**：Planner 产出/修订 candidate Thin Plan（及按需更新 Project Stage Map）并冻结四项 invariant 后，返回 `CANDIDATE_PLAN_READY` 结束当前 Planner action。**Planner 不 dispatch SPV**、不建立 candidate Git boundary、不产生 acceptance；post-handoff（candidate boundary → SPV → PVR/PA materialization）由 Brain 按 Planning Flow Contract 处理。
 - **交接**：accepted Thin Plan 交给 Execute Flow；Execute selection/projection 的唯一 owner 是 `.agents/contracts/brain/execute.md`，本 Skill 只提供 projection 所需 planning facts，不复制其 procedure。
 - **回退**：Authority 缺口回对应 authority Skill；技术未知回 Researcher/Prototype；SPV finding 经 Brain 仲裁后由本 Skill 修复（Replan）。
@@ -77,7 +78,7 @@ WORKER_EXECUTABLE
 
 ### Planner currentness（语义 basis）与 SPV currentness（exact tuple）分离
 
-Planner lifecycle currentness 绑定 Planning lane 的 relevant **semantic input basis**：当前 Stage/dependency-ready 选择、Project Stage Map/candidate binding（`project_stage_map_ref`）、canonical Authority refs/digests、current code reality、branch/trust root 与合法 planning write scope。在 map-absent 分支下，Planner 首次创建公共 Map 属于本 action 的正向 output，不因自身写入 Map 输出而自动判定为 basis 变化使 Planner 失效。机械 `stage-plan` Git boundary 若只是为 Planner 已返回的同一 candidate blob（包含 candidate Plan 与 candidate Map entry）建立 durable tracked boundary（Authority/code reality/branch/scope 无额外变化），不单独使 Planner binding invalid：Planner 保持 live/passive，由 Brain 在新 candidate Git ref 上启动 fresh SPV。Git HEAD 变化只有在改变上述 relevant semantic input basis 时才使 Planner binding invalid；不把 repository HEAD 当作 semantic currentness 的唯一代理。
+Planner lifecycle currentness 绑定 Planning lane 的 relevant **semantic input basis**：当前 Stage/dependency-ready 选择、Project Stage Map/candidate binding（`project_stage_map_ref`）、canonical Authority refs/digests、current code reality、branch/trust root 与合法 planning write scope。在 map-absent 分支下，Planner 首次创建公共 Map 属于本 action 的正向 output，不因自身写入 Map 输出而自动判定为 basis 变化使 Planner 失效。机械 `stage-plan` Git boundary 若只是为 Planner 已返回的同一 candidate blob（包含 candidate Plan 与 candidate Map entry）建立 durable tracked boundary（Authority/code reality/branch/scope 无额外变化），不单独使 Planner binding invalid：同一候选内容的机械 `stage-plan` Git boundary 不改变 Planner 的语义绑定；Brain 基于新 candidate Git ref 调度 fresh SPV。Git HEAD 变化只有在改变上述 relevant semantic input basis 时才使 Planner binding invalid；不把 repository HEAD 当作 semantic currentness 的唯一代理。
 
 SPV lifecycle 继续严格绑定 candidate revision 的 **exact candidate Plan/Git tuple**：candidate Thin Plan + 引用的 Project Stage Map entry（同一 Git basis 下）+ canonical Authority verification basis + exact candidate Git basis；任何 Plan 或 Map material revision 都必须重新建立 fresh full initial 验证（不复用旧 verdict、不存在默认 bounded recheck），Planner 的 semantic currentness 不放宽 SPV 的 exact tuple 绑定。
 
@@ -129,15 +130,16 @@ MAP CHECK
 
 TRACE 以当前 Stage obligation、Technical Authority entity 与 current MES/Git/code reality 为输入执行 bounded grounding；不得先创建 provisional Slice/Task 再寻找代码依据。完成条件不是“已读取相关代码”，而是每个可能影响 Slice boundary、dependency、ownership 或 verification strategy 的 relevant obligation 都已形成可供 Slice composition 直接消费的 grounded planning conclusion。固定推理方向：`Stage obligation → Authority requirement → current reality → existing classification/route → planning consequence`。
 
-- 对每个 relevant obligation 先分类，并把可进入 Plan 的分类落到 Task 级闭集 `obligation_state`（值域与语义见 `tech-spec/contracts.md` §4.1）：默认 `IMPLEMENTATION_MISSING`，仅当既有实现已真正满足该 obligation 时用 `EXISTING_SEAM`。其余分类不进入 Thin Plan Task：`TECHNICAL_UNKNOWN`（可行性未验证，转 Research/Prototype）、`AUTHORITY_GAP`（PRD→tech-spec 缺失/矛盾，或 unchanged Product intent 下 grounded current code/runtime 反证 current Technical Authority）与 normal implementation/repair（Authority 已充分但实现缺陷），按各自 route 处理。
-- `EXISTING_SEAM` 必须携带 SPV 与 Stage Review 都能重跑的 seam：`verification_refs` 里给出具体 test/spec/contract ref，以及不依赖被测实现自身计算的 expected result。pre-accept SPV 在 candidate Git basis 上复核它，Stage Review 在 integrated snapshot 上再证一次。缺 seam、seam 证不出该 obligation、或把仍需新实现的工作写成 `EXISTING_SEAM`，一律按 `tech-spec/contracts.md` §4.1/§7 判 `PLAN_GAP`；不得据此跳过真实实现工作（`tech-spec/acceptance.md` E2E-29）。
+- 对每个 relevant obligation 先分类，并把可进入 Plan 的分类落到 Task 级闭集 `obligation_state`（值域与语义见 `.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract`）：默认 `IMPLEMENTATION_MISSING`，仅当既有实现已真正满足该 obligation 时用 `EXISTING_SEAM`。其余分类不进入 Thin Plan Task：`TECHNICAL_UNKNOWN`（可行性未验证，转 Research/Prototype）、`AUTHORITY_GAP`（PRD→tech-spec 缺失/矛盾，或 unchanged Product intent 下 grounded current code/runtime 反证 current Technical Authority）与 normal implementation/repair（Authority 已充分但实现缺陷），按各自 route 处理。
+- `EXISTING_SEAM` 必须携带 SPV 与 Stage Review 都能重跑的 seam：`verification_refs` 里给出具体 test/spec/contract ref，以及不依赖被测实现自身计算的 expected result。pre-accept SPV 在 candidate Git basis 上复核它，Stage Review 在 integrated snapshot 上再证一次。缺 seam、seam 证不出该 obligation、或把仍需新实现的工作写成 `EXISTING_SEAM`，一律按 `.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract`（§4.1）与 `.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules`（§7 错误契约）判 `PLAN_GAP`；不得据此跳过真实实现工作（`tech-spec/acceptance.md` E2E-29，Product Authority 验收保留）。
+- **覆盖集合类 obligation 的 owner 清点（不复制字段）**：当 Stage obligation 含「某覆盖集合必须完整」类要求（典型：跨角色 Dispatch / Result / ACK 分支覆盖，见 `PRD.md#/entities/cross-role-message-mechanization` 与 `tech-spec/acceptance.md#/entities/STATIC-46`）时，`COMPOSE SLICES` 之前必须对八类角色 + Brain 的 canonical owner 文档做一次有界分支清点：逐 owner 读出其声明的每条适用分支（含显式替代分支：结构化 blocker / route / lifecycle reset 信号），形成 Plan 内 `owner ref → 声明分支 → Plan obligation → 已登记 kind 或显式排除 + owner ref` 的可逐条核对制品，并明确区分**机器可证**与**必须独立审查**两部分。覆盖集合必须独立于 Thin Plan 建立；不复制字段清单、不建第二 schema 来源；无法从 owner 判定的分支按 `AUTHORITY_GAP` 或显式规范排除处理，不得以实现现状补足或省略。
 - 只对当前 obligation 定向读取真实 public/cross-module seam、durable fact、state、producer/consumer、persistence 与 test oracle；不进行 repo-wide scan。
 - 读取 current reality 的目的不是建立文件/路径清单，而是判断它是否足以支撑对应的 Technical Authority requirement。对每个可进入 `COMPOSE SLICES` 的 relevant obligation 闭合：Authority requirement / current reality / classification-route / planning consequence。
-- 若 current reality 反证某个 Slice-shaping assumption，必须先按现有 route 处理；不得由 Planner 假设能力存在后继续 composition。
+- 对将影响 Slice/Task 形成的结构性前提，先说明「若为假，具体哪项 Slice 边界、依赖、owner 或验证方案会改变」；若影响实质且缺可靠证据，先以 `TECHNICAL_UNKNOWN` 返回 Brain，取得结果后继续 TRACE；若路径、责任和 oracle 已充分，正常进入分解。完成 TRACE 的标准是这些结构性前提均已证成或已按现有路由移交。
 - 保持 bounded：这里只闭合会改变 Slice composition 的现实；仅影响 Slice 内部 Task HOW、具体文件分配或局部测试选择的事实，留到 `DECOMPOSE TASKS BY SLICE` 做 slice-local grounding，不扩成 repo-wide scan。
 - 对 `EXISTING_SEAM` / `IMPLEMENTATION_MISSING` 确定可观察 outcome、relevant code/test paths、真实 producer/consumer dependencies 与 test oracle；由 `DECOMPOSE TASKS BY SLICE` 再将这些 reality 分配给所属 Slice 的 Task-specific `code_paths`/`test_paths` 与 Task dependencies；`TECHNICAL_UNKNOWN` / `AUTHORITY_GAP` 直接形成结构化 blocker，不猜测补全。
 - 需要新增或 materially 改变 verification/test seam 的 obligation：先闭合 observable outcome → stable seam → independent expected result，再交给 `COMPOSE SLICES`；seam 至少直接观察该 obligation 的行为 / durable relation / machine contract / public seam，expected result 来自独立 Contract / invariant / known behavior（不复制 implementation 自己的计算或结构）；semantic-preserving 前提先确认。
-- **verification validity criterion（共享，唯一事实源 `tech-spec/contracts.md` §4.1）**：verification object → oracle 识别、machine/static 合法保留、prose consistency 不冒充 behavior proof、mixed test 按 assertion class 拆分、existing verification impact trace 的完整规则见 `tech-spec/contracts.md` §4.1；Planner 按该 criterion 设计/更新 verification seam，SPV 按同一 criterion 反证，本 Skill 不复制完整清单。Planner 侧应用要点：设计 seam 时先明确 verification object 与对应 oracle，受影响的既有 fixture 必须落入 Task scope 或显式暴露为缺口。
+- **verification validity criterion（共享，唯一事实源 `.agents/contracts/framework/planning.md#/entities/verification-validity-criterion`）**：verification object → oracle 识别、machine/static 合法保留、prose consistency 不冒充 behavior proof、mixed test 按 assertion class 拆分、existing verification impact trace 的完整规则见 `.agents/contracts/framework/planning.md#/entities/verification-validity-criterion`；Planner 按该 criterion 设计/更新 verification seam，SPV 按同一 criterion 反证，本 Skill 不复制完整清单。Planner 侧应用要点：设计 seam 时先明确 verification object 与对应 oracle，受影响的既有 fixture 必须落入 Task scope 或显式暴露为缺口。
 - Existing Plan/test patterns 是 code-reality evidence，不是 Planning authority 或自动 precedent：旧 pattern 必须重新通过 current Authority + current Skill + current code reality + current verification-seam validity 才能沿用。
 - Plan 自己引入而 PRD/Technical Authority 未要求的 helper、signature、schema、graph 或 protocol detail 属于 Plan choice；不反向升级 Authority，后续按 `PLAN_GAP` 回 Planner。
 
@@ -171,7 +173,7 @@ Task decomposition 顺序固定为：Slice outcome → Slice obligations → Tas
 每个 Task 继续满足 closure 原则：local closure；verification closure；future-HOW independence（implementation choice 留在 execution-owned Plan scope）；natural TDD `RED → implementation → GREEN` 保持在自然实现闭环内，不跨 Task 切碎；dependency 指向真实 predecessor result/seam；code/test ownership 清楚且可追踪。
 
 - `code_paths`/`test_paths` 是 ownership boundary，不是 decomposition source；
-- `obligation_state: EXISTING_SEAM` 的 Task 是 satisfied predecessor：它由 current snapshot 的既有实现满足，可由 machine-verifiable seam 独立证明，不要求新的实现工作，也不阻塞依赖它的 Task（`tech-spec/contracts.md` §4.1/§4.3）。
+- `obligation_state: EXISTING_SEAM` 的 Task 是 satisfied predecessor：它由 current snapshot 的既有实现满足，可由 machine-verifiable seam 独立证明，不要求新的实现工作，也不阻塞依赖它的 Task（`.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract` §4.1 / `.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier` §4.3）。
 
 **Slice-local 反馈路径**：逐 Slice Task decomposition 同时承担对 Slice topology 的第二次验证。当 decomposition 显示当前 Slice 实际包含多个独立 outcome、某个 Task 必须持续理解另一个 Slice 的内部实现、当前 dependency 与已定义 Slice interface 不一致，或 ownership 无法在当前 topology 中形成清楚边界时，在同一 Planner action 内回到 `COMPOSE SLICES`，基于新证据重新形成 Slice composition，再重新执行 `VALIDATE SLICE TOPOLOGY` 与受影响 Slice 的 Task decomposition。
 
@@ -207,10 +209,11 @@ Task decomposition 顺序固定为：Slice outcome → Slice obligations → Tas
 
 ### 10. RETURN CANDIDATE_PLAN_READY
 
+**candidate Plan 的完成条件**：返回 `CANDIDATE_PLAN_READY` 前自查——每个 Task 的静态义务（goal / scope / verification 与 oracle / done 与 stop / skills）都能在 Plan 结构范围或绑定的 Stage Map 条目被精确定位（可被下游逐字段重读，不依赖执行时再补）；shared 约束与默认值只引用 `.agents/skills/worker/references/worker-template.md` 的声明、不复制不临时补写；正文不含占位符与易过期运行观察（「全绿」「未变化」「第几代」）；上述任一项不成立即先修 Plan，不交 Spv 反证。
 - Planner 产出/修订落盘后，通过 Herdr Link 返回 `CANDIDATE_PLAN_READY` 结果，结束当前 Planner action；
-- Result envelope 字段闭集与 binding 以 `.agents/contracts/brain/planning.md` §2.2 为唯一 owner（`candidate_plan_ref`、`project_stage_map_ref`、`stage_id`、`authority_refs`、`git_basis`、`actionToken`），本 Skill 引用同一 source，不复制 schema；
+- Result envelope 字段闭集与 binding 以 `.agents/contracts/brain/planning.md` §2.2 为唯一 owner（`candidate_plan_ref`、`project_stage_map_ref`、`stage_id`、`authority_refs`、`git_basis`、`actionToken`），本 Skill 引用同一 source，不复制 schema；`delivery_cycle_id` / `plan_digest` 是 Brain 授权 `planning.acceptance` 事件的补充输入、**不进入本 envelope**（§2.2 桥接说明）；
+- 机械接口：发送前经 `packages/runtime/src/envelope/planner-message.ts` 同源入口构造/自检（construct 输出必过同一 validate）再走 Herdr Link 返回 CANDIDATE_PLAN_READY；本 Skill 不复制字段清单。
 - **Planner 不 dispatch SPV**：post-handoff（candidate Git boundary、SPV 调度、acceptance）全部属于 Planning Flow Contract（`.agents/contracts/brain/planning.md`），本 Skill 只 handoff、不展开后续 sequence；
-- Planner 进入 passive 等待状态，等待 SPV 验证结果与 Brain 仲裁。
 
 ## Replan
 
@@ -222,7 +225,7 @@ invalidated
 new / changed
 ```
 
-1. **Impact 范围判定**：
+1. **Impact 范围判定**：先以 Brain 已接纳 Finding 的具体反例为起点，对照当前 Technical Authority、相关代码事实及受影响的 Task goal / Slice outcome，定位被反例推翻的规划选择与直接关联范围（完成标准：能指出「哪个已存在的规划决定与何种证据冲突」及其受影响位置）；按下方既有 `Plan-local / Stage-Map impact` 分支判定完整影响范围；仅影响当前 Task/Slice 且不改变 Stage-Map 定义时，保持 Plan-local。引用 Brain 已完成的 Finding 仲裁与同族 synthesis，不重复裁决。实际影响超出本次授权时，返回 Brain 按现有路线处理。
    - **Plan-local impact**：Finding 仅涉及当前 Stage 内部 Task/Slice（如 Task seam 修正、test oracle 补全、局部 scope 调整），不改变 Stage 目标、依赖图或边界。直接进入当前 Stage Plan revision，仅修订 candidate Thin Plan。
    - **Stage-Map impact**：Finding 改变 Stage goal、dependencies、entry criteria 谓词定义（material predicate-definition change，而非外部当前事实变化引发的 evaluation change）、Stage 划分或后续 Stage composition。必须先在 MAP CHECK 中按需加载 `codebase-design` 的 `Project Stage boundary test` 修订 `delivery/project-stage-map.md`，再修订 candidate Thin Plan。仅外部当前事实演变引起 entry criteria 求值结果变化不属于 Stage-Map impact，不修订 Map。
 2. **三分类更新**：
@@ -230,9 +233,9 @@ new / changed
    - `invalidated`：受影响的 Slice/Task 与 Map 条目重新生成；`invalidated` 不等于 Git rollback，已有的代码与测试保留为 current code reality；
    - `new / changed`：新增或调整的 Slice/Task 与 Map 条目。
 3. **完成与重新验证**：
-   - 受影响 artifact（Map 和/或 candidate Thin Plan）修订落盘后，再次通过 `RETURN CANDIDATE_PLAN_READY` 结束当前 Planner action；
+   - 受影响 Plan/Map 修订后，用 Brain 已接纳 Finding 的**原反例**，针对性核对受影响的 Task/Slice goal、done condition、ownership、真实依赖和 verification seam，及其与 `carry_forward` 部分的接口，确认原 Plan 缺口已闭合（完成含义：原反例对应的规划缺口，在新 Plan 与当前事实下已不再成立；直接相关接口未因局部修改被破坏；不必为单个 Task finding 重审无关 Stage）；存在真实 binding crossing 时按本 Skill 原有条件进入 `CLOSE`，其他情形仅使用相关现有 closure 判断。此项只判断修订后 Plan 的规划闭合，不声称未来代码已实现，也不代替独立 SPV。闭合后按既有 `RETURN CANDIDATE_PLAN_READY` 交接；证据不足、授权范围不足或无法闭合时走现有 typed blocker/Brain route。
    - material revision 的验证/接纳（fresh full initial SPV、generation 追加、`PLAN_ACCEPTANCE` 与 predecessor chain）由 Brain 按 `.agents/contracts/brain/planning.md` §2.3/§3 处理；Planner 不 dispatch SPV，也不展开 acceptance sequence。
-   - 同 cycle 的 revision 约束保持：追加新一代 accepted generation，顶层 predecessor 指向链 tip；不新建 `delivery_cycle_id`、不改写前代（`tech-spec/architecture.md#/entities/planning-acceptance-succession`、`tech-spec/contracts.md` §2.2.2）。
+   - 同 cycle 的 revision 约束保持：追加新一代 accepted generation，顶层 predecessor 指向链 tip；不新建 `delivery_cycle_id`、不改写前代（`.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession`）。
 
 ## 重启验证
 

@@ -8,8 +8,8 @@
  */
 
 import { SchemaValidationError } from '@proofloop/kernel';
-import { canonicalStringify } from '../cli/proofloop-common';
-import { canonicalCandidateRef } from '../git-boundary';
+import { canonicalStringify } from '../canonical';
+import { canonicalCandidateRef, ATTEMPT_SCOPE_RE } from '../git-boundary';
 import { IntegrationError } from '../git-integration';
 import {
   MES_CREATED_BY,
@@ -238,6 +238,36 @@ function canonicalFactId(value: unknown, fallback: string): string {
   return value === undefined ? fallback : nonEmptyString(value, 'integration fact.fact_id');
 }
 
+/**
+ * Extract the canonical 64-hex attempt-scoped Work identity tag from a Work id
+ * (`mes:work:<stage>:<slice>:<tag>`). A legacy/plain Work id (non-hex tag)
+ * yields undefined, keeping the legacy plain Git fact id byte-stable
+ * (attempt-scoped identity is DERIVED from the binding, never caller-assembled).
+ */
+export function attemptScopeOfWorkId(workId: string | undefined): string | undefined {
+  if (typeof workId !== 'string') return undefined;
+  const marker = workId.lastIndexOf(':');
+  if (marker < 0) return undefined;
+  const tag = workId.slice(marker + 1);
+  return ATTEMPT_SCOPE_RE.test(tag) ? tag : undefined;
+}
+
+/**
+ * F-B (round-6): attempt-level legacy/plain normalization — ANY durable git
+ * fact with a PLAIN fact_id under the same Work identity (any subkind, not
+ * just the kind being built) marks the whole attempt as legacy/plain. A
+ * partial legacy attempt (e.g. a plain integration fact while no plain cleanup
+ * exists yet) therefore stays plain for every Git lifecycle kind, instead of
+ * deadlocking the cleanup under B4.
+ */
+export function isLegacyPlainGitAttempt(existingFacts: readonly MesFactEnvelope[] | undefined, workId: string): boolean {
+  return (
+    existingFacts?.some(
+      (f) => f.fact_kind === 'git' && f.work_id === workId && attemptScopeOfWorkId(f.fact_id) === undefined,
+    ) ?? false
+  );
+}
+
 function normalizeBinding(value: unknown, source?: MesFactEnvelope): NormalizedBinding {
   const input = isObject(value) ? value : {};
   const scope = source?.scope;
@@ -358,11 +388,30 @@ function validatePayload(
     stateFail('RESULT_BINDING_MISMATCH', `${expectedSubkind} fact git_basis.worktree must be '.' (main worktree) or a canonical root-relative path`);
   }
   const candidateRef = validated.candidate_ref;
-  const expectedCandidateRef = canonicalCandidateRef(binding.stageId, binding.sliceId);
-  if (candidateRef !== expectedCandidateRef) {
+  // Attempt-scoped candidate identity (AC4): binding-shape is
+  // `proofloop-<stage>-<slice>` (legacy plain) or
+  // `proofloop-<stage>-<slice>-<64-hex attempt scope>`; the stage/slice must
+  // match THIS fact's lane binding (cross-Slice refs fail closed). No fixed
+  // plain name is required any more — legacy plain facts and attempt-scoped
+  // facts both validate.
+  const plainCandidateRef = canonicalCandidateRef(binding.stageId, binding.sliceId);
+  const bindingShape = new RegExp(`^${plainCandidateRef}(-[a-f0-9]{64})?$`);
+  if (typeof candidateRef !== 'string' || !bindingShape.test(candidateRef)) {
     stateFail(
       'RESULT_BINDING_MISMATCH',
-      `${expectedSubkind} fact candidate_ref must be canonical ${expectedCandidateRef}, got ${JSON.stringify(candidateRef)}`,
+      `${expectedSubkind} fact candidate_ref must be binding-shaped ${plainCandidateRef}[-<64-hex attempt scope>] for this lane, got ${JSON.stringify(candidateRef)}`,
+    );
+  }
+  // B4 (round-4): fact identity scope must equal candidate_ref scope — both
+  // plain (legacy) or the same canonical 64-hex attempt scope. A scoped
+  // fact_id paired with a plain candidate_ref (or vice versa / different
+  // scopes) is a self-inconsistent identity: typed reject, no-write.
+  const factScope = attemptScopeOfWorkId(validated.fact_id);
+  const refScope = candidateRef.length > plainCandidateRef.length ? candidateRef.slice(plainCandidateRef.length + 1) : undefined;
+  if (factScope !== refScope) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `${expectedSubkind} fact identity scope ${factScope ?? 'plain'} must equal candidate_ref scope ${refScope ?? 'plain'} (both plain or the same 64-hex attempt scope)`,
     );
   }
   const candidateBaseRef = validated.candidate_base_ref;
@@ -401,7 +450,11 @@ function validatePayload(
   return validated;
 }
 
-function buildGitFact(value: unknown, subkind: (typeof MES_GIT_SUBKINDS)[number]): MesFactEnvelope {
+function buildGitFact(
+  value: unknown,
+  subkind: (typeof MES_GIT_SUBKINDS)[number],
+  existingFacts?: readonly MesFactEnvelope[],
+): MesFactEnvelope {
   const input = isObject(value) ? value : undefined;
   if (input === undefined) stateFail('RESULT_INVALID', `${subkind} Git fact input must be an object`);
   if (Object.prototype.hasOwnProperty.call(input, 'fact_kind')) {
@@ -412,10 +465,37 @@ function buildGitFact(value: unknown, subkind: (typeof MES_GIT_SUBKINDS)[number]
   const resultPayload = resultRaw === undefined ? undefined : integrationResultPayload(resultRaw);
   const binding = normalizeBinding(input);
   const payload = normalizePayload(input, resultPayload);
+  // Attempt-scoped Git lifecycle fact identity (AC3): the fallback fact_id
+  // appends the canonical 64-hex Work identity tag derived from the binding's
+  // Work id (`mes:work:<stage>:<slice>:<tag>`); a legacy/plain Work id keeps
+  // the legacy plain fact id byte-stable. NEVER caller-assembled.
+  const attemptScope = attemptScopeOfWorkId(binding.workId);
+// F-B (round-6): legacy↔scoped normalization is judged per ATTEMPT (same
+  // work_id, ANY subkind), not per subkind. A partial legacy attempt (e.g. a
+  // plain integration with no plain cleanup yet) stays plain for every Git
+  // lifecycle kind, so cleanup never deadlocks under B4.
+  const legacyPlainAttempt = isLegacyPlainGitAttempt(existingFacts, binding.workId);
+  const identityScope = legacyPlainAttempt ? undefined : attemptScope;
   const factId = canonicalFactId(
     input.fact_id ?? input.factId,
-    `mes:fact:git:${binding.stageId}:${binding.sliceId}:${subkind}`,
+    `mes:fact:git:${binding.stageId}:${binding.sliceId}:${subkind}${identityScope === undefined ? '' : `:${identityScope}`}`,
   );
+  // F-A (round-6): the effective candidate_ref is DERIVED from binding +
+  // existingFacts (never caller-assembled): a legacy-plain attempt takes the
+  // canonical plain name, otherwise the attempt-scoped canonical name. A
+  // caller-supplied candidate_ref that differs is a typed reject — the apply
+  // result is never silently overwritten ("no caller value can silently
+  // replace the apply result").
+  const effectiveCandidateRef = legacyPlainAttempt
+    ? canonicalCandidateRef(binding.stageId, binding.sliceId)
+    : canonicalCandidateRef(binding.stageId, binding.sliceId, attemptScope);
+  if (payload.candidateRef !== effectiveCandidateRef) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `${subkind} fact candidate_ref must equal the effective attempt identity ref ${JSON.stringify(effectiveCandidateRef)} — caller supplied ${JSON.stringify(payload.candidateRef)}, no-write`,
+    );
+  }
+  const candidateRef = effectiveCandidateRef;
   const envelope: MesFactEnvelope = {
     schema_version: MES_SCHEMA_VERSION,
     fact_id: factId,
@@ -427,12 +507,12 @@ function buildGitFact(value: unknown, subkind: (typeof MES_GIT_SUBKINDS)[number]
     plan_binding: binding.planBinding,
     git_basis: binding.gitBasis,
     git_subkind: subkind,
-    candidate_ref: payload.candidateRef,
+    candidate_ref: candidateRef,
     candidate_base_ref: payload.candidateBaseRef,
     commit_sha: payload.commitSha,
     changed_files: [...payload.changedFiles],
   };
-  return validateGitFact(envelope, subkind, payload);
+  return validateGitFact(envelope, subkind, { ...payload, candidateRef });
 }
 
 function validateGitFact(
@@ -455,8 +535,8 @@ function validateGitFact(
 }
 
 /** Construct a candidate Git fact from the closed boundary candidate payload. */
-export function buildCandidateFact(value: unknown): MesFactEnvelope {
-  return buildGitFact(value, 'candidate');
+export function buildCandidateFact(value: unknown, existingFacts?: readonly MesFactEnvelope[]): MesFactEnvelope {
+  return buildGitFact(value, 'candidate', existingFacts);
 }
 
 /** Validate a durable candidate Git fact. */
@@ -469,7 +549,7 @@ export function validateCandidateFact(value: unknown): MesFactEnvelope {
  * An optional `integration_result` is checked field-for-field; no caller value
  * can silently replace the apply result.
  */
-export function buildIntegrationFact(value: unknown, integrationResult?: unknown): MesFactEnvelope {
+export function buildIntegrationFact(value: unknown, integrationResult?: unknown, existingFacts?: readonly MesFactEnvelope[]): MesFactEnvelope {
   if (integrationResult !== undefined && isObject(value) && isObject(integrationResult)) {
     const second = integrationResult as Record<string, unknown>;
     const secondLooksLikeBinding =
@@ -477,11 +557,11 @@ export function buildIntegrationFact(value: unknown, integrationResult?: unknown
       second.plan_binding !== undefined || second.planBinding !== undefined ||
       second.git_basis !== undefined || second.gitBasis !== undefined;
     if (secondLooksLikeBinding) {
-      return buildGitFact({ ...second, integration_result: value }, 'integration');
+      return buildGitFact({ ...second, integration_result: value }, 'integration', existingFacts);
     }
-    return buildGitFact({ ...value, integration_result: integrationResult }, 'integration');
+    return buildGitFact({ ...value, integration_result: integrationResult }, 'integration', existingFacts);
   }
-  return buildGitFact(value, 'integration');
+  return buildGitFact(value, 'integration', existingFacts);
 }
 
 /** Alias matching the milestone wording used by Brain/Execute callers. */
@@ -519,7 +599,7 @@ function assertOptionalCleanupInputsMatch(input: Record<string, unknown>, integr
 }
 
 /** Construct the durable `CLEANED` Git fact from an already integrated fact. */
-export function buildCleanupFact(value: unknown): MesFactEnvelope {
+export function buildCleanupFact(value: unknown, existingFacts?: readonly MesFactEnvelope[]): MesFactEnvelope {
   const input = isObject(value) ? value : undefined;
   if (input === undefined) stateFail('RESULT_INVALID', 'cleanup Git fact input must be an object');
   if (input.fact_kind === 'git' && input.git_subkind === 'cleanup') return validateCleanupFact(input);
@@ -534,9 +614,20 @@ export function buildCleanupFact(value: unknown): MesFactEnvelope {
     commitSha: integration.commit_sha as string,
     changedFiles: integration.changed_files as readonly string[],
   };
+  // Same attempt-scoped identity rule as the candidate/integration builders
+  // (AC3): the cleanup fallback fact_id appends the Work identity tag when it
+  // is a canonical 64-hex; legacy plain ids stay byte-stable.
+  const cleanupScope = attemptScopeOfWorkId(binding.workId);
+  // F-B (round-6): attempt-level legacy/plain normalization — ANY durable git
+  // fact (not only cleanup) with a PLAIN fact_id under the same Work identity
+  // marks the attempt plain, so a partial legacy attempt (plain integration,
+  // no plain cleanup yet) reuses the plain cleanup id instead of deadlocking
+  // the cleanup under B4. A brand-new attempt with no plain sibling stays
+  // scoped.
+  const identityScope = isLegacyPlainGitAttempt(existingFacts, binding.workId) ? undefined : cleanupScope;
   const factId = canonicalFactId(
     input.fact_id ?? input.factId,
-    `mes:fact:git:${binding.stageId}:${binding.sliceId}:cleanup`,
+    `mes:fact:git:${binding.stageId}:${binding.sliceId}:cleanup${identityScope === undefined ? '' : `:${identityScope}`}`,
   );
   const cleanup: MesFactEnvelope = {
     ...integration,

@@ -2,7 +2,7 @@
  * @proofloop/runtime — FINDING_DISPOSITION durable fact construct/validate
  * seam (S03-D-T02).
  *
- * Brain-owned arbitration of a verifier finding (contracts.md §2.2.3 /
+ * Brain-owned arbitration of a verifier finding (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract /
  * mes.md FINDING_DISPOSITION YAML + E2E-20 + STATIC-13/14):
  *
  *   - `validateFindingDisposition` closed-set-validates the §2.2.3 YAML
@@ -62,18 +62,31 @@ export const MES_FINDING_DISPOSITION_FIELDS = [
   'reason',
   'resume_target',
 ] as const;
-
 export type MesFindingDispositionField = (typeof MES_FINDING_DISPOSITION_FIELDS)[number];
 
-/** Closed resume targets of a finding disposition (§2.2.3 / mes.md). */
-export const FINDING_DISPOSITION_RESUME_TARGETS: readonly MesResumeTarget[] = [
-  'producer',
-  'planner',
-  'authority-owner',
-  'research',
-  'recovery',
-  'verifier-lane',
+/**
+ * Canonical closed finding-disposition DECISION field-name set: the §2.2.3 YAML
+ * payload fields (`MES_FINDING_DISPOSITION_FIELDS`) plus the three
+ * decision-envelope fields the existing validator accepts (`executionMode` /
+ * `created_by` / `finding`). The validator consumes this exact list as its
+ * closed field set and the envelope family re-exports it (S15-J-T01 /
+ * PO-S15-J-01) — no second hand-maintained field list.
+ */
+export const FINDING_DISPOSITION_FIELDS: readonly string[] = [
+  ...MES_FINDING_DISPOSITION_FIELDS,
+  'executionMode',
+  'created_by',
+  'finding',
 ];
+
+/**
+ * Closed resume targets of a finding disposition (§2.2.3 / mes.md).
+ *
+ * DERIVED from the existing MES resume-target owner (`mes/types.ts`
+ * MES_RESUME_TARGETS) — the same runtime binding the finding-disposition
+ * validator consumes, never a copied literal list (S15-K-T01 / PO-S15-K-01).
+ */
+export const FINDING_DISPOSITION_RESUME_TARGETS: readonly MesResumeTarget[] = MES_RESUME_TARGETS;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -158,7 +171,7 @@ export function validateFindingDisposition(value: unknown): Record<string, unkno
     }
     checkUnknownFields(
       obj,
-      new Set([...MES_FINDING_DISPOSITION_FIELDS, 'executionMode', 'created_by', 'finding']),
+      new Set(FINDING_DISPOSITION_FIELDS),
       'finding_disposition',
       errors,
     );
@@ -223,10 +236,10 @@ export function validateFindingDisposition(value: unknown): Record<string, unkno
     }
 
     const target = obj.resume_target;
-    if (typeof target !== 'string' || !(MES_RESUME_TARGETS as readonly string[]).includes(target)) {
+    if (typeof target !== 'string' || !(FINDING_DISPOSITION_RESUME_TARGETS as readonly string[]).includes(target)) {
       errors.push({
         path: 'finding_disposition.resume_target',
-        message: `Expected one of: ${MES_RESUME_TARGETS.map((t) => JSON.stringify(t)).join(', ')}`,
+        message: `Expected one of: ${FINDING_DISPOSITION_RESUME_TARGETS.map((t) => JSON.stringify(t)).join(', ')}`,
       });
     } else if (isOverreach && target !== 'verifier-lane') {
       errors.push({
@@ -350,6 +363,12 @@ export function buildFindingDisposition(input: unknown): MesFactEnvelope {
       created_by: 'brain',
       authority_refs: finding.authority_refs,
       scope: finding.scope,
+      // (S32-B-T01 / E2E-59) A slice-scoped disposition carries the real Work
+      // identity of its finding verbatim; stage-only findings keep their
+      // historical unbound compatibility.
+      ...(typeof finding.scope?.slice_id === 'string' && finding.scope.slice_id.length > 0
+        ? { work_id: finding.work_id }
+        : {}),
       plan_binding: finding.plan_binding,
       git_basis: finding.git_basis,
       disposition_ref: dispositionRef,

@@ -45,6 +45,7 @@
 
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { canonicalPathWithinRoot } from './path-guard';
 import { readGitHead, resolveGitRoot } from './git-source';
@@ -188,7 +189,11 @@ function isProtectedPath(relative: string): boolean {
     relative === '.git' ||
     relative.startsWith('.git/') ||
     relative === '.proofloop' ||
-    relative.startsWith('.proofloop/')
+    relative.startsWith('.proofloop/') ||
+    // Read-only archive root (PO-S32-D-03): only the controlled artifact-archive
+    // transaction may write delivery/archive — integration never can.
+    relative === 'delivery/archive' ||
+    relative.startsWith('delivery/archive/')
   );
 }
 
@@ -574,4 +579,101 @@ export function applyIntegration(root: string, request: IntegrationRequest): Int
     candidate_base_ref: request.candidate_base_ref,
     dirty_after: [],
   };
+}
+
+// ---------------------------------------------------------------------------
+// Read-only recheck seams (S21-D-T02 / PO-S21-D-07 / PO-S21-D-08 / PO-S21-D-10)
+// ---------------------------------------------------------------------------
+
+/** Read-only evidence of ONE resolvable commit (never mutates any tree/ref). */
+export interface CommitEvidence {
+  readonly commit: string;
+  readonly tree: string;
+  readonly parents: readonly string[];
+  /** First-parent subject line, exactly as Git stores it. */
+  readonly message: string;
+  /** Changed paths against the first parent (`diff-tree --name-only`). */
+  readonly changed_files: readonly string[];
+}
+
+/**
+ * Resolve `ref` to exactly one commit and read its mechanical identity.
+ *
+ * Unresolvable refs / unreadable objects are typed `IntegrationError`s — the
+ * caller turns them into a typed no-write. Nothing is written.
+ */
+export function readCommitEvidence(root: string, ref: string): CommitEvidence {
+  const commit = resolveCommit(root, ref, 'INTEGRATION.CANDIDATE_REF_INVALID');
+  const tree = runGit(root, ['rev-parse', `${commit}^{tree}`], 'INTEGRATION.GIT_UNAVAILABLE').trim();
+  const parents = runGit(root, ['rev-list', '--parents', '-n', '1', commit], 'INTEGRATION.GIT_UNAVAILABLE')
+    .trim()
+    .split(/\s+/)
+    .slice(1);
+  const message = runGit(root, ['log', '-1', '--format=%s', commit], 'INTEGRATION.GIT_UNAVAILABLE');
+  const changedFiles = parents.length === 0 ? [] : patchChangedPaths(root, parents[0], commit);
+  return { commit, tree, parents, message, changed_files: changedFiles };
+}
+
+/**
+ * Replay `base_commit..candidate_ref` onto the `base_commit` tree inside an
+ * ISOLATED temporary index and return the resulting tree object.
+ *
+ * This is the content-level equivalence oracle of the integration gate: the
+ * recorded patch must reproduce the integration commit's tree exactly. It
+ * never touches the real index, the worktree or any ref (only objects + a
+ * temp `GIT_INDEX_FILE`).
+ */
+export function recomputeAppliedTree(
+  root: string,
+  request: { readonly base_commit: string; readonly candidate_ref: string },
+): string {
+  const base = resolveCommit(root, request.base_commit, 'INTEGRATION.CANDIDATE_BASE_INVALID');
+  const candidate = resolveCommit(root, request.candidate_ref, 'INTEGRATION.CANDIDATE_REF_INVALID');
+  const patch = runGit(root, ['diff', '--binary', '--no-renames', base, candidate], 'INTEGRATION.DIFF_INVALID');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pl-integration-recheck-'));
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: path.join(tempRoot, 'index') };
+  const readOnly = (args: readonly string[], code: IntegrationErrorCode, input?: string): string => {
+    try {
+      return execFileSync('git', [...args], {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env,
+        ...(input === undefined ? {} : { input }),
+      });
+    } catch (error) {
+      fail(code, `git ${args.join(' ')} failed: ${errorText(error)}`);
+    }
+  };
+  try {
+    readOnly(['read-tree', base], 'INTEGRATION.GIT_UNAVAILABLE');
+    readOnly(['apply', '--cached', '--allow-empty', '-'], 'INTEGRATION.DIFF_INVALID', patch);
+    return readOnly(['write-tree'], 'INTEGRATION.GIT_UNAVAILABLE').trim();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Whether a root-relative path is currently a registered Git worktree.
+ *
+ * Read-only: it asks Git for the worktree list. A removed / closed lane
+ * worktree therefore reports `false`, which is what the cleanup gate requires.
+ */
+export function isGitWorktreePresent(root: string, worktreeRef: string): boolean {
+  const target = canonicalPathWithinRoot(root, worktreeRef);
+  if (target === null) return false;
+  let list: string;
+  try {
+    list = runGit(root, ['worktree', 'list', '--porcelain'], 'INTEGRATION.GIT_UNAVAILABLE');
+  } catch {
+    return false;
+  }
+  const normalized = path.resolve(target);
+  for (const line of list.split('\n')) {
+    if (!line.startsWith('worktree ')) continue;
+    const entry = path.resolve(line.slice('worktree '.length).trim());
+    if (entry === normalized) return true;
+  }
+  return false;
 }

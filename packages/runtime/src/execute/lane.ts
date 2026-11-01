@@ -21,7 +21,22 @@ import type {
   MesTaskStatus,
 } from '../mes/types';
 import { validateMesFactBinding, isCanonicalRootRelativeRef } from '../mes/binding';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { validateMesFactEnvelope, isExecuteResult } from '../mes/validate';
+// (S43-A-T01 / PO-S43-A-01..03) The Evidence owner's read-only source
+// qualification for the Planning relations it reconstructed from the exact
+// Git-backed read. Read-side only: it never becomes a durable fact and never
+// proves Task / Result / Work / Integration / seam.
+import { isOwnerDerivedPlanningRelationView } from '../evidence/evidence-binding';
+import { MES_LANE_WORK_ID_RE } from './constants';
+import {
+  EffectiveOutcomeError,
+  crossCheckAcceptedOutcomes,
+  previousMismatch,
+  resolveEffectiveOutcomes,
+  resolvePlanSuccession,
+} from './effective-outcome';
+import type { AcceptedOutcomeCheckInput, PlanSuccession, TaskEffectiveStatus } from './effective-outcome';
 
 import { hasAcceptedPlanReaderProvenance } from '../mes/accepted-plan-reader';
 import {
@@ -100,7 +115,7 @@ export interface LaneWorkFactInput {
   readonly authority_refs: readonly string[];
   readonly plan_binding: MesPlanBinding;
   readonly git_basis: MesGitBasis;
-  /** (Change C / contracts §2.1.6) Optional Work-attempt successor edge (null = lineage root). */
+  /** (Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness) Optional Work-attempt successor edge (null = lineage root). */
   readonly supersedes_work_ref?: string | null;
   /** Dispatch token is accepted as projection input but never emitted in the fact. */
   readonly actionToken?: string;
@@ -115,7 +130,7 @@ export interface LaneWorkFactInputCamel {
   readonly authorityRefs: readonly string[];
   readonly planBinding: MesPlanBinding;
   readonly gitBasis: MesGitBasis;
-  /** (Change C / contracts §2.1.6) Optional Work-attempt successor edge (null = lineage root). */
+  /** (Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness) Optional Work-attempt successor edge (null = lineage root). */
   readonly supersedesWorkRef?: string | null;
   readonly actionToken?: string;
 }
@@ -170,7 +185,7 @@ export interface ExecutionReadyForReviewInput {
   readonly plannedSlices?: readonly string[];
   readonly durableFacts: readonly unknown[];
   /**
-   * (Framework Maintenance C3, contracts.md §4.1.1 / §5.1) The in-process
+   * (Framework Maintenance C3, .agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §5.1) The in-process
    * accepted-Plan task-graph capability minted AND sealed by the bounded
    * accepted-Plan reader. It is the ONLY source of the pure/mixed
    * `EXISTING_SEAM` Task classification; a plain JSON / cloned / deserialized
@@ -205,7 +220,7 @@ export interface ExecutionReadyForReviewInput {
     readonly worktree: string;
   };
   /**
-   * (Framework Maintenance C3 / contracts.md §2.0) RAW replan-impact facts
+   * (Framework Maintenance C3 / .agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse) RAW replan-impact facts
    * consumed when a planned Slice's only durable integration Git fact binds an
    * OLDER accepted Plan generation. It is the ONE impact owner's own input
    * (`ClassifySliceProofImpactInput`): the previous / current accepted-Plan
@@ -284,11 +299,7 @@ function ensureNoUnknownFields(value: Record<string, unknown>, known: ReadonlySe
 
 function rootRelativeWorktree(value: unknown, label: string): string {
   const worktree = nonEmptyString(value, label);
-  if (
-    worktree !== '.' &&
-    (worktree.startsWith('/') || worktree.startsWith('//') || worktree.includes('\\') || /^[A-Za-z]:/.test(worktree) ||
-      worktree.split('/').some((part) => part.length === 0 || part === '.' || part === '..'))
-  ) {
+  if (!isCanonicalWorktreeIdentity(worktree)) {
     laneFail('RESULT_BINDING_MISMATCH', `${label} must be a canonical root-relative worktree path`);
   }
   return worktree;
@@ -329,11 +340,12 @@ function ensureFactScope(fact: MesFactEnvelope, expectedKind: 'work' | 'task', l
 }
 
 /**
- * Canonical MES lane work-identity grammar (single authority; consumed by
- * both this module's lane scope checks and the successor-barrier closed
- * binding validation).
+ * Canonical MES lane work-identity grammar: the single authority now lives in
+ * the leaf module `./constants` (S23-B-T01 / B2), which is what removed the
+ * effective-outcome ↔ lane require cycle. This module keeps the old public
+ * value as a re-export — a re-export of the one value, never a second copy.
  */
-export const MES_LANE_WORK_ID_RE = /^mes:work:(S\d+):(S\d+-[A-Z]+)(?::.+)?$/;
+export { MES_LANE_WORK_ID_RE };
 
 function ensureWorkIdentity(fact: MesFactEnvelope, scope: { readonly stageId: string; readonly sliceId: string }, label: string): void {
   const workId = nonEmptyString(fact.work_id, `${label}.work_id`);
@@ -636,7 +648,7 @@ export function hasAcceptedDurableResult(proofValue: unknown, expectedTaskId?: s
 }
 
 /**
- * Forward-monotonic Task status progression (contracts.md §2.0 / §4.3 / §5.1):
+ * Forward-monotonic Task status progression (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / §4.3 / §5.1):
  * the enum is retained as a real-event record, NOT an independent permission
  * chain. Completion is authorized by the closed TASK_COMPLETE proof
  * (`hasAcceptedDurableResult`), so any non-complete status may complete directly
@@ -928,7 +940,7 @@ function planBindingKey(ref: string, digest: string): string {
 
 /**
  * Close the optional accepted-Plan task-graph capability accepted by the Stage
- * execution milestone (Framework Maintenance C3 / contracts.md §4.1.1 / §5.1).
+ * execution milestone (Framework Maintenance C3 / .agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §5.1).
  *
  * The ONLY accepted value is the in-process branded capability minted by the
  * bounded accepted-Plan reader; a plain JSON object, a deserialized shape or ANY
@@ -963,7 +975,7 @@ function closeAcceptedPlanGraph(value: unknown): AcceptedPlanTaskGraph | undefin
   // hash-verified), so a public-builder graph whose `task_obligations` claim a
   // pure/mixed `EXISTING_SEAM` under a matching `graph_digest` (the frozen
   // formula covers only task ids / edges) can never supply the readiness
-  // classification (contracts.md §4.1.1 / §4.3 / §5.1).
+  // classification (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §4.3 / §5.1).
   if (!hasAcceptedPlanReaderProvenance(graph)) {
     laneFail(
       'RESULT_BINDING_MISMATCH',
@@ -1052,9 +1064,39 @@ type HistoricalIntegrationOutcome =
   | { readonly kind: 'unprovable'; readonly detail: string };
 
 /**
+ * (S43-A-T02 / PO-S43-A-09..12) The lane's ONLY generation-source seam: the
+ * same read-side currentness owner resolves the current accepted generation from
+ * the validated durable facts PLUS the owner-qualified Evidence-route relations.
+ * The lane never re-implements the source choice (MES priority, Evidence-only
+ * fallback, two-source agreement / conflict) and never re-maps the typed codes:
+ * `AMBIGUOUS_PLAN_ACCEPTANCE` keeps its existing `RESULT_BINDING_MISMATCH`
+ * meaning and every other owner failure stays `RESULT_INVALID`.
+ */
+function resolveCurrentAcceptedPlanSuccession(
+  facts: readonly MesFactEnvelope[],
+  graph: AcceptedPlanTaskGraph,
+  context: string,
+): PlanSuccession {
+  try {
+    return resolvePlanSuccession(facts, {
+      planRef: graph.accepted_plan_ref,
+      planDigest: graph.accepted_plan_digest,
+    });
+  } catch (error) {
+    if (error instanceof EffectiveOutcomeError) {
+      laneFail(
+        error.code === 'AMBIGUOUS_PLAN_ACCEPTANCE' ? 'RESULT_BINDING_MISMATCH' : 'RESULT_INVALID',
+        `${context} effective-outcome resolution failed closed: ${error.message}`,
+      );
+    }
+    throw error;
+  }
+}
+
+/**
  * Resolve, per historical Slice, whether an OLDER-generation durable integration
  * Git fact is provably unaffected by the current accepted Plan revision
- * (Framework Maintenance C3 / contracts.md §2.0).
+ * (Framework Maintenance C3 / .agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse).
  *
  * The classification itself is delegated to the ONE impact owner
  * (`classifySliceProofImpact`) — never a second classifier, a caller
@@ -1084,6 +1126,7 @@ function resolveHistoricalIntegrations(
   gitRoot: string | undefined,
   integratedBasis: { readonly head: string; readonly worktree: string } | undefined,
   historicalCohorts: ReadonlyMap<string, ReadonlySet<string>>,
+  durableFacts: readonly MesFactEnvelope[],
 ): ReadonlyMap<string, HistoricalIntegrationOutcome> {
   const allUnprovable = (detail: string): ReadonlyMap<string, HistoricalIntegrationOutcome> => {
     const result = new Map<string, HistoricalIntegrationOutcome>();
@@ -1130,12 +1173,86 @@ function resolveHistoricalIntegrations(
   ) {
     laneFail('RESULT_BINDING_MISMATCH', 'execution_milestone.replanImpact.candidate.git_basis must equal the ACTUAL current integrated basis (head + worktree)');
   }
+  // (Replan 收敛整改 §6.4) The ONE read-side currentness owner cross-checks the
+  // raw impact input against the durable facts BEFORE classification:
+  //   - `previous` must be the DIRECT predecessor of the current accepted
+  //     generation when the durable plan_acceptance chain resolves (Case H);
+  //   - every caller-submitted accepted outcome must EXACTLY match the
+  //     durable-derived effective outcome (Case G/J — a stale / superseded /
+  //     foreign Result is a typed no-write, never a readiness bypass).
+  // Successor barrier and Stage readiness consume the same owner.
+  let effectivePerTask: ReadonlyMap<string, TaskEffectiveStatus>;
+  // (S43-A-T03) The ONE resolved succession is also the authority for WHICH
+  // older accepted generations may explain a historical cohort (below). It is
+  // resolved by the same currentness owner call — never by a second source.
+  let succession: PlanSuccession;
+  try {
+    succession = resolveCurrentAcceptedPlanSuccession(durableFacts, graph, 'execution_milestone.replanImpact');
+    const previousRef = typeof previous.plan_ref === 'string' ? previous.plan_ref : '';
+    const previousDigest = typeof previous.plan_digest === 'string' ? previous.plan_digest : '';
+    const predecessorError = previousMismatch(succession, { planRef: previousRef, planDigest: previousDigest });
+    if (predecessorError !== undefined) {
+      laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact: ${predecessorError}`);
+    }
+    effectivePerTask = resolveEffectiveOutcomes(
+      durableFacts,
+      { planRef: graph.accepted_plan_ref, planDigest: graph.accepted_plan_digest },
+      succession,
+      { planRef: previousRef, planDigest: previousDigest },
+    ).perTask;
+    const rawOutcomes = (rawImpact as Record<string, unknown>).accepted_outcomes;
+    const acceptedOutcomes = Array.isArray(rawOutcomes) ? (rawOutcomes as readonly AcceptedOutcomeCheckInput[]) : [];
+    const crossCheckError = crossCheckAcceptedOutcomes(acceptedOutcomes, effectivePerTask);
+    if (crossCheckError !== undefined) {
+      laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact: ${crossCheckError}`);
+    }
+  } catch (error) {
+    if (error instanceof EffectiveOutcomeError) {
+      // (review fix 2) A cycle-bearing plan_acceptance graph that cannot be
+      // uniquely resolved is a BINDING/currentness ambiguity (typed
+      // AUTHORITY_GAP fail-closed), distinct from an ordinary invalid fact.
+      laneFail(
+        error.code === 'AMBIGUOUS_PLAN_ACCEPTANCE' ? 'RESULT_BINDING_MISMATCH' : 'RESULT_INVALID',
+        `execution_milestone.replanImpact effective-outcome resolution failed closed: ${error.message}`,
+      );
+    }
+    throw error;
+  }
+
   const previousKey = planBindingKey(
     typeof previous.plan_ref === 'string' ? previous.plan_ref : '',
     typeof previous.plan_digest === 'string' ? previous.plan_digest : '',
   );
+  // (S43-A-T03 / multi-generation cohorts) ONE Stage may legitimately carry
+  // historical integration cohorts bound to DIFFERENT older accepted
+  // generations (Slice A integrated at G7, Slice B re-integrated at G8 while
+  // the current generation is G10). The "who explains this cohort" question is
+  // therefore answered PER cohort, from the exact generation set the ONE
+  // succession owner resolved — never from a single global generation:
+  //   - a cohort is explained when SOME of its exact integration facts binds a
+  //     generation that the succession owner put in the accepted chain AND that
+  //     is strictly OLDER than the current generation (`generations[0]` IS the
+  //     current generation, so the walk starts at index 1);
+  //   - with an unresolvable chain (legacy) the caller's `previous` stays the
+  //     ONLY explainable generation, so the legacy pairwise behaviour is
+  //     unchanged.
+  // Everything else is untouched: `previous` is still required to be the DIRECT
+  // predecessor (validated above by `previousMismatch`), the §2.0 impact
+  // classification still runs between `previous` and `candidate`, and a cohort
+  // that no resolvable older generation explains stays the same typed
+  // fail-closed refusal with the unchanged message. No N-way impact array, no
+  // newest-wins, no array / timestamp / Git-recency tie-break: membership in
+  // the succession chain is the only explainability criterion.
+  const explainableGenerationKeys = new Set<string>();
+  if (succession.currentResolved) {
+    for (const generation of succession.generations.slice(1)) {
+      explainableGenerationKeys.add(planBindingKey(generation.planRef, generation.planDigest));
+    }
+  } else {
+    explainableGenerationKeys.add(previousKey);
+  }
   for (const [sliceId, cohort] of historicalCohorts) {
-    if (!cohort.has(previousKey)) {
+    if (![...cohort].some((key) => explainableGenerationKeys.has(key))) {
       laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact.previous accepted Plan generation does not explain the historical integration Git fact(s) of ${sliceId} (previous.plan_ref / previous.plan_digest must be the generation those facts bind)`);
     }
   }
@@ -1197,7 +1314,7 @@ function resolveHistoricalIntegrations(
 
 /**
  * Evaluate ONE planned Slice against the accepted-Plan obligation
- * classification (contracts.md §4.1.1 / §5.1 / Framework Maintenance C3):
+ * classification (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §5.1 / Framework Maintenance C3):
  *   - implementation-missing (any `IMPLEMENTATION_MISSING` Task) requires the
  *     Slice's real durable integration Git fact;
  *   - a pure `EXISTING_SEAM` Slice (every Task `EXISTING_SEAM`) never requires
@@ -1275,7 +1392,7 @@ function evaluatePlannedSliceReady(
 }
 
 /**
- * Stage execution milestone guard (contracts.md §5.1 `EXECUTION_READY_FOR_REVIEW`).
+ * Stage execution milestone guard (.agents/contracts/framework/execution.md#/entities/stage-readiness `EXECUTION_READY_FOR_REVIEW`).
  *
  * A planned Slice is ready when its accepted-Plan obligation is complete in the
  * current integrated code reality:
@@ -1372,9 +1489,26 @@ function evaluateExecutionReady(value: unknown): boolean {
   //    current-generation fact and legitimate older historical facts may coexist
   //    in any array order, so the index is a SET of exact (ref, digest) tuples —
   //    never a last-write / newest-wins overwrite.
+  //
+  //    (S43-A-T01 / PO-S43-A-01..03, -07) The input SHAPE is unchanged and every
+  //    genuine durable fact still goes through the COMPLETE envelope validation.
+  //    Only the Planning relations the Evidence owner reconstructed from the exact
+  //    Git-backed read (`resolveEvidenceBindingViews`) are admitted read-only
+  //    through the owner's own source qualification: they never become durable
+  //    facts and never prove Task / Result / Work / Integration / seam. A sparse
+  //    projection, clone, JSON round-trip or caller re-declaration of the same
+  //    bytes carries no qualification, so it falls into the durable path below and
+  //    is typed-rejected (never a silently ignored fact, never a waiver).
   const integrationCohort = new Map<string, Set<string>>();
+  const durableFacts: MesFactEnvelope[] = [];
+  const planningRelations: MesFactEnvelope[] = [];
   for (const [index, raw] of facts.entries()) {
     if (!isObject(raw)) laneFail('RESULT_INVALID', `execution_milestone.durableFacts[${index}] must be an object`);
+    if (isOwnerDerivedPlanningRelationView(raw)) {
+      // Owner-qualified: kept as a read-only relation carrier only.
+      planningRelations.push(raw as unknown as MesFactEnvelope);
+      continue;
+    }
     let fact: MesFactEnvelope;
     try {
       fact = validateMesFactEnvelope(raw);
@@ -1382,6 +1516,7 @@ function evaluateExecutionReady(value: unknown): boolean {
       const detail = error instanceof Error ? error.message : String(error);
       laneFail('RESULT_INVALID', `execution_milestone durable fact validation failed: ${detail}`);
     }
+    durableFacts.push(fact);
     if (fact.fact_kind !== 'git' || fact.git_subkind !== 'integration') continue;
     const scope = ensureSliceScope(fact, 'integration Git fact');
     if (fact.scope?.task_id !== undefined) laneFail('RESULT_INVALID', 'integration Git fact must be Slice-scoped, not Task-scoped');
@@ -1395,6 +1530,23 @@ function evaluateExecutionReady(value: unknown): boolean {
     const cohort = integrationCohort.get(scope.sliceId) ?? new Set<string>();
     cohort.add(planBindingKey(ref, digest));
     integrationCohort.set(scope.sliceId, cohort);
+  }
+  /**
+   * What the downstream seam / currentness owners consume: the validated durable
+   * facts PLUS the owner-qualified Planning relations. The Planning relations are
+   * read-only relation carriers for the EXISTING succession / support owner — they
+   * add no proof of their own.
+   */
+  const relationFacts: readonly MesFactEnvelope[] = [...durableFacts, ...planningRelations];
+  // (S43-A-T02 / PO-S43-A-11) The ORDINARY readiness path consumes the SAME
+  // currentness owner as the historical impact path, so a MES / Evidence source
+  // conflict, a stale MES current binding or a present-but-unsupportable MES
+  // chain is never skipped just because the Slice already carries a
+  // current-generation Integration fact. Without a supplied graph — and for every
+  // fact set that carries no resolvable relation — the untouched legacy fallback
+  // applies (the owner decides that, not the lane).
+  if (graph !== undefined) {
+    resolveCurrentAcceptedPlanSuccession(relationFacts, graph, 'execution_milestone');
   }
 
   // 3) Current-generation integration (order-independent): a Slice counts as
@@ -1424,14 +1576,14 @@ function evaluateExecutionReady(value: unknown): boolean {
   //     binding. No facts supplied → the per-Slice historical PLAN_GAP applies.
   const historicalResolution =
     graph !== undefined && historicalCohorts.size > 0 && input.replanImpact !== undefined
-      ? resolveHistoricalIntegrations(input.replanImpact, graph, stageId, gitRoot, integratedBasis, historicalCohorts)
+      ? resolveHistoricalIntegrations(input.replanImpact, graph, stageId, gitRoot, integratedBasis, historicalCohorts, relationFacts)
       : undefined;
 
   // 4) Per-Slice readiness (pure / mixed / implementation classification).
   return planned.every((sliceId) => evaluatePlannedSliceReady(
     sliceId,
     graph,
-    facts,
+    relationFacts,
     gitRoot,
     integratedBasis,
     integrated,

@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — mechanical catalog family: Finding disposition
- * (R3-C / G6, ADR-026 / E2E-33 / STATIC-41, tech-spec/contracts.md §2.2.3,
- * architecture #/entities/mes-operational-transaction-boundary).
+ * (R3-C / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/finding-disposition-contract,
+ * .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
  *
  * Brain-owned arbitration of a verifier finding. ONE high-level semantic
  * event `finding.disposition` makes the Runtime:
@@ -34,7 +34,8 @@
  * accepted binding / scope / Git basis inherited from the finding.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
+import { isCycleClosed } from './cycle';
 import { materializeFail } from './materialization-error';
 import {
   buildFindingDisposition,
@@ -47,26 +48,11 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
+import { MES_LANE_WORK_ID_RE } from '../execute/constants';
 
 /** The one Finding-disposition event kind. */
 export const FINDING_DISPOSITION_EVENT_KIND = 'finding.disposition';
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-/** Deterministic opaque identity of one semantic disposition source. */
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
 
 /**
  * The ONE mechanical Finding-disposition family handler.
@@ -113,6 +99,66 @@ export const findingDispositionHandler: MesSemanticEventHandler = (
   }
   const sourceFinding = findings[0];
 
+  // (S32-B-T01 / E2E-59) Production-entry unique Work source: a slice-scoped
+  // disposition inherits its finding's real Work identity, so that identity
+  // must be a canonical lane Work — a `mes:fact:work:` wrong-prefix identity
+  // is never a legal current Work source, and the work_id must exact-resolve
+  // to exactly ONE durable Work fact in the current relation. Stage-only
+  // findings keep their historical compatibility (no lane Work to resolve).
+  const sourceScope = sourceFinding.scope as Record<string, unknown> | undefined;
+  if (typeof sourceScope?.slice_id === 'string' && sourceScope.slice_id.length > 0) {
+    const findingWorkId = sourceFinding.work_id;
+    if (typeof findingWorkId !== 'string' || !findingWorkId.startsWith('mes:work:')) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} source finding work_id ${JSON.stringify(findingWorkId)} is not a canonical mes:work: lane Work source (a mes:fact:work: wrong-prefix identity is never a legal current Work source) — no-write`,
+        eventKind,
+      );
+    }
+    // (S32-B-T01 bounded repair) Canonical lane Work identity scope binding: a
+    // canonical mes:work: identity embeds its own (stage, slice) lane — a
+    // foreign identity (another Stage or another Slice) is never this slice's
+    // real lane Work even when it is unique.
+    const embeddedLane = MES_LANE_WORK_ID_RE.exec(findingWorkId as string);
+    if (
+      embeddedLane !== null &&
+      (embeddedLane[1] !== sourceScope.stage_id || embeddedLane[2] !== sourceScope.slice_id)
+    ) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} source finding work_id ${JSON.stringify(findingWorkId)} is a foreign lane Work identity (embedded ${JSON.stringify(embeddedLane[1])}/${JSON.stringify(embeddedLane[2])}, finding scope ${JSON.stringify(sourceScope.stage_id)}/${JSON.stringify(sourceScope.slice_id)}) — no-write`,
+        eventKind,
+      );
+    }
+    const workFacts = context.current.filter((fact) => fact.fact_kind === 'work' && fact.work_id === findingWorkId);
+    if (workFacts.length === 0) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} source finding work_id ${JSON.stringify(findingWorkId)} resolves to no durable Work fact in the current relation — no-write`,
+        eventKind,
+      );
+    }
+    if (workFacts.length > 1) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} source finding work_id ${JSON.stringify(findingWorkId)} is ambiguous (${workFacts.length} durable Work facts) — no-write`,
+        eventKind,
+      );
+    }
+    // (S32-B-T01 bounded repair) The resolved Work fact must itself be bound
+    // to the source finding's own (stage, slice) scope — a Work fact bound to
+    // another lane is foreign even when its identity string is unique.
+    const workFact = workFacts[0];
+    const workScope = workFact.scope as Record<string, unknown> | undefined;
+    if (workScope?.stage_id !== sourceScope.stage_id || workScope?.slice_id !== sourceScope.slice_id) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} source finding work_id ${JSON.stringify(findingWorkId)} exact-resolves to a Work fact bound to another scope (${JSON.stringify(workScope?.stage_id)}/${JSON.stringify(workScope?.slice_id)} instead of ${JSON.stringify(sourceScope.stage_id)}/${JSON.stringify(sourceScope.slice_id)}) — no-write`,
+        eventKind,
+      );
+    }
+  }
+
   // Deterministic, replay-stable durable disposition identity.
   const identity = sourceIdentityDigest([
     findingRef,
@@ -149,6 +195,43 @@ export const findingDispositionHandler: MesSemanticEventHandler = (
     materializeFail('invalid-field', `semantic event ${eventKind} disposition decision is invalid: ${detail} — no-write`, eventKind);
   }
 
+  // (S42-A-T02 / PO-S42-A-08) Closed-cycle HUMAN_REQUIRED creation gate.
+  //
+  // A legally CLOSED cycle is a finished history: its terminal is backed by the
+  // same-generation accepted-stage supports of its own Plan, so a NEW
+  // USER_DECISION_REQUIRED condition born on it would be a condition no legal
+  // resolution can ever satisfy (any fresh REPLAN generation would destroy the
+  // terminal's own support) — i.e. an unrepairable state created after the fact.
+  // The gate therefore refuses the CREATION of such a condition at its real
+  // birth point (this handler), before any fact is derived into the resulting
+  // set, so there is no write-then-ignore and the closed cycle is never re-opened.
+  //
+  // Scope of the gate is deliberately minimal:
+  //   - ONLY a newly derived ACCEPTED / USER_DECISION_REQUIRED disposition;
+  //     every other route keeps its unchanged behavior (and its own owners);
+  //   - an already-durable BYTE-IDENTICAL disposition of the same identity is an
+  //     exact replay, not a creation, so replay stays idempotent;
+  //   - closedness is asked of the single owner `isCycleClosed` over the folded
+  //     context (durable ∪ evidence views ∪ bounded closure carriers assembled by
+  //     `assembleCycleClosureContext`), never from a local boolean, threshold or
+  //     second resolver, and NEVER from the open-condition set (folding
+  //     HUMAN_REQUIRED into the closure rule would turn "file one more condition"
+  //     into a way to re-open a cycle).
+  if (dispositionFact.finding_disposition === 'ACCEPTED' && dispositionFact.accepted_route_code === 'USER_DECISION_REQUIRED') {
+    const cycle = dispositionFact.plan_binding?.delivery_cycle_id;
+    if (typeof cycle === 'string' && cycle.length > 0 && isCycleClosed(context.current, cycle)) {
+      const durable = context.current.find((fact) => fact.fact_id === dispositionFact.fact_id);
+      const isExactReplay = durable !== undefined && canonicalStringify(durable) === canonicalStringify(dispositionFact);
+      if (!isExactReplay) {
+        materializeFail(
+          'binding-mismatch',
+          `semantic event ${eventKind} refuses to CREATE a HUMAN_REQUIRED (USER_DECISION_REQUIRED) condition on the CLOSED cycle ${JSON.stringify(cycle)} — the cycle is closed by a legal matching terminal and a new condition there is unrepairable (any fresh REPLAN generation would invalidate that terminal's own accepted-stage support); a closed cycle is never re-opened by a new condition, and only a legal same-origin RESUME of an ALREADY existing condition, or a byte-identical exact replay, is admissible — no-write`,
+          eventKind,
+        );
+      }
+    }
+  }
+
   return { facts: [dispositionFact] };
 };
 
@@ -162,6 +245,7 @@ export const FINDING_DISPOSITION_ENTRY: MesSemanticEventCatalogEntry = {
   runtime_derived_fields: [
     'disposition_ref',
     'fact_id',
+    'work_id',
     'claimed_route_code',
     'finding',
     'source_finding',
@@ -193,5 +277,6 @@ export const FINDING_DISPOSITION_ENTRY: MesSemanticEventCatalogEntry = {
     'claimed_route_code carried verbatim from the durable source finding (evidence, never editable)',
     'accepted binding / scope / Git basis / authority_refs inherited from the source finding',
     'VERIFIER_OVERREACH closure (accepted_route_code null + resume_target verifier-lane) via buildFindingDisposition',
+    "work_id (S32-B-T01 / E2E-59): a slice-scoped disposition inherits the durable source finding's real Work identity verbatim; the production entry requires a canonical mes:work: identity exact-resolving to ONE durable Work fact in the current relation (a mes:fact:work: wrong-prefix source, a missing or a duplicate Work are typed no-writes); stage-only findings keep their historical unbound compatibility",
   ],
 };

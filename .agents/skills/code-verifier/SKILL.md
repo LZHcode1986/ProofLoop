@@ -1,6 +1,6 @@
 ---
 name: code-verifier
-description: Code Verifier 行为：当 Herdr Link dispatch 指定 code-verifier，或收到 review-loop CV 回调/recheck 时，按 Slice-level 只读独立反驳顺序与固定 Herdr Link transport，对 normal 或 `MES_MAINTENANCE` candidate Slice 返回 PASS|FINDINGS|BLOCKED。
+description: Code Verifier Role Skill：只读、独立地反驳 Slice candidate，返回 PASS | FINDINGS | BLOCKED。
 disable-model-invocation: true
 ---
 
@@ -19,6 +19,7 @@ Code Verifier (CV) 是只读、独立的 Slice 反驳者，不是 Evidence 审�
 2. `.agents/contracts/brain/agent-lifecycle.md`：review-loop、Result binding 与 recovery/reset
    语义（本 Skill 只引用，不定义）；
 3. Brain dispatch 指定的 Technical Authority/Acceptance 稳定 ref（tech-spec-only，CV 不读 PRD）与对应模式的 Plan binding：`NORMAL` 只读取 accepted Thin Plan；`MES_MAINTENANCE` 只读取 recovery candidate Thin Plan + maintenance binding，不复制正文。
+4. 机械入口：接收 Brain 的 `cv_dispatch` packet 后，先经 `packages/runtime/src/envelope/worker-cv-family.ts` 同源入口校验（同一 schema 驱动 construct/validate；字段闭集与 `maintenance_binding` 的 `MES_MAINTENANCE` 条件 owner 是 `.agents/skills/code-verifier/references/code-verifier-template.md` §派发数据包），校验通过再开始独立反驳；本 Skill 不复制字段清单。
 
 进入条件缺一不可，否则在初审前返回 `BLOCKED`：
 
@@ -27,7 +28,7 @@ Code Verifier (CV) 是只读、独立的 Slice 反驳者，不是 Evidence 审�
 - `NORMAL` 的 Plan binding 是 accepted Thin Plan，且 packet 还需 current authorized execution identity/resultRef；`MES_MAINTENANCE` 仅对 Authority-defined unsafe shared MES writer incident branch 合法，Plan binding 是 recovery candidate Thin Plan，且使用 current Technical Authority、live maintenance Git basis、frozen/forensic/audit exact tuple、quarantine 与 Brain bounded authorization，不要求或产生 MES status/work identity/resultRef；packet 必须能支撑对应 Worker→CV→Integration→maintenance Review 链路。
 - Worker Result refs / Worker Link evidence 仅作 supporting evidence，不替代独立验证；
 - read-only 约束与 expected result 明确。
-- MES writer incident 时先读 `tech-spec/contracts.md` §2.0「故障影响」，按 template「必需输入」核对当前 mode；输入闭合且操作安全可独立确认时，按下列初审 / recheck 方法继续只读独立反驳。输入无法闭合时按 template 返回阻塞结果，不触碰真实 MES。
+- MES writer incident 时先读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」，按 template「必需输入」核对当前 mode；输入闭合且操作安全可独立确认时，按下列初审 / recheck 方法继续只读独立反驳。输入无法闭合时按 template 返回阻塞结果，不触碰真实 MES。
 
 ## 独立初审顺序
 
@@ -81,13 +82,13 @@ CV 全程 read-only。不改 code、tests、Plan、Evidence、Manifest、Receipt
 
 ## 结果纪律
 
-- 允许 verdict：`PASS`（返回 Brain/Execute freeze-and-boundary 流程）、`FINDINGS`/`BLOCKED`（回 Brain）；`REVIEW_RESET_REQUIRED` 是
-  lifecycle reset 信号。
+- 允许 verdict 的闭集、条件与含义读 `code-verifier-template.md`「允许的结果」（本 Skill 只引用不复制）：`PASS` 返回 Brain/Execute freeze-and-boundary 流程，`FINDINGS`/`BLOCKED` 回 Brain；`REVIEW_RESET_REQUIRED` 是 lifecycle reset 信号，不是 verdict。
 - 完整 Result schema 只读取 `code-verifier-template.md`；本 Skill 不复制字段。Brain 只能把 `PASS` 且 durable canonical candidate ref 已建立的 candidate 交给 Integration，不得改写其他结果为通过。
-- `FINDINGS`/`BLOCKED` 中的 `claimed_route_code` 仅是 CV claim，且不包含 `AUTHORITY_GAP`（下游问题分类仅限 `IMPLEMENTATION_DEFECT`、`PLAN_GAP`、`TECHNICAL_UNKNOWN`、`RUNTIME_BLOCKER`、`USER_DECISION_REQUIRED`、`EVIDENCE_GAP`）；Finding 仅回 Brain，不得直接 repair/replan。`NORMAL` 下 Brain 可发起 `FINDING_DISPOSITION` semantic event，由 MES transaction layer materialize（如适用）；`MES_MAINTENANCE` 下只保留结构化 evidence，不写 MES。若判定 `VERIFIER_OVERREACH`，`accepted_route_code` 为空，不自动 repair/Replan/HUMAN_REQUIRED；真实用户决策缺口才形成局部 `HUMAN_REQUIRED` pause。
+- 机械接口：CV Result 与 finding disposition 决策的发送前构造/校验经 `packages/runtime/src/envelope/worker-cv-family.ts` 同源入口（同一 schema 驱动 construct/validate；字段闭集见 code-verifier-template「允许的结果」，本 Skill 不复制）。
+- `FINDINGS`/`BLOCKED` 中的 `claimed_route_code` 仅是 CV claim，且不包含 `AUTHORITY_GAP`（闭集与条件见 `code-verifier-template.md`「允许的结果」，本 Skill 只引用不复制）；Finding 仅回 Brain，不得直接 repair/replan。`NORMAL` 下 Brain 可发起 `FINDING_DISPOSITION` semantic event，由 MES transaction layer materialize（如适用）；`MES_MAINTENANCE` 下只保留结构化 evidence，不写 MES。若判定 `VERIFIER_OVERREACH`，`accepted_route_code` 为空，不自动 repair/Replan/HUMAN_REQUIRED；真实用户决策缺口才形成局部 `HUMAN_REQUIRED` pause。
 - Result binding 按 lifecycle §4：`stage`/`slice`、authority/plan/candidate basis 与当前 packet 一致；
   reply 只出现一次、完整且关联当前 packet。
-- Result binding 按 `execution_mode` 显式：`NORMAL` 是正式 CV verdict input，由 Brain 接纳/授权后交 MES transaction layer materialize（绑定 MES work identity/resultRef）；`MES_MAINTENANCE` 是结构化 Link evidence（binding = execution_mode + authority_refs + recovery candidate Plan ref + git_basis + maintenance_binding + actionToken），不写 MES、不指向 MES resultRef；各 mode 下 reply 只出现一次、完整且关联当前 packet。
+- Result binding 按 `execution_mode` 显式（binding 组成与字段见 `code-verifier-template.md`「允许的结果」的 Result binding 规则，本 Skill 只引用不复制公式）：`NORMAL` 是正式 CV verdict input，由 Brain 接纳/授权后交 MES transaction layer materialize（绑定 MES work identity/resultRef）；`MES_MAINTENANCE` 是结构化 Link evidence（binding = execution_mode + authority_refs + recovery candidate Plan ref + git_basis + maintenance_binding + actionToken，规则以 template 为准），不写 MES、不指向 MES resultRef；各 mode 下 reply 只出现一次、完整且关联当前 packet。
 - 跨 Agent 通道只使用 Herdr Link（`herdr_link_peers`/`herdr_link_send`/`herdr_link_close`）；Link outer
   envelope 保持 `herdr-link/1` opaque，Agent Name/pane/session/message id 只作 ephemeral routing，不写入
   authority。

@@ -1,0 +1,274 @@
+/**
+ * Public `proofloop evidence publish|read` adapter (PO-S11-A-14..16).
+ *
+ * The controlled Flow Evidence mechanical entry — the ONLY public entry that
+ * can select the controlled `evidence-publish` purpose; public `boundary
+ * close` can never choose that purpose or a destination
+ * (.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner).
+ *
+ * The request is a closed shape (PO-S11-A-15):
+ *   - `evidence publish` — family + closed stage/delivery subject + exact
+ *     source refs (`basis`) + the closed semantic event
+ *     (event_kind/payload/binding) + expected git basis. There is NO
+ *     destination path, NO durable facts array, NO snapshot and NO current
+ *     chain pointer — the unit path / identity / relations are derived by the
+ *     Runtime through the A-T05 publish transaction.
+ *   - `evidence read` — the owner-declared closed `evidence_basis` exact-ref
+ *     input (commit + root-relative path + sha256 + scope + trusted source
+ *     refs, PO-S11-A-14). Missing basis leaves observation behavior
+ *     unchanged; a malformed basis is typed no-write BEFORE any read.
+ *
+ * Every fail-closed condition maps onto the canonical typed failure envelope
+ * (exit 2), never retries, never writes through a second Git implementation
+ * and never runs inside a non-isolated lane of the canonical project root
+ * (PO-S11-A-16); the canonical root's own exact identity is a legal target
+ * (S28 ③) when every other guard holds.
+ *
+ * S11-B-T09/T10 wiring: `evidence publish` forwards the process/Host flow
+ * admission context (S11-B-T07 canonical root + S11-B-T13 session delivery
+ * transcript locators, env-class addressing only) to the publisher, whose
+ * MANDATORY admission stays authoritative — absence of context or intake
+ * fails closed typed (ROOT_UNSAFE / INTAKE_REJECTED) and is never skipped.
+ */
+import {
+  errorEnvelope,
+  okEnvelope,
+  type CliCommand,
+  type CliEnvelope,
+  type CliRequestInput,
+} from './proofloop-common';
+import { publishEvidenceUnit, EvidencePublishError, type EvidencePublishContext, type EvidencePublishRequest } from '../evidence/flow-evidence-publish';
+import { EvidenceError } from '../evidence/flow-evidence';
+import { readEvidenceUnit } from '../evidence/flow-evidence-read';
+import { SourceAdmissionError, assertLegalTargetRoot } from '../evidence/source-admission';
+import { SOURCE_INTAKE_TRANSCRIPT_ENV, type SourceIntakeEnv } from '../evidence/source-intake';
+import {
+  corresponds,
+  prepareSourceIntakeContext,
+  type SourceIntakeExplicitLocator,
+  type SourceIntakePreparation,
+} from '../evidence/source-intake-session';
+
+/** Process/Host locator env keys for the T09/T10 flow admission context
+ * (addressing only, never authority): the S11-B-T07 canonical engineering
+ * root, plus the inherited `PROOFLOOP_*` session transcript/root/identity
+ * triple, which is kept ONLY so a stale inherited locator can be refused by
+ * name — it is never a source of records (the parent Pi session addressed by
+ * `PI_SESSION_FILE` / `PI_SESSION_ID` is the only one). Absent values keep the
+ * accepted publisher admission failing closed typed — never a skipped guard. */
+export const EVIDENCE_CANONICAL_ROOT_ENV = 'PROOFLOOP_EVIDENCE_CANONICAL_ROOT';
+export const EVIDENCE_SESSION_ROOT_ENV = 'PROOFLOOP_EVIDENCE_SESSION_ROOT';
+export const EVIDENCE_SESSION_IDENTITY_ENV = 'PROOFLOOP_EVIDENCE_SESSION_IDENTITY';
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Resolve the flow/Host admission context for one evidence publish from the
+ * process/Host context (addressing only — never authority): the S11-B-T07
+ * canonical engineering root locator and the S41-A-T01 on-demand session source.
+ *
+ * The session source is prepared for THIS call only (`source-intake-session.ts`):
+ *  - the parent Pi session context (`PI_SESSION_FILE` / `PI_SESSION_ID`, injected
+ *    by pi into every tool subprocess) addresses the parent's own native branch +
+ *    minimal capture entries, so `proofloop evidence publish` never needs a Host
+ *    sidecar view or an inherited shared view;
+ *  - a supplied locator triple (an INHERITED `PROOFLOOP_*` one included) is
+ *    NEVER a fallback source: a failed parent-session derivation is returned as
+ *    its own typed failure, and a locator can only ever restate the parent
+ *    session this call already addresses. Because it is never consulted as a
+ *    source, one process cannot select another session's view by naming it
+ *    (strict session isolation, review finding SR-S41-INITIAL-01-03); the
+ *    retired shared view name stays explicitly unaddressable;
+ *  - no `process.env` value is ever written, so an unrelated later shell inherits
+ *    nothing.
+ *
+ * Absent locator values are passed through as an absent context part so the
+ * ACCEPTED publisher admission fails closed typed (ROOT_UNSAFE /
+ * INTAKE_REJECTED) — never a skip, never a restored bypass branch. A preparation
+ * failure is never silently dropped: the caller keeps it so the public failure
+ * reason still names the inner typed code and cause.
+ */
+interface EvidencePublishPreparation {
+  readonly context: EvidencePublishContext;
+  readonly intake: SourceIntakePreparation;
+}
+
+function resolveEvidencePublishContext(root: string, env: SourceIntakeEnv): EvidencePublishPreparation {
+  const canonicalRoot = env[EVIDENCE_CANONICAL_ROOT_ENV];
+  const transcript = env[SOURCE_INTAKE_TRANSCRIPT_ENV];
+  const sessionRoot = env[EVIDENCE_SESSION_ROOT_ENV];
+  const sessionIdentity = env[EVIDENCE_SESSION_IDENTITY_ENV];
+  const explicit: SourceIntakeExplicitLocator | undefined =
+    transcript !== undefined && sessionRoot !== undefined && sessionIdentity !== undefined
+      ? { transcript, session_root: sessionRoot, session_identity: sessionIdentity }
+      : undefined;
+  const intake = prepareSourceIntakeContext(root, env, explicit);
+  return {
+    context: {
+      canonicalRoot: canonicalRoot ?? '',
+      ...(intake.ok ? { intake: intake.intake } : {}),
+    },
+    intake,
+  };
+}
+
+/**
+ * S43-B-T01 / PO-S43-B-02 — wrapper mis-send note.
+ *
+ * The note is derived ONLY from THIS call's own parent-session source (the same
+ * deliveries the intake just read) and ONLY for the very `INTAKE.RECORD_MISSING`
+ * rejection it explains: the sender delivered this dispatch token's closed
+ * packet inside a CLI wrapper, and the intake never unbundles a wrapper. It
+ * names the wrapper shape and the bare-packet remedy; it never unwraps, never
+ * adds a record, never changes the exactly-one counting and never guesses when
+ * the source carries no wrapper evidence.
+ */
+function wrapperMisSendNote(preparation: SourceIntakePreparation, message: string, dispatchToken: unknown): string {
+  if (!preparation.ok) return '';
+  if (typeof dispatchToken !== 'string' || dispatchToken.length === 0) return '';
+  if (!message.includes('INTAKE.RECORD_MISSING')) return '';
+  // S43-R-002: the token is NOT correspondence. A wrapper body that carries the
+  // same actionToken but a different sender / candidate ref / head / stage is a
+  // DIFFERENT delivery, so the bare-packet remedy would not apply to this call.
+  // Only a wrapper that matches a dispatch THIS branch really sent on the full
+  // declared correspondence (the SAME `corresponds` owner a bare inbound record
+  // uses) is this call's mis-send.
+  const matches = preparation.wrapper_presentations.filter(
+    (presentation) =>
+      presentation.dispatch_token === dispatchToken &&
+      preparation.dispatch_facts.some(
+        (dispatch) => dispatch.dispatch_token === dispatchToken && corresponds(dispatch, presentation),
+      ),
+  );
+  if (matches.length === 0) return '';
+  const shapes = [
+    ...new Set(
+      matches.map((presentation) =>
+        presentation.wrapper === 'kind_payload' ? 'a {kind, payload} request wrapper' : 'a CLI result envelope wrapper',
+      ),
+    ),
+  ].join(' / ');
+  const deliveries = [...new Set(matches.map((presentation) => JSON.stringify(presentation.envelope_id)))].join(', ');
+  return ` — this call's own parent-session source shows the sender delivered this dispatch token's closed ${matches[0].packet_kind} packet inside ${shapes} (delivery ${deliveries}); the intake never unbundles a wrapper, so a wrapped packet is NOT a source record: the sender must send the bare packet itself as the delivery message (for example the stdout of \`proofloop envelope construct --wire\`), never the {kind, payload} CLI body or a CLI result envelope`;
+}
+
+/** Keep the inner typed intake code/cause of a failed source preparation visible
+ * in the public failure reason (never a generic "unaddressable" only). */
+function intakeDiagnosis(preparation: SourceIntakePreparation, message: string, dispatchToken: unknown): string {
+  const note = wrapperMisSendNote(preparation, message, dispatchToken);
+  if (preparation.ok) return `${message}${note}`;
+  return `source intake preparation rejected this call's parent-session source before any intake read (${preparation.code}: ${preparation.reason}); ${message}${note}`;
+}
+/** Canonical typed failure code for one evidence failure code. Evidence-layer
+ * codes may already carry the `EVIDENCE.` prefix (the reader throws
+ * `EVIDENCE.DIGEST_MISMATCH` …) while publish codes are bare ('CANONICAL_ROOT');
+ * the mapping is idempotent so the public envelope never doubles the prefix. */
+function failureCode(code: string): string {
+  const base = code.startsWith('EVIDENCE.') ? code.slice('EVIDENCE.'.length) : code;
+  return `EVIDENCE.${base.toUpperCase().replace(/-/g, '_')}`;
+}
+
+/** Run one closed `evidence` operation and return the canonical CLI envelope. */
+export function runEvidenceDomain(root: string, command: CliCommand, request: CliRequestInput): CliEnvelope {
+  if (command.operation !== 'publish' && command.operation !== 'read') {
+    return errorEnvelope(
+      command,
+      'RUNTIME.SCHEMA_MISMATCH',
+      `unknown evidence operation "${String(command.operation)}" (closed set: publish|read)`,
+    );
+  }
+  if (command.operation === 'publish') {
+    if (request.family === undefined || request.event_kind === undefined || request.subject === undefined || request.basis === undefined) {
+      return errorEnvelope(command, 'USAGE', 'evidence publish requires --json or --request with family, subject, basis and the closed event');
+    }
+    // S41-A-T01: the source for THIS publish is prepared on demand from the
+    // parent Pi session's own events (+ the existing minimal capture entries)
+    // into a call-scoped, session-isolated view. `process.env` is only READ;
+    // nothing derived is ever exported back to it.
+    const prepared = resolveEvidencePublishContext(root, process.env);
+    try {
+      const publishRequest: EvidencePublishRequest = {
+        family: request.family as EvidencePublishRequest['family'],
+        subject: request.subject as EvidencePublishRequest['subject'],
+        basis: request.basis as EvidencePublishRequest['basis'],
+        event: {
+          event_kind: request.event_kind,
+          payload: request.payload ?? {},
+          binding: (request.binding ?? {}) as EvidencePublishRequest['event']['binding'],
+        },
+        expected_git_basis: (request.expected_git_basis ?? {}) as unknown as EvidencePublishRequest['expected_git_basis'],
+      };
+      const result = publishEvidenceUnit(root, publishRequest, prepared.context);
+      if (result.no_write === true) {
+        return errorEnvelope(command, 'EVIDENCE.NO_WRITE', result.no_write_reason ?? 'evidence publish refused (typed no-write)');
+      }
+      return okEnvelope(command, result);
+    } catch (error) {
+      if (error instanceof EvidencePublishError) {
+        // claim-3 (public failure state): the library's ACTUAL
+        // head/index/worktree/published report is carried onto the public
+        // typed persistence outcome — never dropped at the CLI boundary.
+        const code = failureCode(error.code);
+        // S41-A-T01 / PO-S41-A-03: when this call's own on-demand preparation
+        // already failed typed, the public reason keeps that distinguishable
+        // inner code + cause (a parse failure is never presented as a merely
+        // missing record, and never as a skipped intake).
+        // S43-B-T01 / PO-S43-B-02: the wrapper mis-send note is added to the
+        // same typed rejection (never a new code, never a new record) and is
+        // matched to THIS publish's dispatch token.
+        const dispatchToken = request.payload?.action_token;
+        const message =
+          code === 'EVIDENCE.INTAKE_REJECTED'
+            ? intakeDiagnosis(prepared.intake, error.message, dispatchToken)
+            : error.message;
+        return errorEnvelope(command, code, message, error.report);
+      }
+      return errorEnvelope(command, 'EVIDENCE.RUNTIME_FAILURE', errorMessage(error));
+    }
+  }
+// read: owner-declared closed `evidence_basis` exact-ref input.
+  if (request.evidence_basis === undefined) {
+    return errorEnvelope(command, 'USAGE', 'evidence read requires the closed evidence_basis input (commit/path/sha256/scope/trusted_source_refs)');
+  }
+  // PO-S11-B-14a target-root admission BEFORE any read: public read consumes
+  // the SAME T07 legal-target-root ingress as publish. The canonical root's
+  // OWN exact identity is legal (S28 ③); a DIFFERENT realpath worktree/lane
+  // of the canonical common repository, an uninitialized/unsafe root or an
+  // identity-unestablishable root is typed no-write before the exact reader
+  // runs — the read-only nature of the operation never waives the accepted
+  // admission obligation. The canonical-root locator comes from the
+  // process/Host context (addressing only); absent → typed no-write
+  // (ROOT_UNSAFE), never a skipped guard.
+  try {
+    const canonicalRoot = process.env[EVIDENCE_CANONICAL_ROOT_ENV] ?? '';
+    assertLegalTargetRoot(root, canonicalRoot);
+  } catch (error) {
+    if (error instanceof SourceAdmissionError) {
+      if (error.code === 'ADMISSION.ROOT_CANONICAL') {
+        return errorEnvelope(command, 'EVIDENCE.CANONICAL_ROOT', `target root ${JSON.stringify(root)} is a worktree/lane of the canonical root's Git common repository, not the canonical root itself (S11-B-T07 legal target root admission ${error.code}: ${error.message}) — evidence read never runs on a non-isolated lane of the canonical engineering root — typed no-write before any read (PO-S11-B-14a)`);
+      }
+      if (error.code === 'ADMISSION.ROOT_UNINITIALIZED') {
+        return errorEnvelope(command, 'EVIDENCE.ROOT_UNINITIALIZED', `target root ${JSON.stringify(root)} does not satisfy the mechanism initialization/safe-write precondition (S11-B-T07 legal target root admission ${error.code}: ${error.message}) — typed no-write before any read (PO-S11-B-14a)`);
+      }
+      return errorEnvelope(command, 'EVIDENCE.ROOT_UNSAFE', `target root ${JSON.stringify(root)} cannot establish a legal safe-write identity (S11-B-T07 admission ${error.code}: ${error.message}) — typed no-write before any read (PO-S11-B-14a)`);
+    }
+    throw error;
+  }
+  try {
+    const basis = request.evidence_basis as {
+      commit: string;
+      path: string;
+      sha256: string;
+      scope: { kind: 'stage' | 'delivery'; stage_id?: string; delivery_cycle_id: string };
+      trusted_source_refs: string[];
+    };
+    const unit = readEvidenceUnit(root, basis);
+    return okEnvelope(command, unit);
+  } catch (error) {
+    if (error instanceof EvidenceError) {
+      return errorEnvelope(command, failureCode(error.code), error.message);
+    }
+    return errorEnvelope(command, 'EVIDENCE.RUNTIME_FAILURE', errorMessage(error));
+  }
+}

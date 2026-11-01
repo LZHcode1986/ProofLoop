@@ -18,7 +18,7 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
 
 ## Entry conditions
 
-- Brain 以 `worker` Role Skill 启动 Slice lane：`NORMAL` 要求 accepted Plan、current authorized execution/worktree identity 与 binding 有效（判据读 `tech-spec/contracts.md` §2.0「当前授权与历史成果分离」）；MES writer incident 的操作限制先读本 Skill「Forbidden actions」；`MES_MAINTENANCE` 仅在 current Authority-defined recovery branch、physical quarantine、exact frozen/forensic/audit tuple、recovery candidate + fresh SPV `PLAN_READY` 与本次 Brain bounded authorization 均可重读时合法。两种 mode 都使用 Slice Work Packet + 首个 dependency-ready Task 的 JIT Read Set；lane 启动后每个 Step 的 current Task 由 Brain 按 Execute Flow Contract 选择并投影给同一 Worker（或 bounded Repair Work Packet）。
+- Brain 以 `worker` Role Skill 启动 Slice lane：`NORMAL` 要求 accepted Plan、current authorized execution/worktree identity 与 binding 有效（判据读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「当前授权与历史成果分离」）；MES writer incident 的操作限制先读本 Skill「Forbidden actions」；`MES_MAINTENANCE` 仅在 current Authority-defined recovery branch、physical quarantine、exact frozen/forensic/audit tuple、recovery candidate + fresh SPV `PLAN_READY` 与本次 Brain bounded authorization 均可重读时合法。两种 mode 都使用 Slice Work Packet + 首个 dependency-ready Task 的 JIT Read Set；lane 启动后每个 Step 的 current Task 由 Brain 按 Execute Flow Contract 选择并投影给同一 Worker（或 bounded Repair Work Packet）。
 - packet/result schema 与字段读 `.agents/skills/worker/references/worker-template.md`；
   `herdr-link` 是唯一 Agent-to-Agent communication invariant；runtime launch configuration belongs to Herdr Link `.agents/agent_config.json`; this Skill does not define it.
 - lifecycle 为 continuation：见 `.agents/contracts/brain/agent-lifecycle.md` §5；本 Skill 只引用、不
@@ -58,7 +58,7 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
    必须先实际运行该 seam 再提交 Result，并把实际命令、实际结果与 oracle evidence 记入
    Result；当前执行环境无法运行该 seam 时返回既有 typed blocker，不把 Task 投影为完成。
    下游 CV 与 integrated Stage verification 独立再证相关行为，不替代 producer GREEN。
-4. **Task Result**：按 worker-template 写 Result（`NORMAL` 为 semantic event input，包含 PO 结果、commands、actual result、changed files、test/seam validity、risk/regression 与 remaining unknowns；`MES_MAINTENANCE` 为结构化 Link evidence，不写 MES、不指向 MES resultRef），并为每次提交携带 Slice-lane `actionToken` 与唯一 `resultId`。
+4. **Task Result**：按 worker-template「Result envelope schema」写 Result（字段闭集见该模板，MES marker 内容见「MES result marker」，本 Skill 只引用不复制；`NORMAL` 为 semantic event input，`MES_MAINTENANCE` 为结构化 Link evidence，不写 MES、不指向 MES resultRef），并为每次提交携带 Slice-lane `actionToken` 与唯一 `resultId`。
 5. **返回、等待接纳并继续**：按 template 通过 Herdr Link 发送当前 Result 后，必须等待 Brain 对同一 `resultId` 返回闭集 `TASK_RESULT_ACK`；只有 `ACCEPTED + CONTINUE` 才表示同一 lane 继续，`ACCEPTED + PAUSE` 或 `REJECTED + PAUSE` 停止并等待 Brain recovery/route，禁止 `REJECTED + CONTINUE`。下一 current Task 由 Brain 按 Execute Flow Contract 从稳定 task order 选择并只投影该 Task 的 JIT input，Worker 接收投影的下一 Task JIT Read Set 后执行，全部 Task 完成且 self-check 通过后进入 `slice-ready` 返回 `SLICE_CANDIDATE_READY`；不自行派发 CV、不跨 Slice。
 
 ## slice-ready 顺序
@@ -71,7 +71,7 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
 
 ## repair 顺序
 
-1. 读取 Brain 派发的 pointer-first bounded repair packet（`finding_ref`、`disposition_ref`、`current_basis_refs`、`allowed_scope`、`forbidden_scope`、`actionToken`、`expected_result`）；通过 `finding_ref` 经 pointer 自读 CV finding 的 `failed_criterion`、`concrete_counterexample`、`repair_scope`、`repair_diff_basis` 与 recheck requirement。Brain 不把 Reviewer 自然语言方案转写为 `required_fix`，Worker 在 `allowed_scope` / `repair_scope` 内自己决定 HOW 进行最小修复；缺 binding 时返回 `RUNTIME_BLOCKER`。
+1. 读取 Brain 派发的 pointer-first bounded repair packet（字段闭集见 worker-template「bounded Repair Work Packet」，本 Skill 只引用不复制）；通过 `finding_ref` 经 pointer 自读该 finding 的 failure/repair 字段与 recheck requirement（字段名以该模板引用说明为准）。Brain 不把 Reviewer 自然语言方案转写为 `required_fix`，Worker 在 `allowed_scope` / `repair_scope` 内自己决定 HOW 进行最小修复；缺 binding 时返回 `RUNTIME_BLOCKER`。
 2. 先复现 failure，再做最小修复；不得扩大到新的 Task、Goal、PO、Authority 或 scope。
 3. 运行 bounded repair test 和必要回归，记录 before/after。
 4. 发送 taskless repair Result，携带 `repair_scope` 证据；不进入普通 Task completion，由 Brain 触发同一 CV
@@ -93,7 +93,7 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
 - 不调用任何旧 CLI/admission、不写 Manifest/Context/Receipt/Gate/Review 状态、不创建 Git boundary、不提交
   Git、不派发其他 Agent。
 - 不从 goal、Markdown、模糊搜索或未来 Task 推断 scope；Read Set/scope 失配必须 fail closed。
-- 需要权限、Technical Authority、Plan、scope、环境或（`NORMAL` 下的）MES transaction / integrity clearance 时返回 typed blocker；`MES_MAINTENANCE` 还必须验证 recovery binding、quarantine、forensic/audit digest/count 与 Brain bounded authorization；遇到 MES writer incident，先读 `tech-spec/contracts.md` §2.0「故障影响」判定本 Task 所需操作；所需写入受阻时向 Brain 返回 typed blocker，安全可独立确认的 continuation 按当前 packet 继续，缺 maintenance seam 时也不得 fallback。遇到 Plan 缺口返回 `PLAN_GAP`，遇到 tech-spec 自身冲突或证据不足返回 `TECHNICAL_UNKNOWN`/`EVIDENCE_GAP`/`RUNTIME_BLOCKER`，Worker 不直接 claim Product→Technical `AUTHORITY_GAP`。
+- 需要权限、Technical Authority、Plan、scope、环境或（`NORMAL` 下的）MES transaction / integrity clearance 时返回 typed blocker；`MES_MAINTENANCE` 还必须验证 recovery binding、quarantine、forensic/audit digest/count 与 Brain bounded authorization；遇到 MES writer incident，先读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」判定本 Task 所需操作；所需写入受阻时向 Brain 返回 typed blocker，安全可独立确认的 continuation 按当前 packet 继续，缺 maintenance seam 时也不得 fallback。遇到 Plan 缺口返回 `PLAN_GAP`，遇到 tech-spec 自身冲突或证据不足返回 `TECHNICAL_UNKNOWN`/`EVIDENCE_GAP`/`RUNTIME_BLOCKER`，Worker 不直接 claim Product→Technical `AUTHORITY_GAP`。
 
 ## Capability skills
 
@@ -107,7 +107,9 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
   `herdr_link_close` 传输；pane/Agent 创建、启动与生命周期由 Host/运行环境负责。
 - Result 通过 `herdr_link_send` 回复原 dispatch message；`sent`、`idle`、`done`、模型总结或 Git diff 都不
   代表完成。结果缺失、截断、重复或绑定不符时 fail closed。
-- Task Result 之后只认 Brain closed `TASK_RESULT_ACK`：`actionToken` 必须是当前 Slice lane token，`resultId` 必须与提交一致；ACK 是 acceptance/control envelope，不带 `next_task_id`/`next_action`/producer instruction。
+- Task Result 之后只认 Brain closed `TASK_RESULT_ACK`：`actionToken` 必须是当前 Slice lane token，`resultId` 必须与提交一致；ACK 是 acceptance/control envelope（字段闭集与禁止字段见 worker-template「Brain acceptance ACK」及 `.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier`，本 Skill 只引用不复制）。
+- 机械接口：Result/ACK 的发送前构造/校验与接收端校验经 `packages/runtime/src/envelope/worker-cv-family.ts` 同源入口（同一 schema 驱动 construct/validate；字段闭集见 worker-template「Result envelope schema」/「Brain acceptance ACK」，本 Skill 不复制）。
+- 机械接口：结构化 blocker 的发送前构造/校验与接收端校验经同一 family 模块 `packages/runtime/src/envelope/worker-cv-family.ts` 的同源入口（同一 schema 驱动 construct/validate；字段闭集见 worker-template「允许结果」的 machine 声明，本 Skill 不复制）。
 
 ## Completion criteria
 
@@ -117,6 +119,7 @@ Task 边界：每个 Task 必须自足（local closure / verification closure / 
 - `slice-ready`：该 Slice 全部 Task Result 可复核，已返回 `SLICE_CANDIDATE_READY`；不要求新增 code/test，
   也不得虚构 Task-level Result。
 - `repair`：bounded repair 证据已按 `repair_scope` 提供并携带 recheck 需求发出；不要求或更新 Plan projection。
+- **声明 == 执行**：Result 中声明的验证项必须逐条对应实际执行过的 check（同一次运行可复核），并对固定覆盖集合给出可复核的正反控制；用既有 Result/evidence 字段表达，不新增通用 message 字段、Gate 或把某个 Task 的具体测试 HOW 升为通用要求。
 - 各 mode 的结果按 `execution_mode` 分支由 Brain 重新读取：`NORMAL` 校验后发起 semantic event 并由 MES transaction layer materialize；`MES_MAINTENANCE` 由 Brain 重读 Git + Git-tracked Plan/evidence 与对应 binding，不写 MES。以下均不能单独算完成：Agent `idle`/`done`、模型摘要、checkbox、Link delivery、测试通过但无 Result，或声称已写 Receipt。
 
 ## Result discipline

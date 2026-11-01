@@ -22,7 +22,7 @@ Brain 从当前 MES durable facts、当前 Git/diff、accepted Plan/Authority、
 
 ### MES_MAINTENANCE
 
-本 mode 从 Git、Git-tracked recovery candidate Plan、canonical Authority、forensic/audit refs、结构化 Link evidence 和 Git/worktree reality 建立 repair 输入；不依赖 NORMAL MES work identity 或 resultRef。判定 incident 对当前 repair / recheck 的影响时，读取 `tech-spec/contracts.md` §2.0「故障影响」；mode entry 另按 `mes.md` 的 `mes-maintenance-recovery-boundary`。
+本 mode 从 Git、Git-tracked recovery candidate Plan、canonical Authority、forensic/audit refs、结构化 Link evidence 和 Git/worktree reality 建立 repair 输入；不依赖 NORMAL MES work identity 或 resultRef。判定 incident 对当前 repair / recheck 的影响时，读取 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」；mode entry 另按 `mes.md` 的 `mes-maintenance-recovery-boundary`。
 
 Adapter 必须向 Brain synthesis 声明两个分析来源：
 - `authoritative_history_source`：可重读的 Worker/CV Result/Finding 或 maintenance/recovery evidence；

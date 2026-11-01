@@ -2,7 +2,7 @@
  * @proofloop/runtime — successor barrier / dependency-ready task selection
  * (S03-B-T03).
  *
- * Pure predicate/selection seam per contracts.md §4.3 / §5.1 / E2E-19: given
+ * Pure predicate/selection seam per .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier / §5.1 / E2E-19: given
  * the durable task/result facts (consumed read-side through the existing
  * `MesSnapshotStore.read` output) plus the accepted Thin Plan's STABLE task
  * order of the current slice AND a closed CURRENT accepted Plan/work/Git
@@ -110,9 +110,21 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { MES_SLICE_ID_RE, MES_TASK_ID_RE } from '../mes/types';
 import type { MesFactEnvelope } from '../mes/types';
-import { isExecuteResult, validateMesFactEnvelope } from '../mes/validate';
+import { validateMesFactEnvelope } from '../mes/validate';
 import { isCanonicalRootRelativeRef } from '../mes/binding';
-import { MES_LANE_WORK_ID_RE } from './lane';
+import { MES_LANE_WORK_ID_RE } from './constants';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
+import {
+  DURABLE_ACCEPTED_TASK_STATUS,
+  EffectiveOutcomeError,
+  classifyEffectiveOutcome,
+  crossCheckAcceptedOutcomes,
+  factPlanGeneration,
+  previousMismatch,
+  resolveEffectiveOutcomes,
+  resolvePlanSuccession,
+} from './effective-outcome';
+import type { EffectiveOutcome, TaskEffectiveStatus } from './effective-outcome';
 import {
   classifySliceProofImpact,
   type ClassifySliceProofImpactInput,
@@ -130,7 +142,7 @@ export interface SliceTaskOrderEntry {
 
 /**
  * Closed Task-level obligation classification of the accepted Plan
- * (`tech-spec/contracts.md` §4.1 / §4.1.1). The successor barrier consumes the
+ * (`.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract` / `.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read`). The successor barrier consumes the
  * accepted-Plan classification the reader reconstructs — it never re-derives
  * business requirements.
  */
@@ -249,13 +261,30 @@ export interface DependencyAvailabilityInput {
   readonly replanImpact?: ClassifySliceProofImpactInput;
 }
 
-/** Fail-closed typed error for malformed input. */
-export class SuccessorBarrierError extends Error {
-  public readonly code: 'INVALID_INPUT' = 'INVALID_INPUT';
+/**
+ * One dependency-satisfaction DECISION together with the evidence refs the SAME
+ * proof actually re-read (S21-A-T01 / REQ-1). `satisfied` and
+ * `evidence_refs` come from one computation: a satisfied relation always
+ * carries at least one re-readable ref, an unproven one carries none.
+ */
+export interface DependencyEvidence {
+  /** Whether the dependency is reliably satisfied AND available in the basis. */
+  readonly satisfied: boolean;
+  /** The exact re-readable evidence refs the proof verified (empty when unproven). */
+  readonly evidence_refs: readonly string[];
+}
 
-  constructor(message: string) {
+/** Fail-closed typed error: malformed/closed-input failure (`INVALID_INPUT`) or
+ *  caller Result-binding mismatch (`RESULT_BINDING_MISMATCH`). */
+export type SuccessorBarrierErrorCode = 'INVALID_INPUT' | 'RESULT_BINDING_MISMATCH';
+
+export class SuccessorBarrierError extends Error {
+  public readonly code: SuccessorBarrierErrorCode;
+
+  constructor(code: SuccessorBarrierErrorCode, message: string) {
     super(message);
     this.name = 'SuccessorBarrierError';
+    this.code = code;
     Object.setPrototypeOf(this, SuccessorBarrierError.prototype);
   }
 }
@@ -265,7 +294,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function barrierFail(message: string): never {
-  throw new SuccessorBarrierError(message);
+  throw new SuccessorBarrierError('INVALID_INPUT', message);
+}
+
+/** Fail-closed typed error for a caller accepted_outcome that does not match
+ *  the durable-derived effective outcome (stale / superseded / foreign /
+ *  fabricated). Public seam maps this to `binding-mismatch` → no-write. */
+function barrierBindingFail(message: string): never {
+  throw new SuccessorBarrierError('RESULT_BINDING_MISMATCH', message);
 }
 
 const BINDING_TOP_LEVEL_FIELDS = new Set(['accepted_plan_ref', 'plan_digest', 'work_id', 'git_basis']);
@@ -284,13 +320,11 @@ function hasControlCharacter(value: string): boolean {
  * clean relative path that is never the reserved `.git` / `.proofloop`
  * directory itself (their subpaths — e.g. real lane worktrees under
  * `.proofloop/worktrees/...` — remain legal).
+ *
+ * SINGLE SOURCE: `isCanonicalWorktreeIdentity` («git-worktree.ts») — the
+ * former private `isCanonicalWorktreePath` inlined here was byte-identical
+ * and has been removed; this module only consumes the shared predicate.
  */
-function isCanonicalWorktreePath(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length === 0 || hasControlCharacter(value)) return false;
-  if (value === '.') return true;
-  if (!isCanonicalRootRelativeRef(value)) return false;
-  return value !== '.git' && value !== '.proofloop';
-}
 
 /**
  * Read one blob's exact bytes at ONE Git basis (readable content, never the
@@ -420,7 +454,7 @@ function anchorResolvesInBlob(blob: string, anchor: string): boolean {
 
 /**
  * Whether one root-bound ref (a path, or `path#anchor`) is actually readable
- * at ONE exact Git basis (contracts.md §4.3 / §4.1.1). The consumer execution
+ * at ONE exact Git basis (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier / §4.1.1). The consumer execution
  * basis is read with the read-only `git cat-file` pattern — never the current
  * worktree file when the basis differs — and a bare-path ref only needs to
  * exist, while an anchored ref must additionally resolve its anchor inside the
@@ -531,50 +565,129 @@ function isProducedPathContentUnchanged(
 }
 
 /**
+ * (bounded-repair alignment) Whether the recorded acceptance-time CONTENT anchor
+ * is recoverable at ANY ancestor commit of the cited published output commit —
+ * i.e. whether the acceptance-time content was itself ever part of the published
+ * lineage. A bounded repair is contractually TASKLESS: it changes the content
+ * AFTER acceptance but BEFORE this Slice's own publication and never forms a new
+ * Task completion / re-acceptance, so the durable `changed_file_digests` stays at
+ * the acceptance-time content while the repaired bytes were committed only at
+ * slice publication. Consequently a legitimately repaired path's acceptance-time
+ * anchor is recoverable NOWHERE in the producer's published lineage (the real
+ * S15 repair anchors match no blob in the entire repository). An anchor that IS
+ * recoverable at an earlier ancestor means the old content was genuinely
+ * published and the cited publish commit carries a LATER overwrite of a
+ * still-observable old output — that stays fail-closed. An unreadable /
+ * non-enumerable lineage never grants the fallback (fail closed).
+ */
+export function isAnchorRecoverableInPublishedLineage(
+  gitRoot: string,
+  outputCommit: string,
+  pathPart: string,
+  expectedDigest: string,
+): boolean {
+  // The published commit's OWN header must be readable FIRST. A true root is
+  // proven ONLY by a successfully read header with zero `parent` lines — an
+  // unreadable commit object or an unenumerable lineage is a Git read failure
+  // and fails closed (the anchor is treated as recoverable).
+  let header: string;
+  try {
+    header = execFileSync('git', ['cat-file', 'commit', outputCommit], {
+      cwd: gitRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return true;
+  }
+  const parents = header
+    .split('\n')
+    .filter((line) => line.startsWith('parent '))
+    .filter((line) => /^parent [0-9a-f]{40}$/.test(line));
+  // Successful header read, zero parents → provably a root with an EMPTY
+  // lineage: the acceptance-time anchor cannot be anywhere in the lineage.
+  if (parents.length === 0) return false;
+  // Enumerate ALL ancestors reachable from ALL parents (a merge's every parent
+  // branch is walked, never first-parent-only). Any enumeration failure is a
+  // real read failure → fail closed.
+  let ancestors: string[];
+  try {
+    ancestors = execFileSync('git', ['rev-list', '--reverse', `${outputCommit}^@`], {
+      cwd: gitRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+  } catch {
+    return true;
+  }
+  for (const ancestor of ancestors) {
+    const read = readAncestorPathStatus(gitRoot, ancestor, pathPart);
+    if (read.status === 'read-error') return true; // real Git read failure → fail closed
+    if (read.status === 'absent') continue; // normal file absence at this ancestor
+    if (createHash('sha256').update(read.bytes).digest('hex') === expectedDigest) return true;
+  }
+  return false;
+}
+
+type AncestorPathRead =
+  | { readonly status: 'present'; readonly bytes: Buffer }
+  | { readonly status: 'absent' }
+  | { readonly status: 'read-error' };
+
+/**
+ * Read one path at one ancestor commit, distinguishing a NORMAL absence (the
+ * path genuinely does not exist at a readable tree — keep walking) from a REAL
+ * Git read failure (unreadable tree/commit object — fail closed).
+ */
+function readAncestorPathStatus(
+  gitRoot: string,
+  ancestor: string,
+  pathPart: string,
+): AncestorPathRead {
+  let listing: string;
+  try {
+    listing = execFileSync('git', ['ls-tree', '-z', ancestor, '--', pathPart], {
+      cwd: gitRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return { status: 'read-error' };
+  }
+  if (listing.length === 0) return { status: 'absent' };
+  const entry = listing.split('\0')[0] ?? '';
+  // ls-tree [-z] entry: "<mode> <type> <oid>\t<path>"
+  const match = /^(\d{6}) (tree|blob) ([0-9a-f]{40})\t/.exec(entry);
+  if (match === null || match[2] !== 'blob') return { status: 'absent' };
+  const blobOid = match[3];
+  try {
+    const bytes = execFileSync('git', ['cat-file', 'blob', blobOid], {
+      cwd: gitRoot,
+      encoding: 'buffer',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { status: 'present', bytes };
+  } catch {
+    return { status: 'read-error' };
+  }
+}
+
+/**
  * (Framework Maintenance C2 ②) The picked published output must be the SAME
  * producer's own Work/Plan generation — never another attempt / candidate of the
  * same Slice. A legacy record / published fact without its own accepted-Plan
  * generation provenance cannot be tied and stays unproven (typed fail-closed,
  * never a silent "output exists" default).
  */
-function sameProducerProvenance(record: ReliableAcceptedOutput, output: PublishedSliceOutput): boolean {
+function sameProducerProvenance(record: EffectiveOutcome, output: PublishedSliceOutput): boolean {
   if (record.planRef === undefined || record.planDigest === undefined) return false;
   if (output.planRef === undefined || output.planDigest === undefined) return false;
   return output.planRef === record.planRef && output.planDigest === record.planDigest;
 }
 
-/** Closed task statuses that mark a durably ACCEPTED output. */
-const DURABLE_ACCEPTED_TASK_STATUS = 'TASK_COMPLETE' as const;
-
-/** One reliable accepted producer outcome indexed from the durable facts. */
-interface ReliableAcceptedOutput {
-  readonly taskId: string;
-  readonly sliceId: string;
-  /** The producer's own recorded lane worktree identity (its Git basis). */
-  readonly worktree: string | undefined;
-  /** The producer's own recorded actual output paths (accepted Result). */
-  readonly producedFiles: readonly string[];
-  /** The producer fact's OWN accepted-Plan generation (its own provenance). */
-  readonly planRef: string | undefined;
-  readonly planDigest: string | undefined;
-  /**
-   * The Runtime-observed CONTENT anchors of `producedFiles` (accepted Result
-   * `changed_file_digests`), parallel to `producedFiles`; `undefined` on a
-   * legacy fact that recorded paths without content evidence.
-   */
-  readonly producedFileDigests: readonly (string | null)[] | undefined;
-  /**
-   * (Framework Maintenance Finding 1) Whether the accepted `result` fact
-   * explicitly recorded its (empty) output set — DATA about the accepted
-   * output (a PRESENT, empty `changed_files`), not an additional license: a
-   * legal zero-file acceptance needs no per-file content proof, though the
-   * consumer action environment is still proven before it satisfies. An ABSENT
-   * field is a legacy/partial record that stays UNPROVEN for this exemption
-   * (the durable old outcome is retained; only its zero-file status cannot be
-   * assumed), and a bare TASK_COMPLETE task fact never sets this.
-   */
-  readonly explicitZeroFileOutput: boolean;
-}
 
 /** One Slice's durable PUBLISHED output (candidate / integration Git fact). */
 interface PublishedSliceOutput {
@@ -584,24 +697,14 @@ interface PublishedSliceOutput {
   /** The published fact's OWN accepted-Plan generation (producer provenance). */
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
+  /** The published Git fact's OWN Work identity (the producer's attempt Work). */
+  readonly workId: string | undefined;
 }
 
-/** Exact match against the CURRENT accepted Plan binding (§2.0 / §4.3). */
-function factPlanGeneration(fact: MesFactEnvelope): {
-  readonly planRef: string | undefined;
-  readonly planDigest: string | undefined;
-} {
-  const pb = isObject(fact.plan_binding) ? (fact.plan_binding as Record<string, unknown>) : undefined;
-  if (pb === undefined || pb.binding_stage !== 'accepted') return { planRef: undefined, planDigest: undefined };
-  const planRef = typeof pb.accepted_plan_ref === 'string' ? pb.accepted_plan_ref : undefined;
-  const planDigest =
-    typeof pb.plan_digest === 'string' && /^[0-9a-f]{64}$/.test(pb.plan_digest) ? pb.plan_digest : undefined;
-  return { planRef, planDigest };
-}
 
 /**
  * The ONE semantic-impact decision over an OLDER accepted-Plan generation
- * (Framework Maintenance C2 ①; contracts §2.0 / §4.3, E2E-35/38). A durable
+ * (Framework Maintenance C2 ①; .agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier, E2E-35/38). A durable
  * accepted outcome bound to an older generation is NEVER auto-invalidated by
  * identity alone. The caller supplies the RAW `ClassifySliceProofImpactInput`
  * (previous/candidate accepted-Plan projections + reliable accepted outcomes)
@@ -615,6 +718,10 @@ interface ImpactCarryIndex {
   readonly previousPlanDigest: string;
   readonly carryTaskIds: ReadonlySet<string>;
   readonly invalidatedTaskIds: ReadonlySet<string>;
+  /** The SAME caller accepted_outcomes that survived closed-input + classifier
+   *  shape validation — later cross-checked against the durable-derived
+   *  effective outcome (no second parse of the raw object). */
+  readonly acceptedOutcomes: ClassifySliceProofImpactInput['accepted_outcomes'];
 }
 
 function resolveImpactCarryIndex(
@@ -686,32 +793,10 @@ function resolveImpactCarryIndex(
     previousPlanDigest,
     carryTaskIds: new Set(disposition.carry_forward_task_ids),
     invalidatedTaskIds: new Set(disposition.invalidated_task_ids),
+    acceptedOutcomes: (raw as unknown as ClassifySliceProofImpactInput).accepted_outcomes,
   };
 }
 
-/**
- * Whether one indexed producer outcome is still valid under the CURRENT
- * accepted Plan (`valid`), was semantically invalidated (`invalid`, it must be
- * redone), or cannot be decided from the supplied impact evidence (`unknown`,
- * fail closed — never an automatic redo, never an automatic carry).
- */
-function classifyAcceptedRecord(
-  record: ReliableAcceptedOutput,
-  acceptedPlanRef: string,
-  planDigest: string,
-  impact: ImpactCarryIndex | undefined,
-): 'valid' | 'invalid' | 'unknown' {
-  if (record.planRef === acceptedPlanRef && (record.planDigest ?? undefined) === planDigest) return 'valid';
-  if (
-    impact !== undefined &&
-    record.planRef === impact.previousPlanRef &&
-    (record.planDigest ?? undefined) === impact.previousPlanDigest
-  ) {
-    if (impact.carryTaskIds.has(record.taskId)) return 'valid';
-    if (impact.invalidatedTaskIds.has(record.taskId)) return 'invalid';
-  }
-  return 'unknown';
-}
 
 /**
  * Normalize + validate the closed per-Task obligation classification (fail
@@ -747,148 +832,9 @@ function normalizeObligations(raw: unknown): Record<string, PlanTaskObligationIn
   return obligations;
 }
 
-/**
- * Index every RELIABLE ACCEPTED producer outcome (contracts §2.0 / §4.3): a
- * durable accepted `result` fact (is_execute_result — legacy S01 facts never
- * count) or a durable accepted-bound `task` fact at TASK_COMPLETE, scoped to
- * the task, carrying its OWN accepted-Plan provenance + a canonical producer
- * Work identity self-consistent with the fact's own scope AND a re-readable
- * Git basis (the producer's OWN provenance, never the consumer's work
- * identity). An older-generation outcome is NOT filtered out here — it is
- * classified against the current accepted Plan by the ONE impact owner, so a
- * legitimately carried-forward outcome stays usable while an invalidated one is
- * re-implemented.
- *
- * A result fact also carries the Runtime-observed `changed_file_digests` of its
- * `changed_files`; a record whose anchors are absent / incomplete is indexed but
- * can never prove a same-lane physical availability. An EXPLICITLY recorded
- * (empty) `changed_files` is the legal zero-file exception: after the real
- * lane-basis / actual-HEAD proof, it satisfies a same-lane OR cross-lane
- * dependency on the reliable acceptance itself (a cross-lane consumer needs no
- * published Slice output; Framework Maintenance Finding 1).
- *
- * EVERY task-scoped durable fact must pass the FULL closed MES envelope
- * validation — partial entries fail closed with the typed `SuccessorBarrierError`.
- */
-function buildReliableOutputIndex(
-  durableFacts: readonly MesFactEnvelope[],
-): Map<string, ReliableAcceptedOutput[]> {
-  const byTask = new Map<string, ReliableAcceptedOutput[]>();
-  for (const fact of durableFacts) {
-    // Fail closed on null / non-object entries: a malformed durable fact
-    // must never be silently ignored while others are indexed.
-    if (fact === null || typeof fact !== 'object' || Array.isArray(fact)) {
-      barrierFail('every durable fact must be a MES fact envelope object (null / non-object entries fail closed)');
-    }
-    const rawScope: unknown = (fact as { scope?: unknown }).scope;
-    const scope: Record<string, unknown> | undefined = isObject(rawScope) ? rawScope : undefined;
-    const taskId = scope?.task_id;
-    if (typeof taskId !== 'string') continue; // unrelated (work/git/planning...) fact — deterministic skip
-    // (residual closure) FULL closed envelope validation for every
-    // task-scoped durable fact BEFORE any field is trusted.
-    let validated: MesFactEnvelope;
-    try {
-      validated = validateMesFactEnvelope(fact);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      barrierFail(`durable fact ${JSON.stringify((fact as { fact_id?: unknown }).fact_id)} failed closed MES envelope validation: ${detail}`);
-    }
-    if (!MES_TASK_ID_RE.test(taskId)) {
-      barrierFail(`durable fact scope.task_id ${JSON.stringify(taskId)} is not a canonical task id (malformed durable entry)`);
-    }
-    const validatedScope = validated.scope;
-    if (validatedScope === undefined) continue;
-    // Accepted-output facts must be scope-consistent: the stage/slice
-    // derived from the canonical task_id must match the fact scope before
-    // the fact is indexed (a scope-inconsistent predecessor is never counted).
-    const derivedStage = taskId.slice(0, taskId.indexOf('-'));
-    const derivedSlice = taskId.slice(0, taskId.lastIndexOf('-'));
-    if (validatedScope.stage_id !== derivedStage || validatedScope.slice_id !== derivedSlice) continue;
-    // (Framework Maintenance C2 ①) The producer fact's OWN accepted-Plan
-    // generation is recorded as provenance and classified against the CURRENT
-    // accepted Plan below — an older-generation outcome is never dropped by an
-    // exact ref/digest identity filter; it is decided by semantic impact.
-    const planGeneration = factPlanGeneration(validated);
-    // Producer provenance: the fact's OWN Work identity must be canonical and
-    // self-consistent with the fact's OWN scope — never compared to the
-    // consumer's work identity.
-    const producerWorkId = validated.work_id;
-    const producerMatch = typeof producerWorkId === 'string' ? MES_LANE_WORK_ID_RE.exec(producerWorkId) : null;
-    if (producerMatch === null || producerMatch[1] !== derivedStage || producerMatch[2] !== derivedSlice) continue;
-    const isAcceptedResult = isExecuteResult(validated);
-    const isCompleteTask = validated.fact_kind === 'task' && validated.task_status === DURABLE_ACCEPTED_TASK_STATUS;
-    if (!isAcceptedResult && !isCompleteTask) continue;
-    // A re-readable producer basis is REQUIRED for the availability proof.
-    const producerBasis = isObject(validated.git_basis) ? (validated.git_basis as Record<string, unknown>) : undefined;
-    const producerHead =
-      producerBasis !== undefined && typeof producerBasis.head === 'string' && /^[0-9a-f]{40}$/.test(producerBasis.head)
-        ? producerBasis.head
-        : undefined;
-    if (producerHead === undefined) continue;
-    const worktree =
-      producerBasis !== undefined && typeof producerBasis.worktree === 'string' && producerBasis.worktree.length > 0
-        ? producerBasis.worktree
-        : undefined;
-    const producedFiles =
-      isAcceptedResult && Array.isArray(validated.changed_files)
-        ? validated.changed_files.filter(
-            (produced): produced is string => typeof produced === 'string' && isCanonicalRootRelativeRef(produced),
-          )
-        : [];
-    // (Framework Maintenance Finding 1) The accepted Result fact explicitly
-    // recorded its (EMPTY) output set — data about the accepted output, not a
-    // license. A legacy fact that never recorded its output and a bare
-    // TASK_COMPLETE task fact (no result fact) never prove a zero-file
-    // outcome (their zero-file status stays unproven).
-    const explicitZeroFileOutput =
-      isAcceptedResult && Array.isArray(validated.changed_files) && validated.changed_files.length === 0;
-    // (Framework Maintenance C2 ②) Runtime-observed CONTENT anchors, parallel
-    // to `producedFiles`. Only a complete, well-formed pair proves a same-lane
-    // physical output; an absent / mismatched anchor stays unproven.
-    // (Framework Maintenance C2 ② / ④) Runtime-observed CONTENT anchors, parallel
-    // to `producedFiles`. Only a complete, well-formed pair proves a physical
-    // output; an absent / mismatched anchor stays unproven. A `null` entry is a
-    // Runtime-observed legal DELETION of that path (the file was absent from the
-    // real lane worktree at acceptance), not a missing / unreadable output.
-    let contentDigests: readonly (string | null)[] | undefined;
-    if (
-      isAcceptedResult &&
-      producedFiles.length > 0 &&
-      Array.isArray(validated.changed_file_digests) &&
-      validated.changed_file_digests.length === producedFiles.length
-    ) {
-      const mapped: (string | null)[] = [];
-      let wellFormed = true;
-      for (const digest of validated.changed_file_digests) {
-        if (digest === null) {
-          mapped.push(null);
-        } else if (typeof digest === 'string' && /^[0-9a-f]{64}$/.test(digest)) {
-          mapped.push(digest);
-        } else {
-          wellFormed = false;
-          break;
-        }
-      }
-      contentDigests = wellFormed ? mapped : undefined;
-    }
-    const list = byTask.get(taskId) ?? [];
-    list.push({
-      taskId,
-      sliceId: derivedSlice,
-      planRef: planGeneration.planRef,
-      planDigest: planGeneration.planDigest,
-      worktree,
-      producedFiles,
-      producedFileDigests: contentDigests,
-      explicitZeroFileOutput,
-    });
-    byTask.set(taskId, list);
-  }
-  return byTask;
-}
 
 /**
- * Index every Slice's durable PUBLISHED output (contracts §5.3 / E2E-37): a
+ * Index every Slice's durable PUBLISHED output (.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership / E2E-37): a
  * candidate / integration `git` fact carrying a canonical `commit_sha` +
  * non-empty `changed_files`. This is the real Git physical output a cross-lane
  * consumer basis must CONTAIN; the fact's own Plan generation is provenance
@@ -936,7 +882,7 @@ function buildPublishedOutputIndex(
     // attempt / candidate of the same Slice.
     const planGeneration = factPlanGeneration(validated);
     const list = bySlice.get(sliceId) ?? [];
-    list.push({ sliceId, commitSha, changedFiles, planRef: planGeneration.planRef, planDigest: planGeneration.planDigest });
+    list.push({ sliceId, commitSha, changedFiles, planRef: planGeneration.planRef, planDigest: planGeneration.planDigest, workId: typeof validated.work_id === 'string' ? validated.work_id : undefined });
     bySlice.set(sliceId, list);
   }
   return bySlice;
@@ -982,7 +928,7 @@ export function resolveActualWorktreeRoot(gitRoot: string, worktree: string): st
   } catch {
     return undefined;
   }
-  // (Framework Maintenance C2 ② / contracts §5.3) The lane worktree must belong
+  // (Framework Maintenance C2 ② / .agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership) The lane worktree must belong
   // to the SAME Git common repository as the canonical Project Root. A FOREIGN
   // cloned / nested repository placed at the canonical lane path — even one that
   // is a real Git worktree checked out at the same SHA — is NOT this project's
@@ -1102,7 +1048,7 @@ function isProducedFileContentPresent(
 }
 
 /**
- * The ONE dependency-satisfaction rule (contracts §2.0 / §4.3 / §4.1.1):
+ * The ONE dependency-satisfaction rule (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier / .agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read):
  * a dependency Task is satisfied exactly when
  *
  *   reliable accepted predecessor outcome/evidence
@@ -1118,39 +1064,61 @@ function isProducedFileContentPresent(
  * 不推断为空集；其既有 published-Slice 文件证明路径仍保留。
  * EXISTING_SEAM 的每个 machine ref（含 anchor 定义）须在 consumer basis 可读。
  * caller boolean / reuse license 不构成证明；无法证明时 fail closed。
+ *
+ * @returns the SAME decision together with the EXACT evidence refs the proof
+ *   actually re-read — the ONE implementation, never a second equivalent
+ *   computation. A satisfied relation ALWAYS returns a non-empty ref list (the
+ *   durable acceptance evidence ref of the new-implementation outcome, or the
+ *   obligation's machine seam refs for an `EXISTING_SEAM`); an unproven
+ *   relation returns no ref at all (an unverified ref is never evidence).
  */
-function isDependencySatisfiedFromIndex(
+function resolveDependencyEvidenceFromIndex(
   dependencyTaskId: string,
   obligations: Readonly<Record<string, PlanTaskObligationInput>>,
   consumerBasis: { readonly head: string; readonly worktree: string },
   gitRoot: string | undefined,
-  reliable: Map<string, ReliableAcceptedOutput[]>,
+perTask: ReadonlyMap<string, TaskEffectiveStatus>,
   published: Map<string, PublishedSliceOutput[]>,
   acceptedPlanRef: string,
   planDigest: string,
   impact: ImpactCarryIndex | undefined,
-): boolean {
+): DependencyEvidence {
   // Availability is READ from a real basis: without a project root there is
   // nothing to read, so the relation stays unproven (fail closed). A claimed
   // consumer HEAD is validated against the ACTUAL lane worktree by the LANE
   // START family that owns the mechanical basis (`semantic-event-lane.ts`); a
   // pure read-side basis (C3 `integratedBasis`) legitimately reads a Git object
   // that need not be the checked-out HEAD.
-  if (gitRoot === undefined) return false;
+  if (gitRoot === undefined) return { satisfied: false, evidence_refs: [] };
 
   const obligation = obligations[dependencyTaskId];
   if (obligation !== undefined && obligation.obligation_state === 'EXISTING_SEAM') {
-    if (obligation.verification_refs.length === 0) return false;
-    return obligation.verification_refs.every((ref) => isRefReadableAtBasis(gitRoot, consumerBasis.head, ref));
+    // An `EXISTING_SEAM` obligation is satisfied by its OWN machine seam refs
+    // (never by a fabricated Work / Task / Result completion history): the
+    // citation IS exactly those refs, and only when every one of them is really
+    // re-readable at the consumer basis.
+    const seamRefs = obligation.verification_refs;
+    if (seamRefs.length === 0) return { satisfied: false, evidence_refs: [] };
+    const readable = seamRefs.every((ref) => isRefReadableAtBasis(gitRoot, consumerBasis.head, ref));
+    return readable
+      ? { satisfied: true, evidence_refs: [...seamRefs] }
+      : { satisfied: false, evidence_refs: [] };
   }
-  const records = reliable.get(dependencyTaskId);
-  if (records === undefined || records.length === 0) return false;
-  return records.some((record) => {
-    // (Framework Maintenance C2 ①) An outcome bound to an older accepted-Plan
-    // generation counts only when the ONE impact owner proves it still carries
-    // forward under the CURRENT accepted Plan; an invalidated record must be
-    // redone, and an undecidable one stays unproven (never assumed satisfied).
-    if (classifyAcceptedRecord(record, acceptedPlanRef, planDigest, impact) !== 'valid') return false;
+// (Replan 收敛整改 §6.3) Dependency proof starts from the durable EFFECTIVE
+  // outcome ONLY: a superseded history Result never satisfies a dependency, and
+  // an undecided (unknown / ambiguous) effective outcome stays unproven. The
+  // ONE impact owner still decides carry / invalidate for older generations.
+  const eff = perTask.get(dependencyTaskId);
+  if (eff === undefined || eff.kind !== 'effective') return { satisfied: false, evidence_refs: [] };
+  const record = eff.outcome;
+  if (classifyEffectiveOutcome(record, acceptedPlanRef, planDigest, impact) !== 'valid') {
+    return { satisfied: false, evidence_refs: [] };
+  }
+  // The acceptance EVIDENCE ref this very proof is about: the durable Result of
+  // the effective outcome (a bare TASK_COMPLETE task fact carries no Result
+  // identity, so its own durable fact identity is the re-readable evidence).
+  const evidenceRef = record.resultRef ?? record.resultFactId;
+  const available = [record].some((record) => {
     // (unified zero-file rule) An EXPLICITLY recorded (empty) output set on a
     // durable accepted producer Result is available the SAME way whether the
     // producer shares the consumer lane or not: there is no produced path to
@@ -1212,9 +1180,50 @@ function isDependencySatisfiedFromIndex(
         digests !== undefined &&
         digests.length === record.producedFiles.length
       ) {
-        return record.producedFiles.every((file, index) =>
-          isProducedPathContentUnchanged(gitRoot, output.commitSha, consumerBasis.head, file, digests[index]),
-        );
+        return record.producedFiles.every((file, index) => {
+          // The recorded acceptance-time CONTENT anchor is the FIRST per-file
+          // proof (Framework Maintenance C2 ②): the blob at the published output
+          // commit AND at the consumer basis head must both hash to the anchor.
+          if (isProducedPathContentUnchanged(gitRoot, output.commitSha, consumerBasis.head, file, digests[index])) {
+            return true;
+          }
+          // (bounded-repair alignment) A taskless bounded repair changes content
+          // AFTER acceptance but BEFORE this Slice's publication and never forms
+          // a new Task completion, so the durable digest stays at acceptance-time
+          // content while the published blob carries the repaired content. For
+          // such a path the producer Slice's OWN published output is the
+          // authoritative proof ONLY when ALL of the following hold (anything
+          // else stays fail-closed):
+          //   (1) the recorded digest is a REAL content anchor, never a recorded
+          //       DELETION (`digests[index] !== null` — a re-created path never
+          //       proves a deletion outcome);
+          //   (2) the file belongs to THIS producer Slice's own published output
+          //       set (`output.changedFiles.includes(file)` — a path the Slice
+          //       did not itself publish is never covered);
+          //   (3) the blob is byte-identical from the publish commit to the
+          //       consumer basis head (`isProducedPathUnchanged` — no
+          //       post-publication overwrite); and
+          //   (4) the acceptance-time content was NEVER part of the published
+          //       lineage (`!isAnchorRecoverableInPublishedLineage`) — a bounded
+          //       repair replaces the content BEFORE any commit, so the anchor
+          //       is recoverable NOWHERE in the cited publish commit's ancestors
+          //       (the real S15 repair anchors match no blob in the entire
+          //       repository); an anchor that IS recoverable at an earlier
+          //       ancestor means the old content was genuinely published and the
+          //       cited commit is a later overwrite → stays fail-closed; and
+          //   (5) the published Git fact's OWN Work identity is the producer
+          //       Task's reliable Work (`output.workId === record.workId` — the
+          //       same Plan generation with a FOREIGN attempt Work is never the
+          //       producer's accepted outcome; a missing/unreadable published
+          //       work_id never grants the fallback).
+          if (digests[index] === null) return false;
+          if (output.workId === undefined || output.workId !== record.workId) return false;
+          return (
+            output.changedFiles.includes(file) &&
+            isProducedPathUnchanged(gitRoot, output.commitSha, consumerBasis.head, file) &&
+            !isAnchorRecoverableInPublishedLineage(gitRoot, output.commitSha, file, digests[index])
+          );
+        });
       }
       // Legacy record lacking content anchors: the producer's own recorded paths (or,
       // when the Task recorded no output at all, the published Slice output set) must
@@ -1228,6 +1237,9 @@ function isDependencySatisfiedFromIndex(
       );
     });
   });
+  return available
+    ? { satisfied: true, evidence_refs: [evidenceRef] }
+    : { satisfied: false, evidence_refs: [] };
 }
 
 /**
@@ -1271,12 +1283,26 @@ export function isLaneBasisWorktreeReality(
 }
 
 /**
- * The ONE exported dependency-availability oracle the other Execute seam
- * (`execute.lane.start`'s authorized-execution-basis citation check) consumes:
- * same rule, same owner, no second weaker classifier. Throws the typed
- * `SuccessorBarrierError` on malformed closed input.
+ * The ONE dependency-satisfaction implementation, exposed with the EXACT
+ * evidence refs it actually re-read (S21-A-T01 / REQ-1).
+ *
+ * The refs are not a second computation: the SAME availability proof that
+ * decides `satisfied` returns the citation it proved —
+ *
+ *   - a new-implementation predecessor ⇒ the effective outcome's durable
+ *     acceptance evidence ref (its Result ref, or the durable task-fact
+ *     identity of a bare `TASK_COMPLETE` acceptance);
+ *   - an accepted-Plan `EXISTING_SEAM` ⇒ that obligation's
+ *     `verification_refs` (never a fabricated Work / Task / Result history).
+ *
+ * A satisfied relation ALWAYS carries at least one re-readable ref, and an
+ * unproven relation carries none — so "is it satisfied" and "what is the
+ * evidence" can never disagree. Throws the typed `SuccessorBarrierError` on
+ * malformed closed input.
  */
-export function isDependencySatisfiedInConsumerBasis(input: DependencyAvailabilityInput): boolean {
+export function resolveDependencyEvidenceInConsumerBasis(
+  input: DependencyAvailabilityInput,
+): DependencyEvidence {
   if (!isObject(input)) {
     barrierFail('dependency availability input must be an object');
   }
@@ -1299,7 +1325,7 @@ export function isDependencySatisfiedInConsumerBasis(input: DependencyAvailabili
     typeof consumerBasis.head !== 'string' ||
     !/^[0-9a-f]{40}$/.test(consumerBasis.head) ||
     typeof consumerBasis.worktree !== 'string' ||
-    !isCanonicalWorktreePath(consumerBasis.worktree)
+    !isCanonicalWorktreeIdentity(consumerBasis.worktree)
   ) {
     barrierFail('consumerBasis must carry a 40-hex head and a canonical root-relative lane worktree');
   }
@@ -1313,19 +1339,67 @@ export function isDependencySatisfiedInConsumerBasis(input: DependencyAvailabili
           consumerBasis: { head: consumerBasis.head, worktree: consumerBasis.worktree },
         })
       : undefined;
-  const reliable = buildReliableOutputIndex(durableFacts);
+// (residual closure) Every durable entry must be a fact-envelope object before
+  // any relation pass reads it (null / non-object entries fail closed typed).
+  for (const [index, raw] of durableFacts.entries()) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      barrierFail(`durable fact ${index} must be a MES fact envelope object (null / non-object entries fail closed)`);
+    }
+  }
+  // (Replan 收敛整改 §6.4) The ONE read-side currentness owner: Plan succession
+  // + direct-predecessor validation + per-Task effective outcome.
+  let perTask: ReadonlyMap<string, TaskEffectiveStatus>;
+  try {
+    const succession = resolvePlanSuccession(durableFacts, { planRef: acceptedPlanRef, planDigest });
+    if (impact !== undefined) {
+      const mismatch = previousMismatch(succession, {
+        planRef: impact.previousPlanRef,
+        planDigest: impact.previousPlanDigest,
+      });
+      if (mismatch !== undefined) barrierFail(mismatch);
+    }
+    perTask = resolveEffectiveOutcomes(
+      durableFacts,
+      { planRef: acceptedPlanRef, planDigest },
+      succession,
+      impact !== undefined
+        ? { planRef: impact.previousPlanRef, planDigest: impact.previousPlanDigest }
+        : undefined,
+    ).perTask;
+  } catch (error) {
+    if (error instanceof EffectiveOutcomeError) barrierFail(error.message);
+    throw error;
+  }
+  // Cross-check the caller accepted_outcomes (already shape-validated by
+  // resolveImpactCarryIndex) against the durable-derived effective outcome —
+  // the SAME single-owner check as selectNextReadyTask, so the shared
+  // dependency-availability seam never accepts a stale caller projection.
+  if (impact !== undefined) {
+    const mismatch = crossCheckAcceptedOutcomes(impact.acceptedOutcomes, perTask);
+    if (mismatch !== undefined) {
+      barrierBindingFail(`replanImpact.accepted_outcomes: ${mismatch}`);
+    }
+  }
   const published = buildPublishedOutputIndex(durableFacts);
-  return isDependencySatisfiedFromIndex(
+  return resolveDependencyEvidenceFromIndex(
     dependencyTaskId,
     normalizedObligations,
     { head: consumerBasis.head, worktree: consumerBasis.worktree },
     normalizedGitRoot,
-    reliable,
+perTask,
     published,
     acceptedPlanRef,
     planDigest,
     impact,
   );
+}
+
+/**
+ * Boolean view of the SAME owner above (the existing `execute.lane.start`
+ * citation check): it never decides anything on its own.
+ */
+export function isDependencySatisfiedInConsumerBasis(input: DependencyAvailabilityInput): boolean {
+  return resolveDependencyEvidenceInConsumerBasis(input).satisfied;
 }
 
 /**
@@ -1411,7 +1485,7 @@ export function selectNextReadyTask(input: SuccessorBarrierInput): string[] {
   if (typeof gitBasis.branch !== 'string' || gitBasis.branch.length === 0 || hasControlCharacter(gitBasis.branch)) {
     barrierFail('binding.git_basis.branch must be a non-empty branch name without control characters');
   }
-  if (!isCanonicalWorktreePath(gitBasis.worktree)) {
+  if (!isCanonicalWorktreeIdentity(gitBasis.worktree)) {
     barrierFail(`binding.git_basis.worktree must be a canonical root-relative path (no absolute / traversal, not the reserved .git or .proofloop dirs) (got ${JSON.stringify(gitBasis.worktree)})`);
   }
   if (!Array.isArray(taskOrder)) {
@@ -1478,21 +1552,67 @@ export function selectNextReadyTask(input: SuccessorBarrierInput): string[] {
           gitBasis: bindingGitBasis,
         })
       : undefined;
-  const reliable = buildReliableOutputIndex(durableFacts);
+// (residual closure) Every durable entry must be a fact-envelope object before
+  // any relation pass reads it (null / non-object entries fail closed typed).
+  for (const [index, raw] of durableFacts.entries()) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      barrierFail(`durable fact ${index} must be a MES fact envelope object (null / non-object entries fail closed)`);
+    }
+  }
+  // (Replan 收敛整改 Steps 3–5) The ONE read-side currentness owner: Plan
+  // succession + direct-predecessor validation + per-Task effective outcome.
+  // `replanImpact.previous` must be the DIRECT predecessor derived from the
+  // durable plan_acceptance chain (§5.1 / Case H); the effective outcome is
+  // resolved by Plan succession + Work lineage + reliable Result binding.
+  let perTask: ReadonlyMap<string, TaskEffectiveStatus>;
+  try {
+    const succession = resolvePlanSuccession(durableFacts, { planRef: acceptedPlanRef, planDigest });
+    if (impact !== undefined) {
+      const mismatch = previousMismatch(succession, {
+        planRef: impact.previousPlanRef,
+        planDigest: impact.previousPlanDigest,
+      });
+      if (mismatch !== undefined) barrierFail(mismatch);
+    }
+    perTask = resolveEffectiveOutcomes(
+      durableFacts,
+      { planRef: acceptedPlanRef, planDigest },
+      succession,
+      impact !== undefined
+        ? { planRef: impact.previousPlanRef, planDigest: impact.previousPlanDigest }
+        : undefined,
+    ).perTask;
+  } catch (error) {
+    if (error instanceof EffectiveOutcomeError) barrierFail(error.message);
+    throw error;
+  }
+  // Cross-check the caller accepted_outcomes (already shape-validated by
+  // resolveImpactCarryIndex) against the durable-derived effective outcome —
+  // the SAME single-owner check as isDependencySatisfiedInConsumerBasis, so a
+  // stale/superseded/foreign/fabricated accepted outcome is a typed binding
+  // failure before any ready decision.
+  if (impact !== undefined) {
+    const mismatch = crossCheckAcceptedOutcomes(impact.acceptedOutcomes, perTask);
+    if (mismatch !== undefined) {
+      barrierBindingFail(`replanImpact.accepted_outcomes: ${mismatch}`);
+    }
+  }
   const published = buildPublishedOutputIndex(durableFacts);
   const consumerBasis = { head: bindingGitBasis.head, worktree: bindingGitBasis.worktree };
+  // The ONE dependency-satisfaction implementation (the same one the exported
+  // evidence oracle wraps) — the boolean is its decision, never a parallel rule.
   const dependencySatisfied = (dep: string): boolean =>
-    isDependencySatisfiedFromIndex(
+    resolveDependencyEvidenceFromIndex(
       dep,
       obligations,
       consumerBasis,
       gitRoot,
-      reliable,
+perTask,
       published,
       acceptedPlanRef,
       planDigest,
       impact,
-    );
+    ).satisfied;
 
   // (Framework Maintenance C2 ①) Completeness of one task under the CURRENT
   // accepted Plan: a durable accepted outcome is `valid` (current generation or
@@ -1501,15 +1621,10 @@ export function selectNextReadyTask(input: SuccessorBarrierInput): string[] {
   // it. An unknown consumed Task is a typed fail-closed — never an automatic
   // redo of every producer.
   const acceptedStatus = (taskId: string): 'valid' | 'invalid' | 'unknown' => {
-    const records = reliable.get(taskId);
-    if (records === undefined || records.length === 0) return 'invalid';
-    let unknown = false;
-    for (const record of records) {
-      const status = classifyAcceptedRecord(record, acceptedPlanRef, planDigest, impact);
-      if (status === 'valid') return 'valid';
-      if (status === 'unknown') unknown = true;
-    }
-    return unknown ? 'unknown' : 'invalid';
+    const eff = perTask.get(taskId);
+    if (eff === undefined || eff.kind === 'none') return 'invalid';
+    if (eff.kind === 'unknown' || eff.kind === 'ambiguous') return 'unknown';
+    return classifyEffectiveOutcome(eff.outcome, acceptedPlanRef, planDigest, impact);
   };
 
   const consumed = new Set<string>();
@@ -1519,6 +1634,19 @@ export function selectNextReadyTask(input: SuccessorBarrierInput): string[] {
   }
   for (const taskId of consumed) {
     if (obligations[taskId]?.obligation_state === 'EXISTING_SEAM') continue;
+const eff = perTask.get(taskId);
+    // Ambiguity is a perTask-level indeterminacy: multiple reliable outcomes the
+    // durable Work lineage cannot uniquely order → typed fail-closed, never
+    // resolved by array order / newest-wins (§2.0.1 / Case F).
+    if (eff?.kind === 'ambiguous') {
+      barrierFail(
+        `task ${JSON.stringify(taskId)} carries multiple reliable outcomes that the durable Work lineage cannot uniquely order — ambiguous effective outcome, typed fail-closed (never resolved by array order / newest-wins) (§2.0.1 / Case F)`,
+      );
+    }
+    // The CLASSIFIED status owns currentness: an effective outcome bound to an
+    // older accepted-Plan generation is `unknown` until the ONE impact owner
+    // proves carry / invalidate — a superseded or unproven older outcome never
+    // fabricates a redo or a carry (§2.0 / C2 ①).
     if (acceptedStatus(taskId) === 'unknown') {
       barrierFail(
         `task ${JSON.stringify(taskId)} carries a durable accepted outcome that cannot be proven current or carried forward under the current accepted Plan (missing / unresolved replan-impact evidence) — explicit unknown, no automatic redo (§2.0 / C2 ①)`,

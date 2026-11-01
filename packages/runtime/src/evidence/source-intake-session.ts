@@ -1,0 +1,1117 @@
+/**
+ * S41-A-T01 / PO-S41-A-01..06 — the intake-local, CALL-SCOPED source production
+ * of the EXISTING `proofloop evidence publish` path.
+ *
+ * What this module owns (and what it deliberately does not):
+ *  - On-demand preparation. The parent Pi session is located ONLY from the
+ *    shell-tool-injected `PI_SESSION_FILE` / `PI_SESSION_ID` context — never from
+ *    a workspace "latest session", a peer/private session, a publish request
+ *    self-report or an inherited shared view. Nothing is persisted about the
+ *    locator: the derived locator/context belongs to THIS call and is handed to
+ *    the existing intake owner (`observeSourceIntake`) as a plain argument, so no
+ *    `process.env` value is ever written (PO-S41-A-04).
+ *  - One shared extraction/correspondence implementation. The receiver's OWN
+ *    native branch entries (a successful `herdr_link_send` tool call + its
+ *    `{status:'sent'}` result, and a real inbound `herdr-link/1` delivery) and
+ *    the EXISTING minimal capture entries (`proofloop:source_intake_event`, the
+ *    bounded Host `tool_result` hook's frozen SUCCESSFUL-SEND facts) are replayed
+ *    through the SAME closed SPV dispatch/Result validators used by the Host
+ *    adapter. A capture entry only ever preserves a send: a capture entry that
+ *    claims `kind:'inbound'` is a copy, never a new event, so it contributes no
+ *    inbound record (real inbound comes only from the native delivery). The
+ *    candidate digest comes from the dispatch's OWN
+ *    `(git_basis.head, candidate_plan_ref)` exact Git blob bytes — never the
+ *    worktree, never the latest HEAD. One native id counts once even when both
+ *    representations exist; genuinely distinct ids stay distinct (so a real
+ *    duplicate send/delivery still reaches the intake owner as ambiguity).
+ *  - Session isolation. The derived schema-v2 view path is keyed by the session
+ *    identity hash (never by workspace order), stays inside the addressed Host
+ *    session root, never aliases the native `.jsonl`, and is replaced as a whole
+ *    (tmp + rename) so no reader can observe a half view. Two identities never
+ *    alias one path; the same identity always rebuilds one complete view.
+ *  - Strict isolation of a supplied locator. A failed parent-session derivation
+ *    is returned as its own typed failure and NEVER falls back to a
+ *    caller/inherited `PROOFLOOP_*` locator (an inherited triple is exactly
+ *    such a name, so it could otherwise select another session's view). A
+ *    supplied locator can only ever RESTATE this call's own parent session
+ *    record (same native file / identity / root), which grants no capability;
+ *    anything else is refused with the derivation's own code and a reason that
+ *    names the refused locator. With no parent context there is no locator
+ *    channel at all.
+ *  - Honest failure. Header identity / cwd / file preconditions / parsing
+ *    failures and failed writes are typed with the intake owner's EXISTING
+ *    closed code set (`INTAKE.*`) — a parse failure is never folded into a legal
+ *    empty record set, and a failed write never falls back to a previously
+ *    successful view.
+ *  - Honest carrier failure, scoped to PRESENTATION. A delivery owes a typed
+ *    `INTAKE.UNREADABLE` only when it PRESENTS a Result for a dispatch token
+ *    this branch knows — i.e. the presented JSON object is closed-Result-shaped
+ *    (its own `actionToken` field names that token AND it has a `verdict`) but
+ *    cannot be closed (a closed-set failure, or an unparseable segment that is
+ *    itself a Result attempt because it carries the `verdict` marker and the
+ *    token). It is never a silently absent record (`INTAKE.RECORD_MISSING`) in
+ *    that case. Everything else keeps the existing semantics (no record, no
+ *    error): a token restated in prose, a `herdr-link/1` envelope, and a
+ *    candidate-plan notice / dispatch echo / ACK / task summary that merely
+ *    mentions the token in a JSON field are NOT Result presentations — a real
+ *    session carries many of them, and treating them as carriers would reject
+ *    every later publish that uses the same token.
+ *  - The retired shared view `<sessionRoot>/proofloop-source-view.json` is never
+ *    read, upgraded, overwritten or auto-cleaned: this module writes a different
+ *    (identity-keyed) file name and refuses to address the retired one.
+ *
+ * Honest limits (shared declaration ③): no same-UID/alias tamper-proofing claim;
+ * no proof that the peer executed its Role Skill; a session record observed while
+ * the Host is still appending a torn last line is a typed `INTAKE.UNREADABLE`
+ * (never a silently truncated record set); the real Host capture hook itself is
+ * a separate `.pi/**` boundary owned by Brain.
+ */
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { validateSpvDispatchEnvelope, validateSpvResultEnvelope } from '../envelope/spv-result';
+import { isNonEmptyString } from '../mes/semantic-event-common';
+import {
+  SOURCE_INTAKE_KNOWN_SCHEMA_VERSIONS,
+  SOURCE_INTAKE_TRANSCRIPT_ENV,
+  type SourceIntakeEnv,
+  type SourceIntakeErrorCode,
+  type SourceIntakeHostContext,
+} from './source-intake';
+
+/** Durable session-entry type carrying ONE real native event's frozen facts (existing Host capture entry). */
+export const SOURCE_INTAKE_CAPTURE_ENTRY_TYPE = 'proofloop:source_intake_event';
+
+/** Pi's own Host session locators — injected by pi into every tool subprocess (parent context, addressing only). */
+export const SOURCE_INTAKE_PARENT_SESSION_FILE_ENV = 'PI_SESSION_FILE';
+export const SOURCE_INTAKE_PARENT_SESSION_ID_ENV = 'PI_SESSION_ID';
+
+/** The identity-keyed derived view name (deliberately NOT the retired shared view name). */
+export const SOURCE_INTAKE_SESSION_VIEW_FILE_PREFIX = 'proofloop-source-view-v2.';
+/** The retired shared view file name: never read, upgraded, overwritten or auto-cleaned. */
+export const SOURCE_INTAKE_RETIRED_SHARED_VIEW_FILE = 'proofloop-source-view.json';
+
+const SEND_TOOL_NAME = 'herdr_link_send';
+const LINK_PROTOCOL_ID = 'herdr-link/1';
+const INBOUND_MARKER = `[${LINK_PROTOCOL_ID}]`;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+/** The schema version this module derives (the intake owner's newest known version). */
+const DERIVED_VIEW_SCHEMA_VERSION = SOURCE_INTAKE_KNOWN_SCHEMA_VERSIONS[SOURCE_INTAKE_KNOWN_SCHEMA_VERSIONS.length - 1];
+
+// ---------------------------------------------------------------------------
+// Frozen native facts (ONE shape shared with the Host capture hook)
+// ---------------------------------------------------------------------------
+
+export interface SourceIntakeDispatchFacts {
+  readonly kind: 'dispatch';
+  readonly native_key: string;
+  readonly dispatch_token: string;
+  readonly candidate_ref: string;
+  readonly candidate_digest: string;
+  readonly verdict: string;
+  readonly git_head: string;
+  readonly stage_id: string;
+  readonly recipient: string;
+}
+
+/**
+ * The correspondence fields a Result delivery must share with the dispatch it
+ * answers (`.agents/` intake owner: token + recipient/sender + head +
+ * candidate ref + stage). ONE shape so the SAME `corresponds` owner decides a
+ * bare inbound fact AND a wrapper observation (S43-R-002).
+ */
+export interface SourceIntakeCorrespondence {
+  readonly dispatch_token: string;
+  readonly candidate_ref: string;
+  readonly git_head: string;
+  readonly stage_id: string;
+  readonly sender: string;
+}
+
+export interface SourceIntakeInboundFacts extends SourceIntakeCorrespondence {
+  readonly kind: 'inbound';
+  readonly native_key: string;
+  readonly verdict: string;
+}
+
+export type SourceIntakeNativeFacts = SourceIntakeDispatchFacts | SourceIntakeInboundFacts;
+
+/** One schema-v2 four-tuple source record (the intake owner's closed record shape). */
+export interface SourceIntakeSessionRecord {
+  readonly kind: 'dispatch' | 'inbound';
+  readonly dispatch_token: string;
+  readonly candidate_ref: string;
+  readonly candidate_digest: string;
+  readonly verdict: string;
+}
+
+/** The transport envelope of a real inbound delivery (transport shape, not a ProofLoop schema). */
+export interface SourceIntakeLinkEnvelope {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly message: string;
+}
+
+/**
+ * A caller/inherited locator offered for THIS call's source (never derived).
+ *
+ * It is NOT a source in its own right any more: strict session isolation means
+ * a locator can never select a session this call does not already address, so
+ * this shape only lets the preparation name a REFUSED locator (the retired
+ * shared view, or another session's locator) with a typed reason.
+ */
+export interface SourceIntakeExplicitLocator {
+  readonly transcript: string;
+  readonly session_root: string;
+  readonly session_identity: string;
+}
+
+export interface SourceIntakePreparedIntake {
+  readonly env: Readonly<Record<string, string>>;
+  readonly host: SourceIntakeHostContext;
+}
+
+/** Closed preparation result: a call-scoped intake context, or a typed no-write with the owner's existing code set. */
+export type SourceIntakePreparation =
+  | {
+      readonly ok: true;
+      readonly source: 'parent_session';
+      /** The identity-keyed derived view this call's intake reads. */
+      readonly view_file: string;
+      /**
+       * Wrapper mis-send observations of this call's own parent-session source
+       * (S43-B-T01 / PO-S43-B-02). Pure in-memory evidence about the deliveries
+       * that hid a closed packet inside a CLI wrapper: never a record, never
+       * persisted, never a new source.
+       */
+      readonly wrapper_presentations: readonly SourceIntakeWrapperPresentation[];
+      /**
+       * The successful dispatches THIS branch really sent (the frozen send
+       * facts). A wrapper observation can only be named as THIS call's
+       * mis-send when it matches one of these on the full declared
+       * correspondence (`corresponds`) — a foreign sender / candidate / head /
+       * stage with the same token is never this dispatch (S43-R-002).
+       */
+      readonly dispatch_facts: readonly SourceIntakeDispatchFacts[];
+      readonly intake: SourceIntakePreparedIntake;
+    }
+  | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+function failure(code: SourceIntakeErrorCode, reason: string): { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string } {
+  return { ok: false, code, reason };
+}
+
+// ---------------------------------------------------------------------------
+// Identity-keyed, session-isolated view path
+// ---------------------------------------------------------------------------
+
+/**
+ * Derive the session-isolated view path: a hex identity digest inside the
+ * addressed Host session root. The identity is never interpolated into the path,
+ * so path-special characters / `..` / separators can never move the view out of
+ * its own session root or alias the native `.jsonl` record.
+ */
+export function deriveSessionViewPath(sessionRoot: string, sessionIdentity: string): string {
+  const digest = crypto.createHash('sha256').update(sessionIdentity, 'utf8').digest('hex');
+  return path.join(sessionRoot, `${SOURCE_INTAKE_SESSION_VIEW_FILE_PREFIX}${digest}.json`);
+}
+
+function isInside(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+// ---------------------------------------------------------------------------
+// Native branch selection (the receiver's OWN branch only)
+// ---------------------------------------------------------------------------
+
+type EntryRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): EntryRecord | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as EntryRecord) : undefined;
+}
+
+/**
+ * The active branch of a Host-written session JSONL: the `parentId` chain that
+ * ends at the last recorded entry (the Host's own leaf). A side branch never
+ * contributes a source record.
+ */
+export function selectActiveSessionBranch(entries: readonly unknown[]): readonly EntryRecord[] {
+  const records: EntryRecord[] = [];
+  const byId = new Map<string, EntryRecord>();
+  for (const entry of entries) {
+    const record = asRecord(entry);
+    if (record === undefined) continue;
+    records.push(record);
+    const id = record.id;
+    if (isNonEmptyString(id)) byId.set(id, record);
+  }
+  if (byId.size === 0) return records;
+  const leaf = [...records].reverse().find((record) => isNonEmptyString(record.id));
+  if (leaf === undefined) return records;
+  const branch: EntryRecord[] = [];
+  const seen = new Set<string>();
+  let current: EntryRecord | undefined = leaf;
+  while (current !== undefined) {
+    const id = current.id;
+    const key = isNonEmptyString(id) ? id : undefined;
+    if (key !== undefined) {
+      if (seen.has(key)) break;
+      seen.add(key);
+    }
+    branch.push(current);
+    const parentId: unknown = current.parentId;
+    current = isNonEmptyString(parentId) ? byId.get(parentId) : undefined;
+  }
+  return branch.reverse();
+}
+
+// ---------------------------------------------------------------------------
+// Shared extraction / correspondence (the ONLY implementation)
+// ---------------------------------------------------------------------------
+
+/**
+ * One closed brace span carried by a message body (string-aware scan), parsed
+ * or not. The RAW span text is kept so a caller can decide whether a token is
+ * carried INSIDE this span (the only evidence that the span is meant as a
+ * source carrier) — prose elsewhere in the body is never such evidence.
+ */
+type CarriedSpan =
+  | { readonly ok: true; readonly text: string; readonly value: unknown }
+  | { readonly ok: false; readonly text: string; readonly cause: string };
+
+/**
+ * Extract every top-level JSON object span carried by a message body. A span is
+ * reported even when it is NOT valid JSON, so a caller that owes a typed
+ * failure (the inbound Result carrier, PO-S41-A-03) can distinguish "this span
+ * carried unreadable source material" from "this body carried nothing at all" —
+ * a parse failure must never be silently indistinguishable from an absent
+ * carrier.
+ */
+function carriedSpans(text: string): CarriedSpan[] {
+  const spans: CarriedSpan[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') {
+      inString = true;
+      continue;
+    }
+    if (character === '{') {
+      if (depth === 0) start = index;
+      depth += 1;
+      continue;
+    }
+    if (character !== '}') continue;
+    if (depth === 0) continue;
+    depth -= 1;
+    if (depth !== 0 || start < 0) continue;
+    const span = text.slice(start, index + 1);
+    try {
+      spans.push({ ok: true, text: span, value: JSON.parse(span) });
+    } catch {
+      spans.push({ ok: false, text: span, cause: 'the carried brace span is not parseable JSON' });
+    }
+    start = -1;
+  }
+  if (depth > 0 && start >= 0) {
+    spans.push({ ok: false, text: text.slice(start), cause: 'the carried JSON object span is unterminated' });
+  }
+  return spans;
+}
+
+/** The successfully parsed carried objects only (the successful-send dispatch path). */
+function carriedObjects(text: string): unknown[] {
+  const objects: unknown[] = [];
+  for (const span of carriedSpans(text)) {
+    if (span.ok) objects.push(span.value);
+  }
+  return objects;
+}
+
+function textOf(message: unknown): string | undefined {
+  if (typeof message === 'string') return message;
+  const record = asRecord(message);
+  if (record === undefined) return undefined;
+  const content = record.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const block of content) {
+    const part = asRecord(block);
+    if (part !== undefined && part.type === 'text' && typeof part.text === 'string') parts.push(part.text);
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+export function isLinkEnvelope(value: unknown): value is SourceIntakeLinkEnvelope {
+  const candidate = asRecord(value);
+  if (candidate === undefined) return false;
+  return (
+    candidate.protocol === LINK_PROTOCOL_ID &&
+    isNonEmptyString(candidate.id) &&
+    isNonEmptyString(candidate.from) &&
+    isNonEmptyString(candidate.to) &&
+    isNonEmptyString(candidate.message)
+  );
+}
+
+/** Receiver-side counterpart of the delivery wrapper: the envelope keeps exactly the herdr-link/1 fields. */
+export function extractLinkEnvelope(text: string): SourceIntakeLinkEnvelope | undefined {
+  if (!text.includes(INBOUND_MARKER)) return undefined;
+  const lines = text.split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (isLinkEnvelope(parsed)) return parsed;
+    } catch {
+      // not JSON on this line; keep scanning upwards
+    }
+  }
+  return undefined;
+}
+
+/** The successful-send result shape the Host recorded (`{status:'sent', ...}`); anything else is not a dispatch. */
+export function sentResultRecipient(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined;
+  for (const block of content) {
+    const part = asRecord(block);
+    if (part === undefined || part.type !== 'text' || typeof part.text !== 'string') continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(part.text);
+    } catch {
+      continue;
+    }
+    const result = asRecord(parsed);
+    if (result !== undefined && result.status === 'sent' && isNonEmptyString(result.to)) return result.to;
+  }
+  return undefined;
+}
+
+const digestCache = new Map<string, string | undefined>();
+
+/**
+ * Derive the candidate digest from the EXACT Git blob bytes at the packet's own
+ * `(head, ref)`: the object type must be `blob` and SHA-256 covers the raw bytes
+ * (including any trailing newline). A missing object / non-blob / missing repo
+ * leaves the source unaddressable (no record).
+ */
+export function deriveExactBlobDigest(projectRoot: string, head: string, ref: string): string | undefined {
+  const cacheKey = `${projectRoot}\u0000${head}\u0000${ref}`;
+  if (digestCache.has(cacheKey)) return digestCache.get(cacheKey);
+  const object = `${head}:${ref}`;
+  const type = spawnSync('git', ['-C', projectRoot, 'cat-file', '-t', object], { encoding: 'buffer', maxBuffer: 1024 * 1024 });
+  const digest = (() => {
+    if (type.status !== 0) return undefined;
+    if (String(type.stdout ?? '').trim() !== 'blob') return undefined;
+    const blob = spawnSync('git', ['-C', projectRoot, 'cat-file', 'blob', object], { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 });
+    if (blob.status !== 0) return undefined;
+    return crypto.createHash('sha256').update(blob.stdout).digest('hex');
+  })();
+  digestCache.set(cacheKey, digest);
+  return digest;
+}
+
+/** One successful send carrying EXACTLY ONE closed SPV dispatch packet becomes a dispatch fact. */
+export function dispatchFactsFrom(
+  message: string,
+  toolCallId: string,
+  recipient: string,
+  projectRoot: string,
+): SourceIntakeDispatchFacts | undefined {
+  const packets: EntryRecord[] = [];
+  for (const carried of carriedObjects(message)) {
+    try {
+      packets.push(validateSpvDispatchEnvelope(carried));
+    } catch {
+      // not the flow-declared dispatch packet
+    }
+  }
+  if (packets.length !== 1) return undefined;
+  const packet = packets[0];
+  const stageId = packet.stage_id;
+  const mapRef = packet.project_stage_map_ref;
+  const gitBasis = asRecord(packet.git_basis);
+  const scope = asRecord(packet.scope);
+  const head = gitBasis?.head;
+  const candidateRef = packet.candidate_plan_ref;
+  if (packet.project_root !== projectRoot) return undefined;
+  if (!isNonEmptyString(stageId) || scope?.stage !== stageId) return undefined;
+  if (mapRef !== `delivery/project-stage-map.md#${stageId}`) return undefined;
+  if (!isNonEmptyString(head) || !isNonEmptyString(candidateRef)) return undefined;
+  if (!isNonEmptyString(packet.actionToken) || !isNonEmptyString(packet.expected_result)) return undefined;
+  const digest = deriveExactBlobDigest(projectRoot, head, candidateRef);
+  if (digest === undefined) return undefined;
+  return {
+    kind: 'dispatch',
+    native_key: `dispatch:${toolCallId}`,
+    dispatch_token: packet.actionToken,
+    candidate_ref: candidateRef,
+    candidate_digest: digest,
+    verdict: packet.expected_result,
+    git_head: head,
+    stage_id: stageId,
+    recipient,
+  };
+}
+
+/**
+ * Closed interpretation of ONE inbound delivery body:
+ *  - `record` — exactly one closed SPV Result envelope became the inbound fact;
+ *  - `not_a_record` — the delivery does not PRESENT this call's Result: no
+ *    presented JSON is closed-Result-shaped for a known dispatch token (prose
+ *    restatements, `herdr-link/1` envelopes, candidate-plan notices, dispatch
+ *    echoes, ACKs and task summaries all stay here), or it presents several
+ *    distinct closed Results (pre-existing duplicate/ambiguity semantics for
+ *    the intake owner);
+ *  - `unreadable` — the delivery PRESENTS a Result for a known dispatch token
+ *    (a Result-shaped object whose own `actionToken` names it, or an
+ *    unparseable segment carrying both the token and the `verdict` marker) but
+ *    it cannot become a closed Result (invalid JSON, a non-closed envelope, or
+ *    a closed envelope without the required correspondence fields).
+ *    PO-S41-A-03: such a presentation is a typed `INTAKE.UNREADABLE`, never an
+ *    empty record set (never `INTAKE.RECORD_MISSING`).
+ */
+export type SourceIntakeInboundInterpretation =
+  | { readonly outcome: 'record'; readonly facts: SourceIntakeInboundFacts }
+  | { readonly outcome: 'not_a_record' }
+  | { readonly outcome: 'unreadable'; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+/** The closed-set failure cause of one carried span (schema-level only, never body content). */
+function resultEnvelopeCause(error: unknown): string {
+  const code = asRecord(error)?.code;
+  return `not the closed spv_result envelope${typeof code === 'string' ? ` (${code})` : ''}`;
+}
+
+/** The closed Result's own marker: a presented Result always names a verdict. */
+const RESULT_VERDICT_MARKER_RE = /"verdict"\s*:/u;
+
+/**
+ * Strip ONE surrounding code fence when the WHOLE text is a single fenced block
+ * (` ```json … ``` `). Peers routinely fence the JSON they present.
+ */
+function unfenced(text: string): string {
+  const trimmed = text.trim();
+  const fenced = /^```[A-Za-z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/u.exec(trimmed);
+  return fenced === null ? trimmed : fenced[1].trim();
+}
+
+/** Parse a whole text as EXACTLY ONE JSON value (fence-tolerant), else `undefined`. */
+function wholeJsonValue(text: string): unknown {
+  try {
+    return JSON.parse(unfenced(text)) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The texts one delivery can PRESENT a Result in: its own body, plus (recursively,
+ * bounded) the `message` of any `herdr-link/1` envelope it is. A real delivery is
+ * normally an envelope whose `message` is the peer's own content.
+ */
+function inboundPayloadTexts(body: string): string[] {
+  const texts: string[] = [];
+  let current = body;
+  for (let depth = 0; depth < 3; depth += 1) {
+    texts.push(current);
+    const whole = wholeJsonValue(current);
+    if (!isLinkEnvelope(whole)) return texts;
+    current = whole.message;
+  }
+  return texts;
+}
+
+/**
+ * The JSON segments one payload text carries, in order: the whole text when it
+ * parses as exactly one JSON value (a bare Result body), otherwise every
+ * top-level brace span it carries (prose around fenced blocks stays prose).
+ */
+function payloadSegments(text: string): CarriedSpan[] {
+  const whole = wholeJsonValue(text);
+  if (whole !== undefined) return [{ ok: true, text: unfenced(text), value: whole }];
+  return carriedSpans(text);
+}
+
+// ---------------------------------------------------------------------------
+// Wrapper mis-send observation (S43-B-T01 / PO-S43-B-02)
+// ---------------------------------------------------------------------------
+
+/**
+ * The closed wrapper shapes a delivery can carry a constructed packet inside.
+ * Both are mistakes of the SENDER's transport, never ProofLoop schemas: the CLI
+ * `{kind, payload}` request body and the canonical CLI result envelope
+ * (`{ok, command, result, …}`). The intake never unbundles either of them.
+ */
+export type SourceIntakeWrapperKind = 'kind_payload' | 'cli_envelope';
+
+/**
+ * ONE real inbound delivery that presented a CLOSED packet for this branch ONLY
+ * inside a wrapper. It is a pure observation of the delivery body: it is NOT a
+ * record, it adds no fact, and the exactly-one dispatch + exactly-one inbound
+ * counting is unchanged.
+ */
+export interface SourceIntakeWrapperPresentation extends SourceIntakeCorrespondence {
+  readonly envelope_id: string;
+  readonly wrapper: SourceIntakeWrapperKind;
+  /** The closed carried packet kind the wrapper hid (`spv_result` | `spv_dispatch`). */
+  readonly packet_kind: string;
+}
+
+/** The wrapper body's inner payload, or `undefined` when the value is no wrapper. */
+function wrapperInnerPayload(value: unknown): { readonly wrapper: SourceIntakeWrapperKind; readonly inner: unknown } | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  // The CLI request wrapper is EXACTLY `{kind, payload}`.
+  if (isNonEmptyString(record.kind) && asRecord(record.payload) !== undefined && Object.keys(record).length === 2) {
+    return { wrapper: 'kind_payload', inner: record.payload };
+  }
+  // The canonical CLI result envelope: `{ok, command, result, findings, …}`.
+  if (typeof record.ok === 'boolean' && asRecord(record.command) !== undefined && 'result' in record) {
+    return { wrapper: 'cli_envelope', inner: record.result };
+  }
+  return undefined;
+}
+
+/** The closed packet kinds a wrapper can hide (the SAME closed family validators). */
+const WRAPPER_CARRIED_PACKETS: readonly (readonly [string, (value: unknown) => unknown])[] = [
+  ['spv_result', validateSpvResultEnvelope],
+  ['spv_dispatch', validateSpvDispatchEnvelope],
+];
+
+/**
+ * The CLOSED packets this delivery presented ONLY inside a wrapper. Empty when
+ * the delivery carries no wrapper, or when the wrapper's inner value does not
+ * close as one of the known packets (a malformed inner body is never claimed as
+ * a wrapper mis-send).
+ */
+function wrapperPresentationsFrom(body: string, envelope: SourceIntakeLinkEnvelope): SourceIntakeWrapperPresentation[] {
+  const presentations: SourceIntakeWrapperPresentation[] = [];
+  for (const payload of inboundPayloadTexts(body)) {
+    for (const span of payloadSegments(payload)) {
+      if (!span.ok) continue;
+      const wrapper = wrapperInnerPayload(span.value);
+      if (wrapper === undefined) continue;
+      for (const [packetKind, validate] of WRAPPER_CARRIED_PACKETS) {
+        let packet: EntryRecord | undefined;
+        try {
+          packet = asRecord(validate(wrapper.inner));
+        } catch {
+          // not this closed packet kind
+          continue;
+        }
+        if (packet === undefined) continue;
+        const token = packet.actionToken;
+        const candidateRef = packet.candidate_plan_ref;
+        const stageId = packet.stage_id;
+        const innerHead = asRecord(packet.git_basis)?.head;
+        if (!isNonEmptyString(token) || !isNonEmptyString(candidateRef) || !isNonEmptyString(stageId) || !isNonEmptyString(innerHead)) continue;
+        presentations.push({
+          envelope_id: envelope.id,
+          sender: envelope.from,
+          wrapper: wrapper.wrapper,
+          packet_kind: packetKind,
+          dispatch_token: token,
+          candidate_ref: candidateRef,
+          git_head: innerHead,
+          stage_id: stageId,
+        });
+        break;
+      }
+    }
+  }
+  return presentations;
+}
+
+/** One real inbound delivery PRESENTING exactly one closed SPV Result envelope becomes an inbound fact. */
+export function inboundFactsFrom(
+  body: string,
+  envelope: SourceIntakeLinkEnvelope,
+  knownDispatchTokens: readonly string[],
+): SourceIntakeInboundInterpretation {
+  const results: EntryRecord[] = [];
+  const causes: string[] = [];
+  const mentioned = new Set<string>();
+  for (const payload of inboundPayloadTexts(body)) {
+    for (const span of payloadSegments(payload)) {
+      if (!span.ok) {
+        // An unparseable segment owes the typed failure ONLY when it is a Result
+        // PRESENTATION attempt: it names a known dispatch token AND carries the
+        // closed Result's own `verdict` marker. A corrupt candidate-plan notice,
+        // dispatch echo or ACK is not a presented Result and stays "no record".
+        const carriedTokens = knownDispatchTokens.filter((token) => span.text.includes(token));
+        if (carriedTokens.length === 0 || !RESULT_VERDICT_MARKER_RE.test(span.text)) continue;
+        for (const token of carriedTokens) mentioned.add(token);
+        causes.push(span.cause);
+        continue;
+      }
+      const candidate = asRecord(span.value);
+      const token = candidate !== undefined && typeof candidate.actionToken === 'string' ? candidate.actionToken : undefined;
+      // PRESENTATION, not mention: only a closed-Result-SHAPED object (its own
+      // `actionToken` field naming THIS branch's dispatch token, plus a `verdict`
+      // field) can become — or fail to become — this call's record. A peer's
+      // candidate-plan notice, dispatch echo, ACK or summary can carry the token
+      // in a field and is still never a Result presentation.
+      if (candidate === undefined || token === undefined || !('verdict' in candidate)) continue;
+      if (!knownDispatchTokens.includes(token)) continue;
+      try {
+        results.push(validateSpvResultEnvelope(candidate));
+      } catch (error) {
+        mentioned.add(token);
+        causes.push(resultEnvelopeCause(error));
+      }
+    }
+  }
+  // More than one closed Result in ONE delivery body keeps the pre-existing
+  // duplicate semantics (no fact; a genuinely duplicate DELIVERY with its own
+  // envelope id still reaches the intake owner as a real ambiguity).
+  if (results.length > 1) return { outcome: 'not_a_record' };
+  if (results.length === 0) {
+    // Only a Result PRESENTATION that cannot be closed owes the typed failure; a
+    // delivery that presents nothing (or mentions a token only in prose / in a
+    // non-Result JSON) keeps the existing "no record" semantics.
+    if (mentioned.size === 0) return { outcome: 'not_a_record' };
+    const causeText = causes.length > 0 ? [...new Set(causes)].join('; ') : 'the presented segment is not a closed spv_result envelope';
+    return {
+      outcome: 'unreadable',
+      code: 'INTAKE.UNREADABLE',
+      reason: `the inbound delivery ${JSON.stringify(envelope.id)} presents dispatch token ${[...mentioned]
+        .map((token) => JSON.stringify(token))
+        .join(', ')} as a Result but it cannot become a closed SPV Result envelope (${causeText}) — a presented Result that cannot be closed is a typed unreadable source, never an empty record set`,
+    };
+  }
+  const result = results[0];
+  const gitBasis = asRecord(result.git_basis);
+  const head = gitBasis?.head;
+  const missing: string[] = [];
+  if (!isNonEmptyString(result.actionToken)) missing.push('actionToken');
+  if (!isNonEmptyString(result.candidate_plan_ref)) missing.push('candidate_plan_ref');
+  if (!isNonEmptyString(result.stage_id)) missing.push('stage_id');
+  if (!isNonEmptyString(result.verdict)) missing.push('verdict');
+  if (!isNonEmptyString(head)) missing.push('git_basis.head');
+  if (missing.length > 0) {
+    return {
+      outcome: 'unreadable',
+      code: 'INTAKE.UNREADABLE',
+      reason: `the inbound delivery ${JSON.stringify(envelope.id)} carries a closed spv_result envelope without the required correspondence fields (${missing.join(', ')}) — a target source carrier that cannot close the Result correspondence is a typed unreadable source, never an empty record set`,
+    };
+  }
+  return {
+    outcome: 'record',
+    facts: {
+      kind: 'inbound',
+      native_key: `inbound:${envelope.id}`,
+      dispatch_token: result.actionToken as string,
+      candidate_ref: result.candidate_plan_ref as string,
+      verdict: result.verdict as string,
+      git_head: head as string,
+      stage_id: result.stage_id as string,
+      sender: envelope.from,
+    },
+  };
+}
+
+/** A Result delivery corresponds to a dispatch only on the full declared correspondence. */
+export function corresponds(dispatch: SourceIntakeDispatchFacts, delivered: SourceIntakeCorrespondence): boolean {
+  return (
+    dispatch.dispatch_token === delivered.dispatch_token &&
+    dispatch.recipient === delivered.sender &&
+    dispatch.git_head === delivered.git_head &&
+    dispatch.candidate_ref === delivered.candidate_ref &&
+    dispatch.stage_id === delivered.stage_id
+  );
+}
+
+function isNativeFacts(value: unknown): value is SourceIntakeNativeFacts {
+  const facts = asRecord(value);
+  if (facts === undefined) return false;
+  if (facts.kind !== 'dispatch' && facts.kind !== 'inbound') return false;
+  for (const field of ['native_key', 'dispatch_token', 'candidate_ref', 'verdict', 'git_head', 'stage_id']) {
+    if (!isNonEmptyString(facts[field])) return false;
+  }
+  if (!/^[0-9a-f]{40}$/.test(facts.git_head as string)) return false;
+  if (facts.kind === 'dispatch') {
+    return (
+      isNonEmptyString(facts.candidate_digest) &&
+      SHA256_RE.test(facts.candidate_digest) &&
+      isNonEmptyString(facts.recipient)
+    );
+  }
+  return isNonEmptyString(facts.sender);
+}
+
+/**
+ * Closed replay outcome: the frozen native facts of this call's own branch, or
+ * a typed unreadable source. A carried target-Result span that cannot become a
+ * closed Result (PO-S41-A-03) is a typed failure of the whole replay — it is
+ * never folded into a legal (possibly empty) fact set.
+ */
+export type SourceIntakeReplayResult =
+  | {
+      readonly ok: true;
+      readonly facts: readonly SourceIntakeNativeFacts[];
+      /**
+       * Wrapper mis-send observations of THIS branch (S43-B-T01 / PO-S43-B-02):
+       * deliveries that hid a closed packet inside a CLI wrapper. Observations
+       * only — they add no fact and change no counting.
+       */
+      readonly wrapper_presentations: readonly SourceIntakeWrapperPresentation[];
+    }
+  | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+/**
+ * Replay the active branch: the existing minimal capture entries FIRST (they are
+ * the Host hook's frozen SUCCESSFUL-SEND facts, authoritative when the native
+ * record of the same native id is bounded/truncated), then the native events,
+ * deduped by native id. A capture entry never supplies an inbound fact (see
+ * below). A genuinely distinct duplicate keeps its own id and therefore stays a
+ * real duplicate for the intake owner.
+ */
+export function replaySessionFacts(branch: readonly EntryRecord[], projectRoot: string): SourceIntakeReplayResult {
+  const byKey = new Map<string, SourceIntakeNativeFacts>();
+  for (const entry of branch) {
+    if (entry.type !== 'custom' || entry.customType !== SOURCE_INTAKE_CAPTURE_ENTRY_TYPE) continue;
+    const data = entry.data;
+    if (!isNativeFacts(data)) continue;
+    // A capture entry may only preserve a SUCCESSFUL SEND. A capture entry that
+    // claims `kind:'inbound'` is a COPY of a native event, never a new event:
+    // S41 requires "只接受自身成功 send 与真实 inbound … 不能把旁支、compaction
+    // summary、模型改写或 custom 条目副本当作新事件" and "真实 inbound 仍取自身原生
+    // delivery". Such a copy therefore contributes no fact, no error and no known
+    // dispatch token; the inbound record can only come from pass 2 below.
+    if (data.kind !== 'dispatch') continue;
+    if (!byKey.has(data.native_key)) byKey.set(data.native_key, data);
+  }
+  const sentByToolCallId = new Map<string, unknown>();
+  for (const entry of branch) {
+    const message = entryRecordMessage(entry);
+    if (message?.role !== 'toolResult' || message.toolName !== SEND_TOOL_NAME) continue;
+    if (message.isError === true) continue;
+    const toolCallId = message.toolCallId;
+    if (!isNonEmptyString(toolCallId)) continue;
+    if (!sentByToolCallId.has(toolCallId)) sentByToolCallId.set(toolCallId, message.content);
+  }
+  // Pass 1 — the native sends of this branch (assistant tool call + its OWN
+  // successful `{status:'sent', to}` result), deduped by native id.
+  for (const entry of branch) {
+    const message = entryRecordMessage(entry);
+    if (message === undefined || message.role !== 'assistant') continue;
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      const call = asRecord(block);
+      if (call === undefined || call.type !== 'toolCall' || call.name !== SEND_TOOL_NAME) continue;
+      const toolCallId = call.id;
+      if (!isNonEmptyString(toolCallId)) continue;
+      const key = `dispatch:${toolCallId}`;
+      if (byKey.has(key)) continue;
+      const input = asRecord(call.arguments);
+      const carried = input?.message;
+      const recipient = input?.to;
+      if (typeof carried !== 'string' || !isNonEmptyString(recipient)) continue;
+      const sent = sentResultRecipient(sentByToolCallId.get(toolCallId));
+      if (sent === undefined || sent !== recipient) continue;
+      const dispatch = dispatchFactsFrom(carried, toolCallId, recipient, projectRoot);
+      if (dispatch !== undefined) byKey.set(key, dispatch);
+    }
+  }
+  // The dispatch tokens this branch knows (capture facts + native sends, in
+  // branch order): only a delivery that LITERALLY carries one of them owes the
+  // typed unreadable-carrier failure below.
+  const knownDispatchTokens = [
+    ...new Set([...byKey.values()].filter((facts) => facts.kind === 'dispatch').map((facts) => facts.dispatch_token)),
+  ];
+  // Wrapper mis-send observations of the SAME pass: a delivery that hides a
+  // closed packet inside a CLI wrapper contributes NO record (counting is
+  // unchanged) but is remembered so a missing-record rejection can name it.
+  const wrapperPresentations: SourceIntakeWrapperPresentation[] = [];
+  // Pass 2 — the real inbound deliveries. A delivery whose body literally
+  // carries a known dispatch token but cannot become a closed Result is a
+  // typed INTAKE.UNREADABLE (PO-S41-A-03), never a silently absent record.
+  for (const entry of branch) {
+    const message = entryRecordMessage(entry);
+    if (message === undefined || message.role !== 'user') continue;
+    const text = textOf(message);
+    if (text === undefined) continue;
+    const envelope = extractLinkEnvelope(text);
+    if (envelope === undefined) continue;
+    const key = `inbound:${envelope.id}`;
+    if (byKey.has(key)) continue;
+    const interpretation = inboundFactsFrom(envelope.message, envelope, knownDispatchTokens);
+    if (interpretation.outcome === 'unreadable') {
+      return { ok: false, code: interpretation.code, reason: interpretation.reason };
+    }
+    if (interpretation.outcome === 'record') byKey.set(key, interpretation.facts);
+    if (interpretation.outcome === 'not_a_record') {
+      wrapperPresentations.push(...wrapperPresentationsFrom(envelope.message, envelope));
+    }
+  }
+  return { ok: true, facts: [...byKey.values()], wrapper_presentations: wrapperPresentations };
+}
+
+function entryRecordMessage(entry: EntryRecord): EntryRecord | undefined {
+  if (entry.type !== 'message') return undefined;
+  return asRecord(entry.message);
+}
+
+/** Project the frozen native facts onto the schema-v2 four-tuple source records. */
+export function projectSourceRecords(facts: readonly SourceIntakeNativeFacts[]): SourceIntakeSessionRecord[] {
+  const dispatches = facts.filter((entry): entry is SourceIntakeDispatchFacts => entry.kind === 'dispatch');
+  const records: SourceIntakeSessionRecord[] = dispatches.map((dispatch) => ({
+    kind: 'dispatch',
+    dispatch_token: dispatch.dispatch_token,
+    candidate_ref: dispatch.candidate_ref,
+    candidate_digest: dispatch.candidate_digest,
+    verdict: dispatch.verdict,
+  }));
+  for (const inbound of facts) {
+    if (inbound.kind !== 'inbound') continue;
+    const dispatch = dispatches.find((candidate) => corresponds(candidate, inbound));
+    if (dispatch === undefined) continue;
+    records.push({
+      kind: 'inbound',
+      dispatch_token: inbound.dispatch_token,
+      candidate_ref: inbound.candidate_ref,
+      candidate_digest: dispatch.candidate_digest,
+      verdict: inbound.verdict,
+    });
+  }
+  return records;
+}
+
+// ---------------------------------------------------------------------------
+// Parent session parsing (read-only) + on-demand preparation
+// ---------------------------------------------------------------------------
+
+interface ParsedSession {
+  readonly session_identity: string;
+  readonly cwd: string;
+  readonly branch: readonly EntryRecord[];
+}
+
+type ParsedSessionResult = { readonly ok: true; readonly value: ParsedSession } | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+function parseParentSession(raw: string, file: string): ParsedSessionResult {
+  const lines = raw.split('\n').filter((line) => line.trim().length > 0);
+  if (lines.length === 0) return failure('INTAKE.UNREADABLE', `the parent session source at ${JSON.stringify(file)} is empty (no session header)`);
+  const parsed: unknown[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    try {
+      parsed.push(JSON.parse(lines[index]));
+    } catch {
+      return failure('INTAKE.UNREADABLE', `cannot parse the parent session JSONL at ${JSON.stringify(file)} (line ${index + 1}: not JSON) — a parse failure is never an empty record set`);
+    }
+  }
+  const header = asRecord(parsed[0]);
+  if (header === undefined || header.type !== 'session') {
+    return failure('INTAKE.UNREADABLE', `the parent session source at ${JSON.stringify(file)} does not start with a session header`);
+  }
+  if (!isNonEmptyString(header.id) || !isNonEmptyString(header.cwd)) {
+    return failure('INTAKE.UNREADABLE', `the parent session header at ${JSON.stringify(file)} carries no session identity / cwd`);
+  }
+  return {
+    ok: true,
+    value: {
+      session_identity: header.id,
+      cwd: header.cwd,
+      branch: selectActiveSessionBranch(parsed.slice(1)),
+    },
+  };
+}
+
+function writeSessionView(
+  viewFile: string,
+  sessionIdentity: string,
+  projectRoot: string,
+  records: readonly SourceIntakeSessionRecord[],
+): { readonly ok: true } | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string } {
+  const body = {
+    schema_version: DERIVED_VIEW_SCHEMA_VERSION,
+    session_identity: sessionIdentity,
+    cwd: projectRoot,
+    records,
+  };
+  const directory = path.dirname(viewFile);
+  const temporary = path.join(
+    directory,
+    `.${path.basename(viewFile)}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  try {
+    fs.mkdirSync(directory, { recursive: true });
+  } catch {
+    return failure('INTAKE.UNREADABLE', `cannot prepare the session root directory ${JSON.stringify(directory)} for this call's derived view`);
+  }
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(body, null, 2)}\n`, 'utf8');
+    fs.renameSync(temporary, viewFile);
+    return { ok: true };
+  } catch {
+    try {
+      fs.rmSync(temporary, { force: true });
+    } catch {
+      // best effort only: a failed write leaves the previous view untouched and unused
+    }
+    return failure('INTAKE.UNREADABLE', `cannot persist this call's derived source view at ${JSON.stringify(viewFile)} — a failed write never falls back to a previous view`);
+  }
+}
+
+/**
+ * Prepare THIS call's intake context from the parent Pi session's own native
+ * branch + minimal capture entries (on demand, no persistence of the locator).
+ */
+export function prepareParentSessionSource(projectRoot: string, env: SourceIntakeEnv): SourceIntakePreparation {
+  const resolvedRoot = path.resolve(projectRoot);
+  const sessionFile = env[SOURCE_INTAKE_PARENT_SESSION_FILE_ENV];
+  const sessionIdentity = env[SOURCE_INTAKE_PARENT_SESSION_ID_ENV];
+  if (!isNonEmptyString(sessionFile) || !isNonEmptyString(sessionIdentity)) {
+    return failure(
+      'INTAKE.NO_LOCATOR',
+      `no parent session context in the process/Host context (env ${SOURCE_INTAKE_PARENT_SESSION_FILE_ENV} / ${SOURCE_INTAKE_PARENT_SESSION_ID_ENV}) — the source never comes from a workspace "latest session"`,
+    );
+  }
+  const resolvedFile = path.resolve(sessionFile);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(resolvedFile);
+  } catch {
+    return failure('INTAKE.UNREADABLE', `cannot stat the parent session source at ${JSON.stringify(resolvedFile)}`);
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    return failure('INTAKE.NOT_REGULAR', `the parent session source at ${JSON.stringify(resolvedFile)} is not a regular non-symlink file`);
+  }
+  // The session record must live inside its own Host session root (root-bound
+  // addressing; a path that escapes it is never this call's source).
+  const resolvedSessionRoot = path.dirname(resolvedFile);
+  let realFile: string;
+  let realRoot: string;
+  try {
+    realFile = fs.realpathSync(resolvedFile);
+    realRoot = fs.realpathSync(resolvedSessionRoot);
+  } catch {
+    return failure('INTAKE.OUTSIDE_SESSION_ROOT', `cannot resolve realpaths of the parent session source / session root: ${resolvedFile}`);
+  }
+  if (!isInside(realFile, realRoot)) {
+    return failure('INTAKE.OUTSIDE_SESSION_ROOT', `the parent session source ${JSON.stringify(resolvedFile)} is outside its session root ${JSON.stringify(resolvedSessionRoot)}`);
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(resolvedFile, 'utf8');
+  } catch {
+    return failure('INTAKE.UNREADABLE', `cannot read the parent session source at ${JSON.stringify(resolvedFile)}`);
+  }
+  const parsed = parseParentSession(raw, resolvedFile);
+  if (!parsed.ok) return parsed;
+  // Strict header identity equality: the expected parent identity is never
+  // re-filled from the file.
+  if (parsed.value.session_identity !== sessionIdentity) {
+    return failure(
+      'INTAKE.SESSION_IDENTITY_MISMATCH',
+      `the parent session header identity ${JSON.stringify(parsed.value.session_identity)} does not equal the parent context identity ${JSON.stringify(sessionIdentity)}`,
+    );
+  }
+  // A session recorded in another cwd is by construction another workspace's
+  // session, so it is never this root's source.
+  if (path.resolve(parsed.value.cwd) !== resolvedRoot) {
+    return failure(
+      'INTAKE.CWD_MISMATCH',
+      `the parent session header cwd ${JSON.stringify(parsed.value.cwd)} does not equal the project root ${JSON.stringify(resolvedRoot)}`,
+    );
+  }
+  const replay = replaySessionFacts(parsed.value.branch, resolvedRoot);
+  if (!replay.ok) return failure(replay.code, replay.reason);
+  const records = projectSourceRecords(replay.facts);
+  const viewFile = deriveSessionViewPath(resolvedSessionRoot, sessionIdentity);
+  if (path.resolve(viewFile) === resolvedFile) {
+    return failure('INTAKE.NOT_REGULAR', `the derived view path ${JSON.stringify(viewFile)} would alias the parent session record itself`);
+  }
+  if (!isInside(path.resolve(viewFile), path.resolve(resolvedSessionRoot))) {
+    return failure('INTAKE.OUTSIDE_SESSION_ROOT', `the derived view path ${JSON.stringify(viewFile)} escapes the session root ${JSON.stringify(resolvedSessionRoot)}`);
+  }
+  const written = writeSessionView(viewFile, sessionIdentity, resolvedRoot, records);
+  if (!written.ok) return written;
+  return {
+    ok: true,
+    source: 'parent_session',
+    view_file: viewFile,
+    wrapper_presentations: replay.wrapper_presentations,
+    dispatch_facts: replay.facts.filter(
+      (facts): facts is SourceIntakeDispatchFacts => facts.kind === 'dispatch',
+    ),
+    intake: {
+      env: { [SOURCE_INTAKE_TRANSCRIPT_ENV]: viewFile },
+      host: { session_root: resolvedSessionRoot, session_identity: sessionIdentity, project_root: resolvedRoot },
+    },
+  };
+}
+
+/**
+ * Resolve THIS call's intake context: the parent session source on demand, or the
+ * pre-existing explicitly supplied locator when no parent context addresses this
+ * root (the explicit seam keeps its own strict reader checks). The retired shared
+ * view is never addressable through either path.
+ */
+export function prepareSourceIntakeContext(
+  projectRoot: string,
+  env: SourceIntakeEnv,
+  explicit?: SourceIntakeExplicitLocator,
+): SourceIntakePreparation {
+  const prepared = prepareParentSessionSource(projectRoot, env);
+  if (prepared.ok) return prepared;
+  // STRICT SESSION ISOLATION (PO-S41-A-02, review finding
+  // SR-S41-INITIAL-01-03): there is NO explicit-locator fallback. A failed
+  // parent-session derivation IS this call's typed failure, returned verbatim —
+  // otherwise one process could select another session's view simply by naming
+  // it (an inherited PROOFLOOP_* triple is exactly such a name). This runs
+  // BEFORE any view write, so a refused call also never leaves a stale view
+  // behind.
+  if (explicit === undefined) return prepared;
+  const resolvedTranscript = path.resolve(explicit.transcript);
+  if (path.basename(resolvedTranscript) === SOURCE_INTAKE_RETIRED_SHARED_VIEW_FILE) {
+    // The retired per-workspace shared view stays explicitly unaddressable: it
+    // is never read, upgraded, overwritten or auto-cleaned. This is a refusal,
+    // not a fallback.
+    return failure(
+      'INTAKE.UNREADABLE',
+      `the retired shared source view ${JSON.stringify(resolvedTranscript)} is never this call's source (it is not read, upgraded, overwritten or auto-cleaned)`,
+    );
+  }
+  if (explicitNamesParentSession(explicit, env)) {
+    // A locator that merely RESTATES this call's own parent session record
+    // grants nothing: the derivation's typed failure still stands, and it is
+    // never promoted into a source.
+    return prepared;
+  }
+  return failure(
+    prepared.code,
+    `${prepared.reason}; the supplied explicit locator ${JSON.stringify(resolvedTranscript)} (session identity ${JSON.stringify(explicit.session_identity)}) is not this call's parent session record and is never a substitute source — a locator can only ever restate the parent session this call already addresses`,
+  );
+}
+
+/**
+ * True only when the offered locator restates THIS call's parent session record
+ * (same native file, same identity, same session root) — i.e. it can never add
+ * a capability: the parent-session derivation is the one and only source.
+ */
+function explicitNamesParentSession(explicit: SourceIntakeExplicitLocator, env: SourceIntakeEnv): boolean {
+  const sessionFile = env[SOURCE_INTAKE_PARENT_SESSION_FILE_ENV];
+  const sessionIdentity = env[SOURCE_INTAKE_PARENT_SESSION_ID_ENV];
+  if (!isNonEmptyString(sessionFile) || !isNonEmptyString(sessionIdentity)) return false;
+  const resolvedSessionFile = path.resolve(sessionFile);
+  if (path.resolve(explicit.transcript) !== resolvedSessionFile) return false;
+  if (explicit.session_identity !== sessionIdentity) return false;
+  return path.resolve(explicit.session_root) === path.dirname(resolvedSessionFile);
+}

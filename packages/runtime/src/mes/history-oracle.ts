@@ -51,7 +51,7 @@
  */
 import type { MesFactEnvelope, MesFactKind } from './types';
 import { MES_FACT_KINDS } from './types';
-import { resolveCanonicalAcceptanceRelation, resolvePlanAcceptanceGenerationTips, isCycleBearingPlanAcceptanceGeneration, resolveWorkLineageTips, workLineageKeyOf } from './binding';
+import { resolveCanonicalAcceptanceRelation, resolvePlanAcceptanceGenerationTips, isCycleBearingPlanAcceptanceGeneration, resolveWorkLineageTips, workLineageKeyOf, verifyPlanAcceptanceSupport } from './binding';
 /** Closed relation-validity status of one durable fact. */
 export type MesRelationValidity =
   | 'relation-valid'
@@ -93,13 +93,13 @@ export interface MesInvalidHistoryClassification {
    * These facts are PROVABLY not the current generation, so they are excluded
    * from ambiguity detection (duplicate-cohort membership) while remaining
    * non-authorizing for every closure surface (contracts §2.2.2 / §2.1.4 /
-   * architecture #/entities/planning-acceptance-succession).
+   * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession).
    */
   readonly supersededFactIds: readonly string[];
   /**
    * True iff at least one fact is `relation-invalid` — a real misbound /
    * forged / unprovable relation. Legitimate Work/generation succession alone
-   * is NOT invalid history (contracts §2.1.4).
+   * is NOT invalid history (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle).
    */
   readonly hasInvalidHistory: boolean;
 }
@@ -117,18 +117,34 @@ interface MesSupersededGenerationBinding {
  * predicate: a fact bound to a NON-CURRENT accepted generation of its OWN
  * (stage, delivery cycle) is superseded — it stays readable / auditable but is
  * permanently non-authorizing (contracts §2.2.2 / §2.1.4 /
- * architecture #/entities/planning-acceptance-succession). It must never
+ * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession). It must never
  * support Task/Slice completion, Integration, STAGE_ACCEPTED, terminal support
  * closure, duplicate-cohort membership or continuation.
  *
  * The current generation is the unique chain tip of the fact's own (stage,
- * cycle) group (never a (ref, digest) / fingerprint / order heuristic). A fact
- * is bound to a generation G when its whole binding-critical identity matches
- * G's (accepted ref / source candidate ref / verification_result_ref / cycle);
- * matching a NON-tip G means the fact belongs to a superseded generation. A
- * fact that matches NO generation (typo / old / approximate verification ref)
- * is NOT superseded — it falls through to the canonical relation comparison
- * and keeps its own relation-invalid reason.
+ * cycle) group (never a (ref, digest) / fingerprint / order heuristic).
+ * Attribution has TWO distinct objects and never conflates them (S35-A-T01 /
+ * PO-S35-A-01..03):
+ *
+ *   - A generation NODE (`plan_acceptance`, cycle-bearing, accepted) is
+ *     identified by its own chain-node identity — its `fact_id` is the node.
+ *     Matching it against a four-field fingerprint would let a same-binding
+ *     predecessor "own" the tip whenever it sorts first, so the node is only
+ *     compared with the chain tip: the tip is current, every other node of the
+ *     chain is a PROVABLY NON-CURRENT (superseded) generation.
+ *   - A DOWNSTREAM fact (stage / result / work / finding / git …) is bound by
+ *     the four binding-critical fields of its accepted relation (accepted ref /
+ *     source candidate ref / verification_result_ref / cycle). Its own
+ *     `git_basis` is its OWN execution / review snapshot — a Review observes
+ *     the integrated snapshot, so it legitimately differs from the verified
+ *     candidate basis and MUST NEVER be required to equal it. A downstream
+ *     fact is superseded only when EVERY generation whose four fields it
+ *     matches is provably non-current; if any matched generation IS the tip,
+ *     its binding is not provably non-current and it falls through to the
+ *     canonical relation comparison (which resolves the unique current
+ *     relation). A fact that matches NO generation (typo / old / approximate
+ *     verification ref) is likewise NOT superseded — it keeps its own
+ *     relation-invalid reason.
  *
  * `classifyOne` and the exported classification both consume this predicate,
  * so there is exactly one superseded-generation inference in the runtime.
@@ -151,18 +167,53 @@ function resolveSupersededGenerationBinding(
   const tipResolution = resolvePlanAcceptanceGenerationTips(ownGenerations);
   if (!tipResolution.ok || tipResolution.tips.length !== 1) return undefined;
   const tip = tipResolution.tips[0];
-  const boundGeneration = ownGenerations.find((generation) => {
-    const generationBinding = generation.plan_binding;
-    if (generationBinding === undefined || generationBinding.binding_stage !== 'accepted') return false;
-    return (
-      generationBinding.accepted_plan_ref === binding.accepted_plan_ref &&
-      generationBinding.source_candidate_plan_ref === binding.source_candidate_plan_ref &&
-      generationBinding.verification_result_ref === binding.verification_result_ref &&
-      generationBinding.delivery_cycle_id === binding.delivery_cycle_id
-    );
-  });
-  if (boundGeneration === undefined || boundGeneration.fact_id === tip.fact_id) return undefined;
-  return { tipFactId: tip.fact_id, boundGenerationFactId: boundGeneration.fact_id };
+  // (S35-A-T01) A generation node's own chain-node identity is exact: it IS
+  // the node (never a four-field first match among its same-binding siblings).
+  if (ownGenerations.some((generation) => generation.fact_id === fact.fact_id)) {
+    if (fact.fact_id === tip.fact_id) return undefined; // current generation
+    return { tipFactId: tip.fact_id, boundGenerationFactId: fact.fact_id };
+  }
+  // (S35-A-T01) A DOWNSTREAM fact: its own git_basis is its own snapshot, so
+  // only the canonical acceptance identity may attribute a generation.
+  const matches = ownGenerations
+    .map((generation) => {
+      const generationBinding = generation.plan_binding;
+      if (generationBinding === undefined || generationBinding.binding_stage !== 'accepted') return undefined;
+      if (
+        generationBinding.accepted_plan_ref !== binding.accepted_plan_ref ||
+        generationBinding.source_candidate_plan_ref !== binding.source_candidate_plan_ref ||
+        generationBinding.verification_result_ref !== binding.verification_result_ref ||
+        generationBinding.delivery_cycle_id !== binding.delivery_cycle_id
+      ) {
+        return undefined;
+      }
+      return { factId: generation.fact_id, digest: generationBinding.plan_digest ?? undefined };
+    })
+    .filter((entry): entry is { readonly factId: string; readonly digest: string | undefined } => entry !== undefined);
+  if (matches.length === 0) return undefined;
+  // `plan_digest` NEVER overrides a UNIQUE four-field attribution: the verified
+  // result ref already names exactly one generation, so a provable digest
+  // disagreement (digest drift / a later revision of the same accepted Plan)
+  // can neither move the fact to another generation nor make it "unbound" — the
+  // generation it is bound to stays provably non-current. A digest only
+  // DISAMBIGUATES a genuine four-field collision between several generations of
+  // one chain (equal refs, different digests), where a disagreement does
+  // identify a DIFFERENT generation; a missing digest is not proof of
+  // inequality, and a collision whose digests all disagree keeps the four-field
+  // attribution instead of inventing a match.
+  const factDigest = binding.plan_digest ?? undefined;
+  const digestAgreeing =
+    matches.length === 1
+      ? matches
+      : matches.filter((match) => match.digest === undefined || factDigest === undefined || match.digest === factDigest);
+  const candidates = digestAgreeing.length > 0 ? digestAgreeing : matches;
+  // A matched set that contains the current tip is NOT provably non-current; it
+  // falls back to the canonical acceptance comparison instead.
+  if (candidates.some((match) => match.factId === tip.fact_id)) return undefined;
+  // Every candidate is provably non-current: report a deterministic (ascending
+  // fact_id) binding identity so the reason never depends on order.
+  const boundGenerationFactId = candidates.map((match) => match.factId).sort()[0];
+  return { tipFactId: tip.fact_id, boundGenerationFactId };
 }
 
 /** The superseded Work-attempt binding of one bound fact. */
@@ -174,7 +225,7 @@ interface MesSupersededWorkAttemptBinding {
 }
 
 /**
- * (Change C / contracts §2.1.6, STATIC-36) The SINGLE canonical superseded-
+ * (Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness, STATIC-36) The SINGLE canonical superseded-
  * Work-attempt predicate: a fact bound to a NON-CURRENT Work attempt of its own
  * Work lineage (same execute/review lineage key) is superseded — readable /
  * auditable but permanently non-authorizing. The current attempt is the unique
@@ -218,6 +269,66 @@ function resolveSupersededWorkAttemptBinding(
 }
 
 
+/**
+ * (S34-A-T01 / PO-S34-A-04) The OWN-GENERATION support closure of one
+ * acceptance-bound fact, resolved from the fact's OWN binding only.
+ *
+ * `verifyPlanAcceptanceSupport` (the existing strict PA/PVR relation oracle:
+ * exact result_ref, promoted candidate/plan agreement, plan_digest agreement,
+ * same verified Git basis head, same delivery cycle) is re-run against the
+ * verification result this fact itself names. A closure failure is a real
+ * own-generation relation error (`relation-invalid`) — the S32 misbound-PA
+ * shape, where a PA-local copy claims a verified basis the real independent
+ * verification result never verified. This is a DIFFERENT question from
+ * succession: the fact's own generation can be provably non-current AND still
+ * carry a broken support relation, and the successor must never reclassify it.
+ *
+ * Returns `undefined` when the own support closes or when the fact is not an
+ * acceptance. A fact whose own verification result is ABSENT / AMBIGUOUS from
+ * the set is `relation-unverifiable`: its own generation relation cannot be
+ * proven at all, so it can never be judged succession provenance (S34 Stage
+ * Review FINDINGS repair, F2 — a missing source is unprovable, not superseded).
+ */
+function ownGenerationSupportError(
+  facts: readonly MesFactEnvelope[],
+  fact: MesFactEnvelope,
+  binding: MesFactEnvelope['plan_binding'],
+): { readonly status: MesRelationValidity; readonly reason: string } | undefined {
+  if (fact.fact_kind !== 'plan_acceptance' || binding === undefined || binding.binding_stage !== 'accepted') {
+    return undefined;
+  }
+  const referenced = binding.verification_result_ref;
+  if (typeof referenced !== 'string' || referenced.length === 0) return undefined;
+  const supports = facts.filter(
+    (candidate) => candidate.fact_kind === 'planning_verification_result' && candidate.result_ref === referenced,
+  );
+  // (S34 Stage Review FINDINGS repair, F2) A MISSING / AMBIGUOUS own-generation
+  // support is UNPROVABLE, never succession: the fact names a verification
+  // result the set does not carry (or carries twice), so the relation cannot be
+  // established at all. This check runs BEFORE any succession inference, and
+  // the bounded publication admission never exempts a `relation-unverifiable`
+  // predecessor — a successor appearing later can never launder the missing
+  // source into legitimate `relation-superseded` provenance.
+  if (supports.length === 0) {
+    return {
+      status: 'relation-unverifiable',
+      reason: `fact ${JSON.stringify(fact.fact_id)} declares verification_result_ref ${JSON.stringify(referenced)} which does NOT resolve to any durable planning_verification_result fact in this set — its OWN generation support is MISSING, so the relation cannot be proven (missing source is unprovable history，never succession provenance；no-write)`,
+    };
+  }
+  if (supports.length > 1) {
+    return {
+      status: 'relation-unverifiable',
+      reason: `fact ${JSON.stringify(fact.fact_id)} declares verification_result_ref ${JSON.stringify(referenced)} which resolves to ${supports.length} durable planning_verification_result facts (${[...supports.map((support) => support.fact_id)].sort().join(', ')}) — its OWN generation support is AMBIGUOUS, so the relation cannot be proven (ambiguous source is unprovable history，never succession provenance；no-write)`,
+    };
+  }
+  const closure = verifyPlanAcceptanceSupport(fact, supports[0]);
+  if (closure === undefined) return undefined;
+  return {
+    status: 'relation-invalid',
+    reason: `fact ${JSON.stringify(fact.fact_id)} cannot close its OWN generation's plan_acceptance support relation against the real independent planning_verification_result ${JSON.stringify(supports[0].fact_id)} it names (${closure}) — own-generation support error，not succession provenance；no-write`,
+  };
+}
+
 function classifyOne(
   facts: readonly MesFactEnvelope[],
   fact: MesFactEnvelope,
@@ -226,8 +337,22 @@ function classifyOne(
   if (!binding || binding.binding_stage !== 'accepted') {
     return { fact_id: fact.fact_id, fact_kind: fact.fact_kind, status: 'not-binding-critical' };
   }
+  // (S34-A-T01 / PO-S34-A-04) OWN-GENERATION support closure runs BEFORE any
+  // succession inference: an acceptance whose own generation's real independent
+  // verification result is present but does NOT close (the PA/PVR verified Git
+  // basis differs — the S32 misbound-PA shape, where the Plan bytes/digest and
+  // even the ancestor relation are identical) is a real relation error, never
+  // "legitimate succession provenance". A successor generation appearing later
+  // must not wash that error into relation-superseded. The check uses the
+  // fact's OWN `verification_result_ref` (never the current tip's binding) and
+  // runs only when that support fact is actually present in the set, so a
+  // support that is genuinely missing keeps its existing classification path.
+  const ownSupportError = ownGenerationSupportError(facts, fact, binding);
+  if (ownSupportError !== undefined) {
+    return { fact_id: fact.fact_id, fact_kind: fact.fact_kind, ...ownSupportError };
+  }
   // Non-current (superseded) accepted generation → legitimate succession
-  // provenance: non-authorizing, but NOT relation-invalid (contracts §2.1.4).
+  // provenance: non-authorizing, but NOT relation-invalid (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle).
   const superseded = resolveSupersededGenerationBinding(facts, fact);
   if (superseded !== undefined) {
     return {
@@ -238,7 +363,7 @@ function classifyOne(
     };
   }
   // (Change C) Non-current (superseded) Work attempt → legitimate succession
-  // provenance: non-authorizing, but NOT relation-invalid (contracts §2.1.4 /
+  // provenance: non-authorizing, but NOT relation-invalid (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle /
   // §2.1.6).
   const supersededAttempt = resolveSupersededWorkAttemptBinding(facts, fact);
   if (supersededAttempt !== undefined) {
@@ -367,7 +492,7 @@ export function classifyInvalidHistory(facts: readonly MesFactEnvelope[]): MesIn
   //                           because the read-only authorization projections
   //                           (status / terminal) exclude exactly this cohort;
   //                           classification-wise the two subsets stay
-  //                           distinct (contracts §2.1.4).
+  //                           distinct (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle).
   // STATIC-36 phase filtering excludes exactly the PROVABLY-superseded class
   // (superseded facts never drive current phase), while plain misbound (typo)
   // facts keep the stage in-flight.

@@ -307,7 +307,7 @@ export {
 // (see mes/index.ts) — the seam is importable without bypassing the
 // fail-closed validators and adds no CLI domain.
 export * from './mes';
-// Bounded accepted-Plan execution-graph reader (tech-spec/contracts.md §4.1.1):
+// Bounded accepted-Plan execution-graph reader (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read):
 // the ONLY seam that reconstructs the accepted-Plan task/dependency graph from
 // the EXACT accepted generation blob (`git show <git_basis.head>:<ref>` with
 // `SHA-256(blob) == plan_digest`) and seals the accepted-reader provenance the
@@ -323,9 +323,11 @@ export {
 export { proofloopCli, runStatusDomain } from './cli/proofloop';
 export type { ProofloopCliOptions, StatusCliOptions } from './cli/proofloop';
 export { runBoundaryDomain } from './cli/proofloop-boundary';
+export { runEvidenceDomain } from './cli/proofloop-evidence';
 export { runIntegrationDomain } from './cli/proofloop-integration';
 export {
   CANONICAL_DOMAINS,
+  validateEvidenceBasisShape,
   DOMAIN_REGISTRY,
   CLI_EXIT,
   PROOFLOOP_CLI_SCHEMA_VERSION,
@@ -353,3 +355,20 @@ export type {
   CliRequestInput,
   CliRequestValidation,
 } from './cli/proofloop-common';
+// Envelope registry + agent-facing closed mechanical entry (S15-E-T01):
+// the static closed kind → family schema mapping and the no-write /
+// no-route / no-dispatch construct|validate entry. Explicit single-name
+// re-exports only (no `export *` added).
+export {
+  ENVELOPE_KINDS,
+  ENVELOPE_REGISTRY,
+  isEnvelopeKind,
+  type EnvelopeKind,
+  type EnvelopeFamilyName,
+  type EnvelopeRegistryEntry,
+} from './envelope/registry';
+export {
+  envelopeEntry,
+  ENVELOPE_ENTRY_OPERATIONS,
+  type EnvelopeEntryOperation,
+} from './cli/proofloop-envelope';

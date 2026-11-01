@@ -1,8 +1,8 @@
 /**
  * @proofloop/runtime — MES operational transaction layer (S06-R-A-T01).
  *
- * The Runtime-internal durable fact-delta engine (contracts.md §2.1.2 /
- * architecture #/entities/mes-operational-transaction-boundary / acceptance
+ * The Runtime-internal durable fact-delta engine (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary /
+ * .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / acceptance
  * E2E-25 / STATIC-32). It is NOT the Brain-facing seam: Brain/Host submit a
  * high-level semantic event to the materializer (`mes/materialize.ts`), which
  * derives the delta from current durable state. The engine receives a BOUNDED
@@ -33,7 +33,7 @@
  *      missing / ambiguous refs are atomic no-write; every SUBMITTED fact
  *      carrying an accepted plan_binding must additionally exact-resolve to
  *      ONE matching durable plan_acceptance relation via
- *      `exactMatchBindingCriticalIdentityError` (contracts §2.1.3 — caller
+ *      `exactMatchBindingCriticalIdentityError` (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity — caller
  *      never copies/assembles canonical identity: missing PA / wrong/old
  *      accepted Plan / missing support / ambiguous relation / typo / old ref /
  *      approximate ref / cross-cycle are all atomic fail-closed no-write);
@@ -43,7 +43,7 @@
  *
  * Any validation / binding / relation / permission / conflict / persistence
  * failure is no-write with the last valid snapshot byte-stable, and there is
- * NEVER an automatic retry (contracts §2.1.2). The result reports only
+ * NEVER an automatic retry (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary). The result reports only
  * materialized fact/relation refs and Git/basis facts — no next action, no
  * route, no dispatch, no reasoning. MES_MAINTENANCE
  * never writes MES and is rejected at the event boundary.
@@ -57,15 +57,12 @@ import {
   MesSnapshotStoreError,
 } from './store';
 import { SchemaValidationError, validateMesFactEnvelope } from './validate';
-import { isCanonicalAuthorityRef, verifyPlanAcceptanceSupport, exactMatchBindingCriticalIdentityError, verifyPlanAcceptanceSuccessionGraphError } from './binding';
+import { isCanonicalAuthorityRef, exactMatchBindingCriticalIdentityError } from './binding';
 import {
-  resolveFindingDispositionRefError,
-  verifyProjectReadySupportError,
-  verifyProjectReadySuccessionGraphError,
-  isDurableAcceptedStageSupport,
-  duplicateAcceptedStageSupportError,
-  resolveHumanRequiredResolutionError,
-} from './terminal';
+  resolveTransactionBindingError,
+  unambiguousStageSupportCohortsError,
+} from './relation-validation';
+export { resolveTransactionBindingError } from './relation-validation';
 import { resolveHumanRequiredConditions } from './human-required-oracle';
 import {
   IntegrationStateError,
@@ -73,7 +70,7 @@ import {
   validateCleanupFact,
   validateIntegrationFact,
 } from '../execute/integration-state';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import { MES_SCHEMA_VERSION } from './types';
 import type { MesFactEnvelope, MesFactKind, MesGitBasis } from './types';
 
@@ -131,7 +128,16 @@ function isImmutableDurableKind(kind: MesFactKind): boolean {
     // (A4) A HUMAN_REQUIRED condition closure is a durable Brain arbitration
     // decision: once materialized it never changes; byte-identical replay is
     // the only legal re-submission (conflict resolution fails closed).
-    kind === 'human_required_resolution'
+    kind === 'human_required_resolution' ||
+    // (S33-B-T01 / PO-S33-B-03) A durable `finding` is an immutable verifier
+    // result carrier: the mechanical event catalog already declares it
+    // immutable (`durable_outputs[].mutability`), and its operational payload
+    // (`verifier_verdict` / `claimed_route_code` / `work_id` / ordered
+    // `finding_evidence_refs`) is evidence, never editable. A changed payload
+    // under the SAME fact_id is therefore a typed conflict, never an in-place
+    // overwrite of the old Finding. This deliberately does NOT freeze the
+    // mutable Work / Task updates.
+    kind === 'finding'
   );
 }
 
@@ -149,10 +155,15 @@ function sha256Utf8(content: string): string {
 // silently drop the other writer's work/result/project delta (lost-update).
 // The lock is a tmpdir O_EXCL lock file keyed by the canonical root digest
 // (NEVER inside .proofloop/mes — the frozen snapshot / quarantine stays
-// byte-stable and untouchable). Acquisition is a bounded wait; a stale lock
-// (owner process dead or lock older than TX_LOCK_STALE_MS) is broken and
-// retried; on timeout the commit fails closed no-write (never auto-retry,
-// contracts §2.1.2).
+// byte-stable and untouchable). Acquisition is a bounded wait over an atomic
+// O_EXCL create. A lock this process did NOT create is NEVER removed or
+// seized (owner-only deletion): a path lock has no atomic compare-and-delete,
+// so a "verify identity then unlink" stale recovery would race the owner and
+// let two writers into the critical section. Owner liveness is observed only
+// to refuse a seizure and to report the observed owner state faithfully; on
+// timeout the commit fails closed no-write with the existing typed `conflict`
+// (never auto-retry,
+// .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
 // ============================================================
 const TX_LOCK_STALE_MS = 10_000;
 const TX_LOCK_RETRY_MS = 10;
@@ -164,9 +175,56 @@ function transactionLockPath(root: string): string {
   return path.join(os.tmpdir(), `${TX_LOCK_PREFIX}${digest}.lock`);
 }
 
-function acquireTransactionLock(root: string): () => void {
+/**
+ * (S16-B-T01 / PO-S16-B-01) Observe — NEVER seize — the lock owner.
+ *
+ * Owner liveness is used ONLY to refuse a seizure and to report the observed
+ * state faithfully:
+ *   - a readable, live owner is never stale, even when the lock is older than
+ *     TX_LOCK_STALE_MS (a slow transaction must never lose its lock);
+ *   - a readable, provably-dead owner (PID gone) leaves a stale-but-NOT-seized
+ *     lock — the second writer reports `owner-dead` and fails closed;
+ *   - unreadable / unparseable owner bytes (EACCES / EISDIR / non-PID) are
+ *     NEVER treated as stale (`unreadable`).
+ * The fixed window is consulted for the report only; it never authorizes a
+ * foreign deletion.
+ */
+function observeTransactionLockOwner(lockPath: string): string {
+  let ageMs: number;
+  let raw: string;
+  try {
+    ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+    raw = fs.readFileSync(lockPath, 'utf8');
+  } catch {
+    return 'unreadable';
+  }
+  const pid = Number(raw.split('\n')[0]);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return ageMs > TX_LOCK_STALE_MS
+      ? `unreadable (lock age beyond the fixed stale window ${TX_LOCK_STALE_MS}ms — never seized)`
+      : 'unreadable';
+  }
+  try {
+    process.kill(pid, 0);
+    return 'owner-alive-slow';
+  } catch (err) {
+    // ESRCH → the owner process does not exist (stale, never seized).
+    // EPERM (or any other signal refusal) → the process exists: alive.
+    return (err as NodeJS.ErrnoException).code === 'ESRCH' ? 'owner-dead' : 'owner-alive-slow';
+  }
+}
+
+/**
+ * (S16-B-T01) The per-root cross-process transaction lock — also the critical
+ * section guard of the bounded P6 stage-retirement transaction
+ * (mes/stage-retirement.ts), which must never run outside the ORIGINAL MES
+ * transaction lock. Exported read-only: the acquirer owns release; a lock
+ * this process did not create is never removed or seized.
+ */
+export function acquireTransactionLock(root: string): () => void {
   const lockPath = transactionLockPath(root);
   const deadline = Date.now() + TX_LOCK_RETRY_MS * TX_LOCK_MAX_ATTEMPTS;
+  let observedOwnerState: string = 'unreadable';
   for (let attempt = 0; attempt < TX_LOCK_MAX_ATTEMPTS; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
@@ -177,6 +235,8 @@ function acquireTransactionLock(root: string): () => void {
         if (released) return;
         released = true;
         try {
+          // (PO-S16-B-01) Owner-only deletion: this closure is handed ONLY to
+          // the acquirer, so it removes ONLY the lock this transaction created.
           fs.rmSync(lockPath, { force: true });
         } catch {
           /* ignore */
@@ -187,35 +247,15 @@ function acquireTransactionLock(root: string): () => void {
       if (code !== 'EEXIST') {
         txFail('persist-failed', `cannot acquire MES transaction lock: ${err instanceof Error ? err.message : String(err)}`);
       }
-      // Stale lock: owner dead or lock older than the stale window.
-      let stale = false;
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > TX_LOCK_STALE_MS) {
-          stale = true;
-        } else {
-          const pid = Number(fs.readFileSync(lockPath, 'utf8').split('\n')[0]);
-          if (Number.isInteger(pid) && pid > 0) {
-            try {
-              process.kill(pid, 0);
-            } catch {
-              stale = true;
-            }
-          }
-        }
-      } catch {
-        stale = true;
-      }
-      if (stale) {
-        try {
-          fs.rmSync(lockPath, { force: true });
-        } catch {
-          /* ignore */
-        }
-        continue;
-      }
+      // (S16-B-T01 / PO-S16-B-01) A lock this process did NOT create is NEVER
+      // removed or seized. There is deliberately no verify-then-unlink
+      // recovery: a path lock has no atomic compare-and-delete, so removing
+      // another owner's lock would race the owner and let two writers into the
+      // critical section. The observation below only shapes the faithful
+      // report — it never authorizes a seizure.
+      observedOwnerState = observeTransactionLockOwner(lockPath);
       if (Date.now() >= deadline) {
-        txFail('conflict', `cannot acquire MES transaction lock within the bounded wait — another transaction is in flight（契约 §2.1.2：并发写冲突 no-write，无自动 retry）`);
+        txFail('conflict', `cannot acquire MES transaction lock within the bounded wait — another transaction is in flight (observed owner state: ${observedOwnerState}；契约 §2.1.2：并发写冲突 no-write，无自动 retry，owner-only deletion 不夺取他人锁)`);
       }
       // Bounded wait before the next attempt (never auto-retry the commit).
       const waitUntil = Date.now() + TX_LOCK_RETRY_MS;
@@ -224,7 +264,7 @@ function acquireTransactionLock(root: string): () => void {
       }
     }
   }
-  txFail('conflict', `cannot acquire MES transaction lock within the bounded wait — another transaction is in flight（契约 §2.1.2：并发写冲突 no-write，无自动 retry）`);
+  txFail('conflict', `cannot acquire MES transaction lock within the bounded wait — another transaction is in flight (observed owner state: ${observedOwnerState}；契约 §2.1.2：并发写冲突 no-write，无自动 retry，owner-only deletion 不夺取他人锁)`);
 }
 
 /** Canonical container digest of a fact set (the exact persisted bytes). */
@@ -245,7 +285,7 @@ function canonicalContainer(facts: readonly MesFactEnvelope[]): string {
  * `projectIntegrationState` read projection cannot disagree about what a
  * canonical git fact is. Retained (non-submitted) git facts are never
  * re-validated: immutable history stays readable and is never silently
- * corrected (contracts §2.1.4). A `git` fact without any execute payload
+ * corrected (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle). A `git` fact without any execute payload
  * (legacy rehydrate shape) carries no domain payload to validate.
  */
 function validateSubmittedGitFactDomains(
@@ -263,20 +303,25 @@ function validateSubmittedGitFactDomains(
         validateIntegrationFact(fact);
       } else {
         // A cleanup payload is only meaningful against the EXACT preceding
-        // integration fact of the same scope: resolve it from the resulting
-        // set (submitted ∪ retained) and require a unique match — never guess
-        // between competing integration facts.
+        // integration fact of the SAME attempt identity: resolve it from the
+        // resulting set (submitted ∪ retained) by (scope, work_id) — the
+        // cleanup fact's own Work identity / attempt scope — and require a
+        // unique match. Never guess between competing integration facts of
+        // different attempts; a legacy cleanup fact without work_id falls
+        // back to scope-only resolution.
         const scopeKey = canonicalStringify(fact.scope ?? null);
+        const workKey = typeof fact.work_id === 'string' ? fact.work_id : undefined;
         const integrations = resulting.filter(
           (candidate) =>
             candidate.fact_kind === 'git' &&
             candidate.git_subkind === 'integration' &&
-            canonicalStringify(candidate.scope ?? null) === scopeKey,
+            canonicalStringify(candidate.scope ?? null) === scopeKey &&
+            (workKey === undefined || candidate.work_id === workKey),
         );
         if (integrations.length !== 1) {
           txFail(
             'invalid-fact',
-            `submitted cleanup git fact ${JSON.stringify(fact.fact_id)} requires exactly ONE durable integration git fact for scope ${scopeKey} in the resulting set (found ${integrations.length})（domain validator composition，no-write）`,
+            `submitted cleanup git fact ${JSON.stringify(fact.fact_id)} requires exactly ONE durable integration git fact for scope ${scopeKey}${workKey === undefined ? '' : ` with work_id ${workKey}`} in the resulting set (found ${integrations.length})（domain validator composition，no-write）`,
           );
         }
         validateCleanupFact(fact, integrations[0]);
@@ -294,36 +339,6 @@ function validateSubmittedGitFactDomains(
   }
 }
 
-/**
- * (S08-A-T01 / PO-S08-A-02) PRE-PERSIST cohort-ambiguity closure.
- *
- * A durable set must never become UNRECOVERABLY ambiguous: if the resulting
- * set (submitted ∪ retained) would carry a SECOND authorizing accepted-stage
- * support for one Stage inside the same (stage, delivery_cycle_id) cohort —
- * including the legacy no-cycle cohort — the write is a typed atomic no-write
- * with the last valid snapshot byte-stable.
- *
- * The verdict comes from the ONE shared rule
- * (`terminal.ts#duplicateAcceptedStageSupportError`), which the read
- * projections use too, so the write boundary and `status` can never disagree
- * about the same cohort (no second/parallel rule).
- */
-function assertUnambiguousStageSupportCohorts(facts: readonly MesFactEnvelope[]): void {
-  const cohorts = new Set<string | undefined>();
-  for (const fact of facts) {
-    if (!isDurableAcceptedStageSupport(fact)) continue;
-    cohorts.add(fact.plan_binding?.delivery_cycle_id ?? undefined);
-  }
-  for (const cycle of cohorts) {
-    const duplicateError = duplicateAcceptedStageSupportError(facts, cycle);
-    if (duplicateError !== undefined) {
-      txFail(
-        'binding-mismatch',
-        `cohort ambiguity admission failed: ${duplicateError}（契约 §2.1.3：同一 (stage, delivery_cycle_id) cohort 内的重复 authorizing accepted-stage support 是 binding-critical 歧义，atomic no-write，snapshot bytes 与 unrelated fact IDs 不变）`,
-      );
-    }
-  }
-}
 /**
  * Materialize a submitted delta onto a base fact set (CONCURRENCY-001 seam).
  *
@@ -403,6 +418,74 @@ export interface MesFactDeltaTransactionInput {
   readonly binding: MesTransactionBinding;
   /** Forwarded for new/changed `task` facts (store durable write-through). */
   readonly acceptedPlanTaskGraph?: unknown;
+  /**
+   * LEGACY raw in-memory trusted-relation input: evidence-derived PA/PVR view
+   * envelopes, forwarded to the store admission unchanged and used as the
+   * union fallback ONLY when no `resolveRelationBaseline` provider is supplied.
+   * The transaction NEVER folds this array itself (the fold belongs to the ONE
+   * relation owner and is supplied already folded by the registered provider —
+   * see `resolveRelationBaseline`); it never enters `resulting`, never
+   * persists, never writes back.
+   */
+  readonly evidenceViews?: readonly MesFactEnvelope[];
+  /**
+   * (runtime-repair) READ-ONLY cycle-closure carriers (terminal + planned-Stage
+   * accepted-stage supports) that COMPLETE the closedness input of the store's
+   * history-only / ambiguity validation. They are supplied by the materializer
+   * (already read through the ONE bounded carrier seam — the transaction and the
+   * store never read Git or the evidence layout themselves) and they are used
+   * ONLY to decide which cycles are ALREADY closed by a legal terminal at the
+   * admission boundary. They never enter `resulting`, never persist, never join
+   * the relation basis (`basis()`), the occupancy check or any generation /
+   * support cohort.
+   */
+  readonly closureViews?: readonly MesFactEnvelope[];
+  /**
+   * (S42 SR-S42-R6-01 / PO-S42-A-07) RE-READS the read-only closure carriers on
+   * EVERY validation pass (initial + the CONCURRENCY-001 conflict
+   * re-materialization) and again at persist time. Precedence over the eager
+   * `closureViews` array, which stays supported for deep-path callers.
+   *
+   * Why a resolver: the durable layer cannot re-read Git itself, but a carrier
+   * array captured BEFORE the transaction goes stale exactly like a
+   * once-resolved Evidence basis — a closure support that disappears at the new
+   * Git HEAD would otherwise keep vouching for a retained terminal, and the
+   * conflict pass would reuse the previous pass's closure success. The
+   * materializer supplies this thunk (its carrier keys come from
+   * `current ∪ handlerViews`, so only the Git read is per-pass). A failing
+   * re-read is a typed `unreadable` no-write — never a stale or silently empty
+   * closure input.
+   *
+   * The resolver receives that pass's own concrete fact set (`resulting`), so the
+   * carrier key derivation sees exactly what is being validated — no extra
+   * snapshot read, and no dependency on what the first pass happened to see.
+   */
+  readonly resolveClosureViews?: (current: readonly MesFactEnvelope[]) => readonly MesFactEnvelope[];
+  /**
+   * Re-reads the SAME Evidence basis on EVERY validation pass (same owner:
+   * evidence/evidence-binding.ts). The CONCURRENCY-001 conflict
+   * re-materialization calls this resolver FRESH — the conflict pass genuinely
+   * re-reads the exact refs instead of reusing the once-resolved array
+   * (PO-S11-A-08 "并发冲突重物化重读同一 Evidence 依据且结果确定"; deterministic —
+   * same exact refs → same views). Absent → byte-identical MES-only behavior.
+   */
+  readonly resolveEvidenceViews?: () => readonly MesFactEnvelope[];
+  /**
+   * (S42-A-T01 / PO-S42-A-07) The REGISTERED relation-baseline provider: the
+   * semantic-event materializer calls the ONE relation owner
+   * (`evidence/evidence-binding.ts#mergeEvidenceViews`) and hands the fold in
+   * ALREADY APPLIED to the CURRENT validation pass's `resulting` set. The
+   * durable layer therefore never imports, reads or folds the Evidence surface
+   * itself — it only consumes the read-only baseline its registered provider
+   * derived (`resulting` alone when there is no trusted view).
+   *
+   * The provider is invoked FRESH on EVERY validation pass (initial and the
+   * CONCURRENCY-001 conflict re-materialization), with that pass's `resulting`,
+   * so a stale once-computed baseline can never be reused after a conflict
+   * re-read. Validation responsibility stays here: every predicate still runs
+   * over the supplied baseline; nothing is deleted, skipped or pre-accepted.
+   */
+  readonly resolveRelationBaseline?: (resulting: readonly MesFactEnvelope[]) => readonly MesFactEnvelope[];
 }
 
 /** @deprecated Runtime-internal fact-delta alias; Brain-facing seam = `mes/materialize.ts`. */
@@ -417,72 +500,6 @@ export interface MesTransactionResult {
   readonly gitBasis?: MesGitBasis;
 }
 
-/**
- * Binding-critical identity resolution over a durable fact set (the call
- * point S06-R-B-T01 deepens in binding.ts). Every binding-critical relation
- * is resolved from the set itself — never from insertion order, ref spelling,
- * timestamp, Git recency, status projection or newest-wins:
- *   - plan_acceptance.plan_binding.verification_result_ref must EXACTLY
- *     resolve to a unique durable PLAN_READY PVR (verifyPlanAcceptanceSupport);
- *   - finding_disposition.finding_ref must resolve to a unique durable
- *     finding (resolveFindingDispositionRefError);
- *   - every project_ready must close its planned-set support and the
- *     cycle-bearing terminals must form one acyclic successor chain
- *     (verifyProjectReadySupportError / verifyProjectReadySuccessionGraphError).
- *
- * @returns `undefined` when all binding-critical relations close, or a
- *   fail-closed message (the caller turns it into a typed no-write).
- */
-export function resolveTransactionBindingError(
-  facts: readonly MesFactEnvelope[],
-): string | undefined {
-  const pvrByResultRef = new Map<string, MesFactEnvelope>();
-  for (const fact of facts) {
-    if (fact.fact_kind !== 'planning_verification_result') continue;
-    const ref = fact.result_ref;
-    if (ref === undefined) continue;
-    const prior = pvrByResultRef.get(ref);
-    if (prior !== undefined && prior.fact_id !== fact.fact_id) {
-      return `ambiguous planning_verification_result anchors for result_ref ${JSON.stringify(ref)}: ${JSON.stringify(prior.fact_id)} and ${JSON.stringify(fact.fact_id)} (exact unique resolution required)`;
-    }
-    pvrByResultRef.set(ref, fact);
-  }
-  for (const fact of facts) {
-    if (fact.fact_kind !== 'plan_acceptance') continue;
-    const binding = fact.plan_binding;
-    if (!binding || binding.binding_stage !== 'accepted') {
-      return `plan_acceptance ${JSON.stringify(fact.fact_id)} must bind an accepted Plan`;
-    }
-    const ref = binding.verification_result_ref;
-    if (ref === undefined) {
-      return `plan_acceptance ${JSON.stringify(fact.fact_id)} requires an accepted-binding verification_result_ref`;
-    }
-    const err = verifyPlanAcceptanceSupport(fact, pvrByResultRef.get(ref));
-    if (err !== undefined) return err;
-  }
-  for (const fact of facts) {
-    if (fact.fact_kind !== 'finding_disposition') continue;
-    const err = resolveFindingDispositionRefError(fact, facts);
-    if (err !== undefined) return err;
-  }
-  for (const fact of facts) {
-    if (fact.fact_kind !== 'human_required_resolution') continue;
-    const err = resolveHumanRequiredResolutionError(fact, facts);
-    if (err !== undefined) return err;
-  }
-  for (const fact of facts) {
-    if (fact.fact_kind !== 'project_ready') continue;
-    const err = verifyProjectReadySupportError(fact, facts);
-    if (err !== undefined) return err;
-  }
-  const terminals = facts.filter((f) => f.fact_kind === 'project_ready');
-  const terminalSuccessionError = verifyProjectReadySuccessionGraphError(terminals);
-  if (terminalSuccessionError !== undefined) return terminalSuccessionError;
-  // (S06 post-recovery Authority update) Accepted-Plan generation succession is
-  // binding-critical identity too: the unique current accepted generation per
-  // (stage, delivery cycle) chain must resolve from the durable relation alone.
-  return verifyPlanAcceptanceSuccessionGraphError(facts);
-}
 
 /**
  * Root-bound MES operational transaction layer.
@@ -523,7 +540,16 @@ export class MesTransactionLayer {
     }
     const eventKeys = new Set(Object.keys(event));
     for (const key of eventKeys) {
-      if (key !== 'facts' && key !== 'binding' && key !== 'acceptedPlanTaskGraph') {
+      if (
+        key !== 'facts' &&
+        key !== 'binding' &&
+        key !== 'acceptedPlanTaskGraph' &&
+        key !== 'evidenceViews' &&
+        key !== 'resolveEvidenceViews' &&
+        key !== 'closureViews' &&
+        key !== 'resolveClosureViews' &&
+        key !== 'resolveRelationBaseline'
+      ) {
         txFail('invalid-event', `semantic event carries unknown field ${JSON.stringify(key)} — the caller must not assemble a full snapshot / retention state`);
       }
     }
@@ -614,19 +640,79 @@ export class MesTransactionLayer {
       //    identical replay collapses; changed immutable payload → conflict;
       //    changed mutable payload → in-place update.
       let { resulting, materialized } = materializeTransactionDelta(submitted, current);
+      // Validation baseline: the read-only relation baseline its REGISTERED
+      // provider derived for THIS pass's `resulting` (S42-A-T01 / PO-S42-A-07).
+      // The durable layer never imports / reads / folds the Evidence surface
+      // itself: `mes/materialize.ts#materialize` calls the ONE relation owner
+      // (`evidence/evidence-binding.ts#mergeEvidenceViews`) over the freshly
+      // re-read exact Evidence basis and hands the already-folded result in.
+      // The baseline participates in the validation predicates ONLY — it never
+      // enters `resulting` and is never persisted. It is recomputed on EVERY
+      // validation pass from the CURRENT `resulting` (a value captured once
+      // would go stale when CONCURRENCY-001 re-materializes onto the fresh
+      // snapshot), and a conflict re-read can never reuse a stale success.
+      //
+      // The legacy `evidenceViews` / `resolveEvidenceViews` channel stays a RAW
+      // caller-supplied input: without the registered provider its views are
+      // unioned with `resulting` exactly as the pre-fold contract did (no fold
+      // implementation lives in this durable-layer module).
+      const basis = (): readonly MesFactEnvelope[] => {
+        if (event.resolveRelationBaseline !== undefined) return event.resolveRelationBaseline(resulting);
+        const views = event.resolveEvidenceViews !== undefined ? event.resolveEvidenceViews() : (event.evidenceViews ?? []);
+        return views.length > 0 ? [...resulting, ...views] : resulting;
+      };
+      // (SR-S42-R6-01 / PO-S42-A-07) The read-only closure carriers of THIS
+      // pass: a closure INPUT for already-durable facts only — see
+      // `resolveBinding` below. They are deliberately not folded into
+      // `basis()` and never enter `resulting`.
+      //
+      // `resolveClosureViews` is a RESOLVER for exactly the same reason the
+      // Evidence basis is one (PO-S11-A-08): the CONCURRENCY-001 conflict
+      // re-materialization validates onto a FRESH snapshot, so an array captured
+      // once before the transaction would let a closure support that disappeared
+      // at the new Git HEAD keep vouching for a retained terminal — the conflict
+      // pass must re-read the carriers and must never reuse the previous pass's
+      // closure success. The eager `closureViews` array stays supported
+      // (deep-path callers / tests) and is used verbatim.
+      const closureViewsOf = (basisFacts: readonly MesFactEnvelope[]): readonly MesFactEnvelope[] => {
+        if (event.resolveClosureViews === undefined) return event.closureViews ?? [];
+        try {
+          return event.resolveClosureViews(basisFacts);
+        } catch (err) {
+          txFail(
+            'unreadable',
+            `cycle closure carriers are not re-readable at this validation pass (${err instanceof Error ? err.message : String(err)}) — no-write, never a stale or silently empty closure input`,
+          );
+        }
+      };
 
       // 6) Binding-critical identity resolution from the CURRENT durable
       //    relation (resulting set = current ∪ materialized). Typo / stale /
       //    missing / ambiguous refs are atomic no-write.
       const resolveBinding = (): void => {
-        const relationError = resolveTransactionBindingError(resulting);
+        // (SR-S42-R5-01 / PO-S42-A-03+06+07) The read-only closure carriers reach
+        // the binding-critical validation as the SAME scoped closure input the
+        // store's write-through validation uses — but ONLY for facts that are
+        // already durable. A fact materializing in THIS write (`materialized`,
+        // recomputed by every pass, including the CONCURRENCY-001 re-read onto a
+        // fresh snapshot) resolves its terminal support obligation from the
+        // durable basis alone: a carrier never vouches for a new fact. That is
+        // why `basis()` still excludes them — they complete the closure input of
+        // retained history, they are never the relation basis itself, never a
+        // candidate in the succession/cohort/exact-match checks, and never
+        // persisted.
+        const closureViews = closureViewsOf(resulting);
+        const relationError = resolveTransactionBindingError(basis(), {
+          materializedIds: new Set(materialized),
+          ...(closureViews.length > 0 ? { closureViews } : {}),
+        });
         if (relationError !== undefined) {
           txFail('binding-mismatch', `binding-critical identity resolution failed: ${relationError}（契约 §2.1.3：typo/旧 ref/近似 ref/缺失/歧义 atomic no-write）`);
         }
         // (S06-R-B-T01 EXACT_MATCH_GATE) Every SUBMITTED fact carrying an
         // accepted plan_binding must exact-resolve to ONE matching durable
         // plan_acceptance relation and EXACTLY equal the canonical binding-
-        // critical identity resolved from that relation (contracts.md §2.1.3 /
+        // critical identity resolved from that relation (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity /
         // E2E-25): missing plan_acceptance, wrong/old accepted Plan, missing
         // support, ambiguous relation, typo / old ref / approximate ref /
         // cross-cycle submitted identities are ALL atomic fail-closed no-write
@@ -651,7 +737,7 @@ export class MesTransactionLayer {
           if (fact.fact_kind === 'human_required_resolution' && fact.resolution_kind === 'RESUME') continue;
           const planBinding = fact.plan_binding;
           if (!planBinding || planBinding.binding_stage !== 'accepted') continue;
-          const exactMatchError = exactMatchBindingCriticalIdentityError(resulting, fact);
+          const exactMatchError = exactMatchBindingCriticalIdentityError(basis(), fact);
           if (exactMatchError !== undefined) {
             txFail('binding-mismatch', `binding-critical exact-match gate rejected submitted fact ${JSON.stringify(fact.fact_id)}: ${exactMatchError}（契约 §2.1.3：缺失 PA/旧或错误 accepted Plan/缺失 support/歧义/typo/旧 ref/近似 ref/跨 cycle 均 atomic no-write，snapshot bytes unchanged）`);
           }
@@ -663,11 +749,14 @@ export class MesTransactionLayer {
       // re-materialization onto a fresh snapshot.
       const validateResultingSet = (): void => {
         validateSubmittedGitFactDomains(submitted, resulting);
-        assertUnambiguousStageSupportCohorts(resulting);
+        const cohortError = unambiguousStageSupportCohortsError(basis());
+        if (cohortError !== undefined) {
+          txFail('binding-mismatch', cohortError);
+        }
         // (M1-F1 / Change C write closure) A submitted Work fact that actually
         // materializes (NEW fact_id or changed payload) MUST carry the
         // Work-attempt relation: null = first lineage attempt, exact
-        // predecessor fact_id = restart (contracts §2.1.6). Retained legacy
+        // predecessor fact_id = restart (.agents/contracts/framework/execution.md#/entities/work-attempt-currentness). Retained legacy
         // Work (field omitted) collapses byte-identically above and is never
         // re-admitted — the gate applies to the submitted delta only, so old
         // durable snapshots stay readable.
@@ -682,7 +771,7 @@ export class MesTransactionLayer {
             txFail('invalid-fact', `submitted Work fact ${JSON.stringify(fact.fact_id)} carries a malformed supersedes_work_ref（no-write）`);
           }
         }
-        // (A4 / contracts.md §2.2.4) REPLAN atomic causal rule: a REPLAN
+        // (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition) REPLAN atomic causal rule: a REPLAN
         // resolution and its target fresh PLAN_ACCEPTANCE must be materialized
         // in the SAME semantic transaction (same submitted event). Target PA
         // must be submitted here (never a pre-existing / retained PA), same
@@ -705,7 +794,7 @@ export class MesTransactionLayer {
             txFail('binding-mismatch', `REPLAN resolution ${JSON.stringify(fact.fact_id)} target PA ${JSON.stringify(pa.fact_id)} mismatches scope.stage_id / delivery_cycle_id（A4 atomic causal rule，same Stage/same cycle required，no-write）`);
           }
         }
-        // (A4 / contracts.md §2.2.4 / §5.1) Terminal interaction: a PROJECT_READY
+        // (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition / §5.1) Terminal interaction: a PROJECT_READY
         // materialization for the CURRENT cycle requires NO open HUMAN_REQUIRED
         // condition in that cycle (terminal relation closure, not a Project Gate).
         // The cycle being terminated is the submitted project_ready's top-level
@@ -714,7 +803,7 @@ export class MesTransactionLayer {
         for (const fact of submitted) {
           if (fact.fact_kind !== 'project_ready') continue;
           const cycle = fact.delivery_cycle_id;
-          const openConditions = resolveHumanRequiredConditions(resulting, { currentCycleId: cycle });
+          const openConditions = resolveHumanRequiredConditions(basis(), { currentCycleId: cycle });
           if (openConditions.length > 0) {
             txFail('binding-mismatch', `PROJECT_READY for cycle ${JSON.stringify(cycle)} cannot materialize while open HUMAN_REQUIRED conditions exist: ${openConditions.map((c) => c.finding.fact_id).join(', ')}（contracts §2.2.4 terminal interaction；terminal relation closure，no-write）`);
           }
@@ -750,12 +839,39 @@ export class MesTransactionLayer {
       //    through the internal MesSnapshotStore. Any store failure is
       //    no-write and keeps the last valid snapshot byte-stable; never
       //    auto-retry.
+      // (SR-S42-R6-01 / PO-S42-A-07) Persist-time closure carriers are re-read
+      // through the same resolver: the store's own closedness classification must
+      // see the SAME fresh input the last validation pass used, never the array
+      // assembled before the transaction started.
+      const persistClosureViews = closureViewsOf(resulting);
       try {
-        this.store.write(
+this.store.write(
           resulting,
-          event.acceptedPlanTaskGraph !== undefined
-            ? { acceptedPlanTaskGraph: event.acceptedPlanTaskGraph }
-            : undefined,
+          {
+            ...(event.acceptedPlanTaskGraph !== undefined
+              ? { acceptedPlanTaskGraph: event.acceptedPlanTaskGraph }
+              : {}),
+            // (PO-S11-A-08) Store admission receives the SAME fresh Evidence
+            // basis re-read at persist time (deterministic — identical exact
+            // refs → identical views), never a stale once-resolved cache.
+            ...((event.resolveEvidenceViews !== undefined
+              ? event.resolveEvidenceViews()
+              : event.evidenceViews ?? []
+            ).length > 0
+              ? {
+                  evidenceViews:
+                    event.resolveEvidenceViews !== undefined
+                      ? event.resolveEvidenceViews()
+                      : (event.evidenceViews ?? []),
+                }
+              : {}),
+            // (runtime-repair / SR-S42-R6-01) READ-ONLY closure carriers from
+            // the per-pass resolver (the materializer re-reads them through the
+            // ONE bounded carrier seam; the transaction never reads Git). They
+            // only complete the store's closedness input and never join the
+            // persisted set.
+            ...(persistClosureViews.length > 0 ? { closureViews: persistClosureViews } : {}),
+          },
         );
       } catch (err) {
         if (err instanceof MesSnapshotStoreError) {

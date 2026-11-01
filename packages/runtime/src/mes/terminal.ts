@@ -22,7 +22,7 @@
  *     each durable fact carries its own verified basis (different heads are
  *     legal, as the existing S01/S02/S03 accepted stage supports show) and
  *     the terminal relation binds by planned-set equality only (closure
- *     item 1 / item 4, contracts.md §2.1.1 / §5.1).
+ *     item 1 / item 4, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / §5.1).
  *   - `resolveFindingDispositionRefError(disposition, resultingFacts)` — the
  *     disposition's `finding_ref` must resolve by EXACT fact_id to exactly
  *     one durable `finding` fact in the SAME persisted result set (which
@@ -32,231 +32,32 @@
  *
  * The helpers are pure functions over validated MES fact envelopes: they
  * never read the store, the Project Stage Map, MES status, or any
- * transport/session state (E2E-06 / STATIC-29 / contracts.md §2.1.1 §5.1
+ * transport/session state (E2E-06 / STATIC-29 / .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary §5.1
  * §7). MES never reads or generates the Map — the planned set is expressed
  * through the fact payload by Brain.
  */
 import { CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
-import { projectReadyClosedGitBasisError } from './binding';
-import { classifyInvalidHistory } from './history-oracle';
+import {
+  duplicateAcceptedStageSupportError,
+  isDurableAcceptedStageSupport,
+  verifyProjectReadySupportError,
+} from './cycle';
 import { resolveHumanRequiredResolutionLegalityError } from './human-required-oracle';
 import type { MesFactEnvelope } from './types';
 
 /**
- * Machine-closed durable accepted-stage support predicate (S04-B-T01).
- *
- * A `stage` fact is a durable accepted-stage support exactly when it carries
- * the complete accepted shape (contracts.md §2.1.1 / acceptance E2E-06,
- * S04-A-T01 shape closure on top of which the per-fact git_basis must be
- * the COMPLETE closed set — presence alone is not a closed shape):
- *
- *   kind=="stage" + canonical scope.stage_id (/^S\d+$/) + accepted
- *   plan_binding (binding_stage=="accepted") + complete closed per-fact
- *   git_basis (head 40-hex / branch non-empty / worktree canonical
- *   root-relative, `.` legal) + non-empty result_ref + created_by: brain.
- *
- * No cross-fact basis comparison is ever made: every support fact keeps its
- * own verified basis and different heads are legal.
- *
- * @returns `true` when the fact is a durable accepted-stage support.
+ * (S23-D-T01 / B3) The support-closure owners moved to `./cycle`; this module
+ * keeps the historical public value API as a re-export of that ONE
+ * implementation (a value re-export from a module with no back edge — `cycle`
+ * never imports `terminal`). The values are NOT turned into types: `store`,
+ * `status` and `evidence` still call them.
  */
-export function isDurableAcceptedStageSupport(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'stage') return false;
-  if (fact.created_by !== 'brain') return false;
-  const scope = fact.scope;
-  if (scope === undefined || typeof scope.stage_id !== 'string' || !CANONICAL_STAGE_ID_RE.test(scope.stage_id)) {
-    return false;
-  }
-  if (fact.plan_binding?.binding_stage !== 'accepted') return false;
-  if (typeof fact.result_ref !== 'string' || fact.result_ref.length === 0) return false;
-  // The per-fact git_basis must be the complete closed shape (head/branch/
-  // worktree full set, head 40-hex, worktree canonical root-relative with
-  // the trust-root `.` legal) — reuse the single shared shape validator
-  // (S04-A-T01) instead of duplicating the closed-basis rule.
-  if (projectReadyClosedGitBasisError(fact.git_basis) !== undefined) return false;
-  return true;
-}
-
-/**
- * (S08-A-T01 / PO-S08-A-02) The SINGLE cohort-ambiguity rule.
- *
- * Two schema-valid durable accepted-stage supports for ONE Stage inside the
- * SAME cohort make the cohort ambiguous: the durable set can no longer
- * identify which accepted-Plan generation authorizes the Stage. Runtime:
- * cohort = durable accepted-stage supports whose `plan_binding`
- * `delivery_cycle_id` equals `cycle` (`undefined` = the legacy no-cycle
- * cohort) MINUS the facts PROVABLY bound to a superseded generation
- * (`classifyInvalidHistory(...).supersededFactIds`); a misbound support is NOT
- * provably superseded and stays an ambiguity member.
- *
- * This ONE function serves BOTH the write admission (`transaction.ts`
- * pre-persist gate) and every read projection
- * (`status.ts#assertUnambiguousCycleSupport` and the terminal closure in
- * `verifyProjectReadySupportError`) so no projection can invent a parallel
- * cohort rule and the write boundary / read projections can never disagree.
- *
- * @returns `undefined` when the cohort carries no duplicate Stage ID, or the
- *   fail-closed message (the caller turns it into its own typed error).
- */
-export function duplicateAcceptedStageSupportError(
-  facts: readonly MesFactEnvelope[],
-  cycle: string | undefined,
-): string | undefined {
-  const superseded = new Set<string>(classifyInvalidHistory(facts).supersededFactIds);
-  const seen = new Set<string>();
-  for (const fact of facts) {
-    if (!isDurableAcceptedStageSupport(fact)) continue;
-    // A superseded (non-current generation) support is provably not the
-    // current one and never joins the ambiguity cohort; a misbound support is
-    // NOT provably superseded and stays an ambiguity member.
-    if (superseded.has(fact.fact_id)) continue;
-    if ((fact.plan_binding?.delivery_cycle_id ?? undefined) !== (cycle ?? undefined)) continue;
-    const stageId = fact.scope!.stage_id;
-    if (seen.has(stageId)) {
-      return `duplicate accepted-stage support for stage ${JSON.stringify(stageId)} in the persisted result set`;
-    }
-    seen.add(stageId);
-  }
-  return undefined;
-}
-
-/**
- * Relational closure for a durable `project_ready` terminal fact
- * (S04-B-T01 / PO-S04-B-01, contracts.md §5.1 / acceptance E2E-06 / §7;
- * S05-D-T01 / PO-S05-D-01 cycle equality, contracts.md §5.1 /
- * architecture delivery-cycle-semantics / STATIC-30 / E2E-23).
- *
- * The closed `planned_stage_ids` set must EXACTLY equal the set of durable
- * accepted-stage supports present in the SAME persisted result set
- * (`resultingFacts` = submitted ∪ retained facts): every planned Stage ID
- * has a durable accepted-stage support and the support set has no
- * missing / duplicate / extra / unsorted Stage ID. Per-fact git_basis
- * values are never compared — the terminal relation binds by planned-set
- * equality only.
- *
- * (S05-D repair / CV S05-D-cv-1) Each PROJECT_READY terminal resolves its
- * OWN accepted-stage support relation, scoped by cycle identity (E2E-23 /
- * STATIC-30 / architecture delivery-cycle-semantics "Cross-fact cycle
- * equality is a write invariant"): a current NORMAL terminal (top-level
- * `delivery_cycle_id` present) binds ONLY the durable accepted-stage
- * supports carrying the SAME cycle in their own `plan_binding`; a legacy
- * terminal (no cycle field) binds ONLY the durable accepted-stage supports
- * WITHOUT a cycle field (legacy history-only, no backfill). Legacy and
- * current terminals with the SAME planned Stage IDs therefore coexist and
- * rehydrate independently in one persisted result set — a support
- * belonging to another cycle's relation never counts (and never fails)
- * this terminal. Missing / empty / non-string / mismatched support cycles
- * never join a current terminal's relation (no-write fail closed);
- * planned-set exact equality is enforced over the terminal's own
- * cycle-scoped support set (STATIC-30 / E2E-23).
- *
- * (S06 post-recovery Authority update) Generation currentness is authoritative
- * for this closure exactly as it is for the read projections: a durable
- * accepted-stage support bound to a NON-CURRENT (superseded) accepted-Plan
- * generation of its own (stage, cycle) is readable/auditable immutable history
- * but PERMANENTLY NON-AUTHORIZING (contracts §2.2.2 / architecture
- * #/entities/planning-acceptance-succession) — it can never back a terminal
- * (`STAGE_ACCEPTED` / support closure). The filter reuses the SINGLE canonical
- * classification source (`history-oracle.ts`) instead of a second currentness
- * inference, so the write boundary and the read projection can never
- * disagree. A GENUINE duplicate (two supports for one Stage in the current
- * cycle that both bind the CURRENT generation) still fails closed.
- *
- * MES never reads the Project Stage Map: the planned set is expressed
- * through the fact payload by Brain (the Map is not a MES input).
- *
- * @returns `undefined` when the closure holds, or a fail-closed message.
- */
-export function verifyProjectReadySupportError(
-  projectReady: MesFactEnvelope,
-  resultingFacts: readonly MesFactEnvelope[],
-): string | undefined {
-  const planned = projectReady.planned_stage_ids;
-  if (!Array.isArray(planned) || planned.length === 0) {
-    return 'project_ready requires a non-empty planned_stage_ids array';
-  }
-  const seen = new Set<string>();
-  for (let i = 0; i < planned.length; i++) {
-    const id = planned[i];
-    if (typeof id !== 'string' || !CANONICAL_STAGE_ID_RE.test(id)) {
-      return `planned_stage_ids[${i}] is not a canonical Stage ID (expected /^S\\d+$/)`;
-    }
-    if (seen.has(id)) {
-      return `planned_stage_ids contains a duplicate Stage ID ${JSON.stringify(id)}`;
-    }
-    seen.add(id);
-    if (i > 0 && planned[i] <= planned[i - 1]) {
-      return 'planned_stage_ids must be in ascending canonical order without duplicates';
-    }
-  }
-
-  // (S05-D repair / CV S05-D-cv-1) Each PROJECT_READY terminal resolves its
-  // OWN accepted-stage support relation, scoped by cycle identity (E2E-23 /
-  // STATIC-30 / architecture delivery-cycle-semantics "Cross-fact cycle
-  // equality is a write invariant"):
-  //   - current NORMAL terminal (top-level delivery_cycle_id present): only
-  //     durable accepted-stage supports carrying the SAME cycle in their own
-  //     plan_binding belong to its relation; missing / empty / non-string /
-  //     mismatched support cycles never join it (a planned stage without a
-  //     same-cycle support fails closed no-write);
-  //   - legacy terminal (no cycle field): only durable accepted-stage
-  //     supports WITHOUT a cycle field belong to its relation (legacy
-  //     history-only, no backfill).
-  // Legacy and current terminals with the SAME planned Stage IDs therefore
-  // coexist and rehydrate independently in one persisted result set: each
-  // terminal counts only its own cycle's supports (E2E-23 machine closure).
-  const terminalCycle = projectReady.delivery_cycle_id;
-  // (S06 post-recovery Authority update) Generation currentness is authoritative
-  // here through the SINGLE canonical classification source (`history-oracle.ts`),
-  // so the write boundary and the read projection can never disagree:
-  //   - CLOSURE cohort (missing / extra): a relation-invalid support is bound to a
-  //     superseded OR misbound accepted-Plan identity and can never join the
-  //     terminal relation — the same exclusion the read projections apply;
-  //     relation-unverifiable supports keep their frozen authorizing semantics
-  //     (S04/S05-C/S06-A terminal contract: only the misbound class is
-  //     non-authorizing);
-  //   - AMBIGUITY cohort (duplicate): only a support PROVABLY bound to a
-  //     NON-CURRENT (superseded) generation is excluded — a superseded support
-  //     can never be the current one, so a legal successor generation is not a
-  //     duplicate. A misbound support is NOT provably superseded and stays an
-  //     ambiguity member (a genuine duplicate pair that both binds the CURRENT
-  //     generation still fails closed).
-  const oracle = classifyInvalidHistory(resultingFacts);
-  const nonAuthorizing = new Set<string>(oracle.invalidFactIds);
-  const cycleMatched = resultingFacts.filter(
-    (fact) =>
-      isDurableAcceptedStageSupport(fact) &&
-      (fact.plan_binding?.delivery_cycle_id ?? undefined) === (terminalCycle ?? undefined),
-  );
-  const supports = cycleMatched.filter((fact) => !nonAuthorizing.has(fact.fact_id));
-  const supportIds = supports.map((fact) => fact.scope!.stage_id);
-  const supportSeen = new Set<string>();
-  for (const id of supportIds) supportSeen.add(id);
-  const duplicateSupportError = duplicateAcceptedStageSupportError(resultingFacts, terminalCycle);
-  if (duplicateSupportError !== undefined) return duplicateSupportError;
-
-  const missing = planned.filter((id) => !supportSeen.has(id));
-  const extra = supportIds.filter((id) => !seen.has(id));
-  if (missing.length > 0 || extra.length > 0) {
-    const parts: string[] = [];
-    if (missing.length > 0) {
-      parts.push(`planned Stage ${missing.map((id) => JSON.stringify(id)).join(', ')} has no durable accepted-stage support in the persisted result set`);
-    }
-    if (extra.length > 0) {
-      parts.push(`durable accepted-stage support ${extra.map((id) => JSON.stringify(id)).join(', ')} is not part of the planned set`);
-    }
-    return parts.join('; ');
-  }
-  // Cycle equality is enforced BY the scoped selection above: every
-  // support in this terminal's relation carries exactly the terminal's
-  // top-level delivery_cycle_id (or both carry none, for legacy history).
-  return undefined;
-}
+export { duplicateAcceptedStageSupportError, isDurableAcceptedStageSupport, verifyProjectReadySupportError };
 
 /**
  * Durable unique resolution for a `finding_disposition.finding_ref`
  * (S04-B-T01 / PO-S04-B-03, STATIC-29 Review→Finding unique mapping,
- * contracts.md §2.1.1 / §2.2.3 / §7).
+ * .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / §2.2.3 / §7).
  *
  * The ref must resolve by EXACT fact_id to exactly one durable `finding`
  * fact in the SAME persisted result set (`resultingFacts` = submitted ∪
@@ -292,7 +93,7 @@ export function resolveFindingDispositionRefError(
 }
 
 /**
- * (A4 / contracts.md §2.2.4) Binding-critical resolution validation for a
+ * (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition) Binding-critical resolution validation for a
  * `human_required_resolution` fact over the WHOLE resulting set (submitted
  * ∪ retained facts).
  *
@@ -335,7 +136,7 @@ export function resolveHumanRequiredResolutionError(
 
 /**
  * Machine-closed terminal succession graph validation (S06-D-T01 /
- * PO-S06-D-02, contracts §5.1 / current-terminal-currentness-oracle /
+ * PO-S06-D-02, .agents/contracts/framework/execution.md#/entities/stage-readiness / current-terminal-currentness-oracle /
  * delivery-cycle-semantics / STATIC-30 / E2E-06 / E2E-23).
  *
  * Over the WHOLE resulting set (submitted ∪ retained facts) every

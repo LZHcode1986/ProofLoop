@@ -2,7 +2,7 @@
  * @proofloop/runtime — mechanical catalog family: Execute Task start.
  *
  * ONE high-level semantic event `execute.task.start` (Authority closure
- * `tech-spec/contracts.md` §4.3 / §5.1 / §5.3, E2E-19 / E2E-33 /
+ * `.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier` / `.agents/contracts/framework/execution.md#/entities/stage-readiness` / `.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership`, E2E-19 / E2E-33 /
  * STATIC-41, ADR-026 / ADR-027).
  *
  * Brain owns dependency-ready Task selection (Brain selects the current
@@ -27,10 +27,10 @@
  *     fabricated;
  *   - lane `actionToken` current (re-derived deterministically from the
  *     caller token against the current Work identity — the token itself is
- *     NOT durable, contracts.md §4.3);
+ *     NOT durable, .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier);
  *   - submitted event Git basis equals the current Work lane basis
  *     (relation owner: event → current Work, NOT → planning generation,
- *     contracts.md §5.3).
+ *     .agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership).
  *
  * It NEVER selects the next Task, routes, outputs a next action, dispatches
  * a Worker, interprets Plan prose or mutates the dependency graph. Replay of
@@ -40,19 +40,24 @@
  * wrong basis are all typed no-write.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import {
-  isCycleBearingPlanAcceptanceGeneration,
-  resolvePlanAcceptanceGenerationTips,
-  resolveWorkLineageTips,
-  workLineageKeyOf,
+  resolveCurrentAcceptedGeneration,
+  resolveCurrentWorkTip,
 } from './binding';
-import { verifyProjectReadySupportError } from './terminal';
+import {
+  resolveCurrentOpenCycle,
+} from './cycle';
 import { materializeFail } from './materialization-error';
-import { readAcceptedPlanExecutionGraph } from './accepted-plan-reader';
-import { selectNextReadyTask } from '../execute/successor-barrier';
+import {
+  deriveAcceptedPlanJitReadSet,
+  readAcceptedPlanExecutionGraph,
+  readAcceptedPlanExecutionScopes,
+} from './accepted-plan-reader';
+import { selectNextReadyTask, SuccessorBarrierError } from '../execute/successor-barrier';
 import type { ClassifySliceProofImpactInput } from '../execute/slice-proof-binding';
-import { buildTaskFact, TASK_STATUSES } from '../execute/lane';
+import { buildTaskFact } from '../execute/lane';
+import { resolveCurrentTaskStatus } from './task-status';
 import { MES_TASK_ID_RE } from './types';
 import type {
   MesSemanticEvent,
@@ -61,163 +66,11 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
 
 /** The one Execute Task-start event kind. */
 export const TASK_START_EVENT_KIND = 'execute.task.start';
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-/** Deterministic opaque identity of one semantic task-start source. */
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
-
-/** Cycle anchor: ANY cycle-bearing PVR/PA planning fact (same set as store). */
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
-}
-
-function isClosedCycle(context: readonly MesFactEnvelope[], cycle: string): boolean {
-  return context.some(
-    (fact) =>
-      fact.fact_kind === 'project_ready' &&
-      fact.delivery_cycle_id === cycle &&
-      verifyProjectReadySupportError(fact, context) === undefined,
-  );
-}
-
-/** Resolve the unique current open delivery cycle (fail closed). */
-function resolveCurrentOpenCycle(eventKind: string, current: readonly MesFactEnvelope[]): string {
-  const openCycles = new Set<string>();
-  for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isClosedCycle(current, cycle)) openCycles.add(cycle);
-  }
-  if (openCycles.size > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} cannot resolve a unique current open delivery cycle（multiple open cycles: ${[...openCycles].sort().join(', ')}）— no-write`,
-      eventKind,
-    );
-  }
-  if (openCycles.size === 1) return [...openCycles][0];
-  materializeFail(
-    'binding-mismatch',
-    `semantic event ${eventKind} has no open delivery cycle — no task can start before an accepted Plan generation exists, no-write`,
-    eventKind,
-  );
-}
-
-/** Resolve the unique current accepted generation of one (stage, cycle) cohort. */
-function resolveCurrentAcceptedGeneration(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  cycle: string,
-): MesFactEnvelope {
-  const resolved = resolvePlanAcceptanceGenerationTips(current);
-  if (!resolved.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve accepted-generation tips: ${resolved.error}`, eventKind);
-  }
-  const cohort = resolved.tips.filter(
-    (fact) =>
-      fact.scope?.stage_id === stageId &&
-      fact.plan_binding?.binding_stage === 'accepted' &&
-      fact.plan_binding.delivery_cycle_id === cycle &&
-      isCycleBearingPlanAcceptanceGeneration(fact),
-  );
-  if (cohort.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current accepted Plan generation for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no task can start, no-write`,
-      eventKind,
-    );
-  }
-  if (cohort.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohort.length} accepted generations for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no-write`,
-      eventKind,
-    );
-  }
-  return cohort[0];
-}
-
-/** Resolve the unique current Work-lineage tip of the (stage, slice, cycle, generation) lane. */
-function resolveCurrentWorkTip(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  sliceId: string,
-  acceptedBinding: MesPlanBinding & { accepted_plan_ref: string; plan_digest: string },
-): MesFactEnvelope {
-  const tips = resolveWorkLineageTips(current);
-  if (!tips.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve current Work lineage tips: ${tips.error}`, eventKind);
-  }
-  const lineageKey = workLineageKeyOf({
-    schema_version: 2,
-    fact_id: '',
-    fact_kind: 'work',
-    created_by: 'brain',
-    authority_refs: [],
-    scope: { stage_id: stageId, slice_id: sliceId },
-    plan_binding: acceptedBinding,
-    supersedes_work_ref: null,
-  } as MesFactEnvelope);
-  const cohortTips = tips.tips.filter((fact) => workLineageKeyOf(fact) === lineageKey);
-  if (cohortTips.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohortTips.length} current Work tips for the same (stage, slice, cycle, generation) lane — no-write`,
-      eventKind,
-    );
-  }
-  if (cohortTips.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current Work attempt for stage ${JSON.stringify(stageId)} slice ${JSON.stringify(sliceId)} — lane start must precede task start, no-write`,
-      eventKind,
-    );
-  }
-  return cohortTips[0];
-}
-
-/** Find the current durable status of one Task within one Work attempt. */
-function resolveCurrentTaskStatus(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  taskId: string,
-  workId: string,
-): MesFactEnvelope | undefined {
-  const taskFacts = current.filter(
-    (fact) => fact.fact_kind === 'task' && fact.work_id === workId && fact.scope?.task_id === taskId,
-  );
-  if (taskFacts.length === 0) return undefined;
-  // The status with the highest position in the closed status list is the
-  // current one (append-only Task history; same-machine order is never used).
-  let currentFact = taskFacts[0];
-  for (const fact of taskFacts) {
-    if (fact.task_status !== undefined && currentFact.task_status !== undefined) {
-      const a = TASK_STATUSES.indexOf(fact.task_status);
-      const b = TASK_STATUSES.indexOf(currentFact.task_status);
-      if (a > b) currentFact = fact;
-    }
-  }
-  return currentFact;
-}
 
 /** Validate the NORMAL binding carries the mechanical worktree Git basis. */
 function bindingGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBasis {
@@ -270,7 +123,15 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     materializeFail('unreadable', `semantic event ${eventKind} requires a canonical project root to read the accepted Plan blob — no-write`, eventKind);
   }
 
-  const cycle = resolveCurrentOpenCycle(eventKind, context.current);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(
+    eventKind,
+    context.current,
+    // (S43-B-T02 gen8 / PO-S43-B-03) The request Stage this handler already
+    // derived from the canonical task_id: the no-open-cycle diagnosis may only
+    // use facts of THIS Stage. The default (task-start) wording is kept.
+    // Selection / generation / closedness are unchanged.
+    { requestStageId: stageId },
+  );
   const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
@@ -315,7 +176,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     );
   }
 
-  // (contracts.md §4.1.1 / §4.3) an EXISTING_SEAM obligation is already
+  // (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §4.3) an EXISTING_SEAM obligation is already
   // satisfied by the current code reality: it is never a new implementation
   // start, and starting it would fabricate Work/Task/Result history.
   if (graph.task_obligations[taskId]?.obligation_state === 'EXISTING_SEAM') {
@@ -330,7 +191,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   const workTip = resolveCurrentWorkTip(eventKind, context.current, stageId, sliceId, acceptedBindingTyped);
   const workId = workTip.work_id as string;
 
-  // Lane actionToken current: the token is NOT durable (contracts.md §4.3);
+  // Lane actionToken current: the token is NOT durable (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier);
   // the Work identity embeds it deterministically, so re-deriving the lane's
   // work identity from the caller token must equal the current Work tip.
   const expectedWorkTag = sourceIdentityDigest([stageId, sliceId, cycle, verification_result_ref, laneActionToken]);
@@ -412,6 +273,13 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
       replanImpact: rawReplanImpact as ClassifySliceProofImpactInput | undefined,
     });
   } catch (error) {
+    if (error instanceof SuccessorBarrierError && error.code === 'RESULT_BINDING_MISMATCH') {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} ready-task oracle rejected stale/misbound accepted outcome: ${error.message} — no-write`,
+        eventKind,
+      );
+    }
     materializeFail(
       'invalid-derived-fact',
       `semantic event ${eventKind} ready-task oracle failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -427,7 +295,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   }
 
 
-  // Record-gap tolerant start (contracts.md §2.0 / §4.3 / §5.1): the durable
+  // Record-gap tolerant start (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / §4.3 / §5.1): the durable
   // Task process enum is a real-event record, NOT an independent permission
   // chain. `execute.task.start` does not require a durable `PLANNED`
   // predecessor — a Task with no durable process fact of the current attempt
@@ -435,7 +303,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   // already past the start (IN_PROGRESS / TASK_RESULT_SUBMITTED / TASK_COMPLETE)
   // is a typed no-write; a byte-identical replay was returned above from its
   // durable IN_PROGRESS fact.
-  const currentTask = resolveCurrentTaskStatus(eventKind, context.current, taskId, workId);
+  const currentTask = resolveCurrentTaskStatus(context.current, taskId, workId);
   if (currentTask !== undefined && currentTask.task_status !== 'PLANNED') {
     materializeFail(
       'binding-mismatch',
@@ -444,6 +312,73 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     );
   }
 
+  // (S21-A-T02 / REQ-2①④) Per-Task JIT applicability + mechanical derivation.
+  //
+  // Applicability is a property of the digest-verified accepted Plan's OWN Task
+  // structure: that Task either declares an `execution_scope` or it does not.
+  // There is NO caller switch, no environment branch, no `jit_eligible` field
+  // and no "skip derivation this round" bypass — the caller payload is the
+  // closed `task_id` / `lane_action_token` / `replan_impact` set, and the
+  // accepted-Plan scope reader is the ONLY classification oracle.
+  //
+  // The disposition runs AFTER every existing authorization check (so no
+  // existing input's failure order / error class / error text changes) and
+  // AFTER the replay early-return above (so a replay of an already-durable
+  // start fact is never re-judged by this gate), and BEFORE any fact is
+  // constructed:
+  //
+  //   - scope UNDECLARED for the whole Task => legal graph-only Task: the ONE
+  //     derivation entry is never called and no JIT content is produced — the
+  //     event keeps its pre-existing behavior byte for byte;
+  //   - scope DECLARED and structurally valid => derive. A derivation failure
+  //     (a missing single source for a static field, or dependency evidence not
+  //     provable in this consumer basis) is a typed no-write raised HERE: no
+  //     IN_PROGRESS fact, no JIT, no packet, nothing to retry from;
+  //   - a scope declared only PARTIALLY, malformed (non-object / non-string
+  //     list / unknown key) or CONFLICTING (two readers of the same verified
+  //     blob disagree) never reaches the graph-only branch and never downgrades
+  //     to it: the accepted-Plan reader, or the cross-check below, fails closed.
+  const executionScopes = readAcceptedPlanExecutionScopes({
+    gitRoot,
+    acceptedPlanRef: accepted_plan_ref,
+    expectedPlanDigest: plan_digest,
+    gitBasisHead,
+  });
+  const declaredScope = Object.prototype.hasOwnProperty.call(executionScopes.task_execution_scopes, taskId)
+    ? executionScopes.task_execution_scopes[taskId]
+    : undefined;
+  let jitReadSet: Record<string, unknown> | undefined;
+  if (declaredScope !== undefined) {
+    // The ONE derivation entry (`.agents/contracts/brain/execute.md`): its input
+    // is derived entirely from this event's already-validated current relation —
+    // the caller never supplies a static field, a scope or any dependency value.
+    const derivation = deriveAcceptedPlanJitReadSet({
+      gitRoot,
+      durableFacts: context.current,
+      taskId,
+      laneActionToken,
+      gitBasis: workBasis,
+      ...(rawReplanImpact !== undefined ? { replanImpact: rawReplanImpact } : {}),
+    });
+    // (PO-S21-A-12 source conflict) Two independent readers of the SAME
+    // digest-verified blob must agree on this Task's classification; a
+    // disagreement is a typed no-write — never a silent pick of one side and
+    // never a graph-only fallback.
+    const derived = derivation.execution_scope;
+    if (
+      declaredScope.code_paths.length !== derived.code_paths.length ||
+      declaredScope.test_paths.length !== derived.test_paths.length ||
+      !declaredScope.code_paths.every((entry, index) => entry === derived.code_paths[index]) ||
+      !declaredScope.test_paths.every((entry, index) => entry === derived.test_paths[index])
+    ) {
+      materializeFail(
+        'invalid-derived-fact',
+        `semantic event ${eventKind} Task ${JSON.stringify(taskId)} accepted-Plan scope classification conflicts with the derived scope (${accepted_plan_ref}) — no JIT, no-write`,
+        eventKind,
+      );
+    }
+    jitReadSet = derivation.jit_send_content;
+  }
   const planBinding = acceptedBinding as unknown as MesPlanBinding;
   let inProgressFact: MesFactEnvelope;
   try {
@@ -468,6 +403,10 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   return {
     facts: [inProgressFact],
     acceptedPlanTaskGraph: graph,
+    // The derived JIT Read Set travels on the SAME non-durable control channel
+    // as the family ACK: verbatim, never re-serialized, never durable. Absent on
+    // the graph-only path, so that path's narrow result is unchanged.
+    ...(jitReadSet !== undefined ? { jitReadSet } : {}),
   };
 };
 
@@ -491,12 +430,15 @@ export const TASK_START_ENTRY: MesSemanticEventCatalogEntry = {
     'delivery_cycle_id',
     'generation',
     'graph',
+    'jit_read_set',
   ],
   durable_outputs: [
     { fact_kind: 'task', mutability: 'immutable' },
   ],
   reused_oracles: [
     'readAcceptedPlanExecutionGraph',
+    'readAcceptedPlanExecutionScopes',
+    'deriveAcceptedPlanJitReadSet',
     'buildAcceptedPlanTaskGraph',
     'buildTaskFact',
     'resolvePlanAcceptanceGenerationTips',
@@ -542,5 +484,6 @@ export const TASK_START_ENTRY: MesSemanticEventCatalogEntry = {
     'no durable PLANNED predecessor is required (record-gap start); a byte-identical replay returns the durable IN_PROGRESS fact and no second start history is minted',
     'accepted binding + plan_digest + Git basis copied from the current accepted generation fact',
     'task.start never selects next Task / routes / dispatches / mutates the dependency graph',
+    'per-Task JIT applicability is read from the accepted-Plan Task structure only (the declared execution_scope classification); no caller switch / jit_eligible field / environment branch exists — a declared scope derives the ONE JIT Read Set through the single entry, an undeclared scope stays graph-only with no JIT content, and a derivation failure is a typed no-write raised before any fact is constructed',
   ],
 };

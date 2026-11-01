@@ -9,11 +9,173 @@
 import { CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
 import { MES_SLICE_ID_RE, MES_TASK_ID_RE } from '../mes/types';
 import { isCanonicalAuthorityRef, isCanonicalRootRelativeRef } from '../mes/binding';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { MAINTENANCE_LANE_PLAN_REF, MAINTENANCE_LANE_STAGE } from '../mes/maintenance-seam';
 
 /** Closed execution branches for Worker packets. */
 export const WORK_PACKET_EXECUTION_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
 export type WorkPacketExecutionMode = (typeof WORK_PACKET_EXECUTION_MODES)[number];
+
+/**
+ * Canonical closed field-name sets + list-field non-empty rules of the three
+ * Work Packet shapes. These validators are the single schema source: each
+ * validator consumes its own list as the closed field set / non-empty rule,
+ * and the envelope family re-exports the lists (S15-J-T01 / PO-S15-J-01) — no
+ * second hand-maintained field list.
+ */
+
+/** Closed Slice-level Work Packet field-name set. */
+export const SLICE_PACKET_FIELDS: readonly string[] = [
+  'execution_mode',
+  'target_agent',
+  'caller',
+  'stage_id',
+  'slice_id',
+  'project_root',
+  'thin_plan_ref',
+  'authority_refs',
+  'actionToken',
+  'code_anchors',
+  'maintenance_binding',
+  'git_basis',
+  'scope',
+  'required_skills',
+  'slice_task_ids',
+  'stop_conditions',
+  'expected_result',
+];
+
+/** Closed per-Task JIT Read Set field-name set. */
+export const JIT_READ_SET_FIELDS: readonly string[] = [
+  'execution_mode',
+  'task_id',
+  'task_goal',
+  'plan_ref',
+  'authority_refs',
+  'code_anchors',
+  'maintenance_binding',
+  'allowed_scope',
+  'dependency_outputs',
+  'done_criteria',
+  'stop_conditions',
+  'required_skills',
+  'actionToken',
+];
+
+/** Closed bounded Repair Work Packet field-name set (pointer-first; taskless). */
+export const REPAIR_PACKET_FIELDS: readonly string[] = [
+  'finding_ref',
+  'disposition_ref',
+  'current_basis_refs',
+  'allowed_scope',
+  'forbidden_scope',
+  'actionToken',
+  'expected_result',
+];
+
+/** Slice packet list fields that MUST be non-empty (empty array fails closed). */
+export const SLICE_NON_EMPTY_LIST_FIELDS: readonly string[] = [
+  'authority_refs',
+  'code_anchors',
+  'scope.allowed_paths',
+  'required_skills',
+  'slice_task_ids',
+  'stop_conditions',
+];
+
+/** Slice packet list fields that MAY be empty. */
+export const SLICE_EMPTY_ALLOWED_LIST_FIELDS: readonly string[] = ['scope.forbidden_paths'];
+
+/** JIT Read Set list fields that MUST be individually non-empty (empty array fails closed). */
+export const JIT_NON_EMPTY_LIST_FIELDS: readonly string[] = ['authority_refs', 'code_anchors', 'done_criteria', 'stop_conditions', 'required_skills'];
+
+/** JIT Read Set list fields that MAY be empty on their own. */
+export const JIT_EMPTY_ALLOWED_LIST_FIELDS: readonly string[] = ['allowed_scope.forbidden_paths', 'dependency_outputs'];
+
+/**
+ * JIT Read Set list fields that form the union-non-empty group (S17-A-T01 /
+ * PO-S17-A-02). Each member MAY be empty on its own under NORMAL, but the
+ * group's MERGED list must hold at least one entry; under MES_MAINTENANCE every
+ * member stays individually non-empty, so the group rule never relaxes the
+ * maintenance constraint.
+ */
+export const JIT_UNION_NON_EMPTY_LIST_FIELDS: readonly string[] = ['allowed_scope.code_paths', 'allowed_scope.test_paths'];
+
+/** bounded Repair packet list fields that MUST be non-empty. */
+export const REPAIR_NON_EMPTY_LIST_FIELDS: readonly string[] = ['current_basis_refs', 'allowed_scope'];
+
+/** bounded Repair packet list fields that MAY be empty. */
+export const REPAIR_EMPTY_ALLOWED_LIST_FIELDS: readonly string[] = ['forbidden_scope'];
+
+/**
+ * True when the declared rule lists mark this packet field path as INDIVIDUALLY
+ * non-empty.
+ *
+ * ALL THREE halves of the closed empty-rule declaration are load-bearing: every
+ * list field of a shape must be classified in EXACTLY ONE of that shape's
+ * NON_EMPTY / EMPTY_ALLOWED / UNION_NON_EMPTY lists, and the validator's
+ * empty-array behavior is driven by that classification (S15-K-T01 /
+ * S17-A-T01 / PO-S15-K-01). A member of the union-non-empty group is
+ * individually optional; the group's MERGED list must hold at least one entry
+ * (`validateJitScope`). Mutating any list changes the validator outcome for at
+ * least one list field; a field classified in none of the lists or in more than
+ * one fails closed.
+ */
+function listFieldNonEmpty(
+  nonEmptyFields: readonly string[],
+  emptyAllowedFields: readonly string[],
+  field: string,
+  unionNonEmptyFields: readonly string[] = [],
+): boolean {
+  const declaredNonEmpty = nonEmptyFields.includes(field);
+  const declaredEmptyAllowed = emptyAllowedFields.includes(field);
+  const declaredUnionNonEmpty = unionNonEmptyFields.includes(field);
+  const classifiedCount = [declaredNonEmpty, declaredEmptyAllowed, declaredUnionNonEmpty].filter(Boolean).length;
+  if (classifiedCount !== 1) {
+    fail(
+      'RESULT_INVALID',
+      `list field ${JSON.stringify(field)} must be classified in exactly one of the declared non-empty / empty-allowed / union-non-empty rule lists`,
+      [
+        {
+          path: field,
+          message: 'List field empty-rule classification must be exactly one of non-empty / empty-allowed / union-non-empty',
+        },
+      ],
+    );
+  }
+  return declaredNonEmpty;
+}
+
+/**
+ * Individual empty-array rule of one JIT Read Set list field, resolved from the
+ * three declared classes (S17-A-T01 / PO-S17-A-01, PO-S17-A-02).
+ *
+ * Under NORMAL a union-non-empty group member is individually optional — the
+ * group's MERGED list is what must be non-empty. Under MES_MAINTENANCE every
+ * group member stays individually non-empty, so the group rule never relaxes
+ * the maintenance constraint.
+ */
+function jitListFieldNonEmpty(field: string, mode: WorkPacketExecutionMode): boolean {
+  const individuallyNonEmpty = listFieldNonEmpty(
+    JIT_NON_EMPTY_LIST_FIELDS,
+    JIT_EMPTY_ALLOWED_LIST_FIELDS,
+    field,
+    JIT_UNION_NON_EMPTY_LIST_FIELDS,
+  );
+  return individuallyNonEmpty
+    || (mode === 'MES_MAINTENANCE' && JIT_UNION_NON_EMPTY_LIST_FIELDS.includes(field));
+}
+
+/**
+ * The union-non-empty group members that live inside `allowed_scope`, expressed
+ * scope-relative for `validateJitScope` (derived from the single declared group
+ * — no second hand-maintained list).
+ */
+function jitScopeUnionNonEmptyFields(): readonly string[] {
+  return JIT_UNION_NON_EMPTY_LIST_FIELDS
+    .filter((field) => field.startsWith('allowed_scope.'))
+    .map((field) => field.slice('allowed_scope.'.length));
+}
 
 /**
  * Recovery candidate Plan slice/task grammar for the MES_MAINTENANCE lane
@@ -145,13 +307,24 @@ export interface JitReadSet {
   readonly actionToken: string;
 }
 
-/** Canonical bounded Repair Work Packet.  It is intentionally taskless. */
+/**
+ * Canonical bounded Repair Work Packet (worker-template, pointer-first). It
+ * is intentionally taskless: Brain points at the CV finding (`finding_ref`)
+ * and its disposition (`disposition_ref`) plus the current basis refs; the
+ * Worker re-reads the finding content itself through `finding_ref`, so the
+ * packet NEVER transcribes repair content (no `repair_scope` /
+ * `failed_criterion` / `concrete_counterexample` / `required_recheck_scope` /
+ * `repair_diff_basis` — those are the retired five-field shape and are
+ * unknown fields, fail closed).
+ */
 export interface BoundedRepairWorkPacket {
-  readonly repair_scope: readonly string[];
-  readonly failed_criterion: string;
-  readonly concrete_counterexample: string;
-  readonly required_recheck_scope: readonly string[];
-  readonly repair_diff_basis: string;
+  readonly finding_ref: string;
+  readonly disposition_ref: string;
+  readonly current_basis_refs: readonly string[];
+  readonly allowed_scope: readonly string[];
+  readonly forbidden_scope: readonly string[];
+  readonly actionToken: string;
+  readonly expected_result: string;
 }
 
 /** Alias used by callers that spell the type with the template's wording. */
@@ -286,9 +459,9 @@ function listOfStrings(
   return output;
 }
 
-function authorityRefs(value: unknown, label: string): string[] {
+function authorityRefs(value: unknown, label: string, nonEmpty: boolean): string[] {
   if (!Array.isArray(value)) fail('RESULT_INVALID', `${label} must be an array of canonical authority refs`);
-  if (value.length === 0) fail('RESULT_INVALID', `${label} must be non-empty`);
+  if (nonEmpty && value.length === 0) fail('RESULT_INVALID', `${label} must be non-empty`);
   const seen = new Set<string>();
   const output: string[] = [];
   value.forEach((entry, index) => {
@@ -346,7 +519,11 @@ function assertNoProtectedPath(paths: readonly string[], label: string): void {
       entry === '.git' ||
       entry.startsWith('.git/') ||
       entry === '.proofloop' ||
-      entry.startsWith('.proofloop/')
+      entry.startsWith('.proofloop/') ||
+      // Read-only archive root (PO-S32-D-03): the Work Packet allowed scope
+      // can never include the controlled archive transaction's root.
+      entry === 'delivery/archive' ||
+      entry.startsWith('delivery/archive/')
     ) {
       fail('RESULT_INVALID', `${label} must not include a protected path: ${entry}`);
     }
@@ -372,24 +549,51 @@ function assertDisjoint(
   }
 }
 
-function validateScope(value: unknown, label: string): WorkPacketScope {
+function validateScope(
+  value: unknown,
+  label: string,
+  allowedPathsNonEmpty: boolean,
+  forbiddenPathsNonEmpty: boolean,
+): WorkPacketScope {
   const scope = objectOrFail(value, label);
   checkUnknownFields(scope, new Set(['allowed_paths', 'forbidden_paths']), label);
   requireFields(scope, ['allowed_paths', 'forbidden_paths'], label);
-  const allowed = listOfStrings(scope.allowed_paths, `${label}.allowed_paths`, { nonEmpty: true, paths: true });
-  const forbidden = listOfStrings(scope.forbidden_paths, `${label}.forbidden_paths`, { paths: true });
+  const allowed = listOfStrings(scope.allowed_paths, `${label}.allowed_paths`, { nonEmpty: allowedPathsNonEmpty, paths: true });
+  const forbidden = listOfStrings(scope.forbidden_paths, `${label}.forbidden_paths`, { nonEmpty: forbiddenPathsNonEmpty, paths: true });
   assertNoProtectedPath(allowed, `${label}.allowed_paths`);
   assertDisjoint(allowed, forbidden, `${label}.allowed_paths`, `${label}.forbidden_paths`);
   return { allowed_paths: allowed, forbidden_paths: forbidden };
 }
 
-function validateJitScope(value: unknown, label: string): JitReadSet['allowed_scope'] {
+function validateJitScope(
+  value: unknown,
+  label: string,
+  codePathsNonEmpty: boolean,
+  testPathsNonEmpty: boolean,
+  forbiddenPathsNonEmpty: boolean,
+  unionNonEmptyFields: readonly string[],
+): JitReadSet['allowed_scope'] {
   const scope = objectOrFail(value, label);
   checkUnknownFields(scope, new Set(['code_paths', 'test_paths', 'forbidden_paths']), label);
   requireFields(scope, ['code_paths', 'test_paths', 'forbidden_paths'], label);
-  const codePaths = listOfStrings(scope.code_paths, `${label}.code_paths`, { nonEmpty: true, paths: true });
-  const testPaths = listOfStrings(scope.test_paths, `${label}.test_paths`, { nonEmpty: true, paths: true });
-  const forbidden = listOfStrings(scope.forbidden_paths, `${label}.forbidden_paths`, { paths: true });
+  const codePaths = listOfStrings(scope.code_paths, `${label}.code_paths`, { nonEmpty: codePathsNonEmpty, paths: true });
+  const testPaths = listOfStrings(scope.test_paths, `${label}.test_paths`, { nonEmpty: testPathsNonEmpty, paths: true });
+  const forbidden = listOfStrings(scope.forbidden_paths, `${label}.forbidden_paths`, { nonEmpty: forbiddenPathsNonEmpty, paths: true });
+  // Declared union-non-empty groups: a group's MERGED list must hold at least
+  // one entry. Members are individually optional where the group is declared
+  // (NORMAL); under MES_MAINTENANCE every member is already required
+  // individually non-empty, so this check never relaxes the maintenance rule.
+  const unionMembers: string[][] = [];
+  if (unionNonEmptyFields.includes('code_paths')) unionMembers.push(codePaths);
+  if (unionNonEmptyFields.includes('test_paths')) unionMembers.push(testPaths);
+  if (unionNonEmptyFields.includes('forbidden_paths')) unionMembers.push(forbidden);
+  if (unionMembers.length > 0 && unionMembers.every((member) => member.length === 0)) {
+    fail(
+      'RESULT_INVALID',
+      `${label} must contain at least one entry across its declared union-non-empty list fields (${unionNonEmptyFields.join(', ')})`,
+      [{ path: label, message: 'The declared union-non-empty group must hold at least one entry' }],
+    );
+  }
   assertNoProtectedPath(codePaths, `${label}.code_paths`);
   assertNoProtectedPath(testPaths, `${label}.test_paths`);
   assertDisjoint(codePaths, forbidden, `${label}.code_paths`, `${label}.forbidden_paths`);
@@ -401,8 +605,14 @@ function validatePacketGitBasis(value: unknown, label: string): WorkPacketGitBas
   const basis = objectOrFail(value, label);
   checkUnknownFields(basis, new Set(['worktree', 'base_ref']), label);
   requireFields(basis, ['worktree', 'base_ref'], label);
+  const worktree = nonEmptyString(basis.worktree, `${label}.worktree`);
+  if (!isCanonicalWorktreeIdentity(worktree)) {
+    fail('RESULT_INVALID', `${label}.worktree must be a canonical root-relative worktree path`, [
+      { path: `${label}.worktree`, message: 'Not a canonical root-relative worktree path' },
+    ]);
+  }
   return {
-    worktree: rootRelativePath(basis.worktree, `${label}.worktree`, true),
+    worktree,
     base_ref: opaque(basis.base_ref, `${label}.base_ref`),
   };
 }
@@ -468,32 +678,14 @@ function closeMaintenanceBinding(mode: WorkPacketExecutionMode, value: unknown, 
 /** Validate a projected Slice-level Work Packet. */
 export function validateSliceWorkPacket(value: unknown): SliceWorkPacket {
   const packet = objectOrFail(value, 'work_packet');
-  const known = new Set([
-    'execution_mode',
-    'target_agent',
-    'caller',
-    'stage_id',
-    'slice_id',
-    'project_root',
-    'thin_plan_ref',
-    'authority_refs',
-    'actionToken',
-    'code_anchors',
-    'maintenance_binding',
-    'git_basis',
-    'scope',
-    'required_skills',
-    'slice_task_ids',
-    'stop_conditions',
-    'expected_result',
-  ]);
+  const known = new Set(SLICE_PACKET_FIELDS);
   checkUnknownFields(packet, known, 'work_packet');
   // maintenance_binding is CONDITIONAL (required exactly under
   // MES_MAINTENANCE): it belongs to the closed known set but never to the
   // always-required set (closeMaintenanceBinding enforces the mode rule).
   requireFields(
     packet,
-    [...known].filter((field) => field !== 'maintenance_binding'),
+    SLICE_PACKET_FIELDS.filter((field) => field !== 'maintenance_binding'),
     'work_packet',
   );
 
@@ -515,21 +707,26 @@ export function validateSliceWorkPacket(value: unknown): SliceWorkPacket {
       fail('RESULT_INVALID', `work_packet.thin_plan_ref under MES_MAINTENANCE must EXACTLY equal the recovery candidate ${MAINTENANCE_LANE_PLAN_REF} (stale candidate / accepted Plan substitution fails closed)`);
     }
   }
-  const refs = authorityRefs(packet.authority_refs, 'work_packet.authority_refs');
+  const refs = authorityRefs(packet.authority_refs, 'work_packet.authority_refs', listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'authority_refs'));
   const token = opaque(packet.actionToken, 'work_packet.actionToken');
-  const anchors = listOfStrings(packet.code_anchors, 'work_packet.code_anchors', { nonEmpty: true, paths: true });
+  const anchors = listOfStrings(packet.code_anchors, 'work_packet.code_anchors', { nonEmpty: listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'code_anchors'), paths: true });
   assertNoProtectedPath(anchors, 'work_packet.code_anchors');
   const gitBasis = validatePacketGitBasis(packet.git_basis, 'work_packet.git_basis');
-  const scope = validateScope(packet.scope, 'work_packet.scope');
-  const skills = plainTextList(packet.required_skills, 'work_packet.required_skills', true);
-  const taskIds = listOfStrings(packet.slice_task_ids, 'work_packet.slice_task_ids', { nonEmpty: true });
+  const scope = validateScope(
+    packet.scope,
+    'work_packet.scope',
+    listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'scope.allowed_paths'),
+    listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'scope.forbidden_paths'),
+  );
+  const skills = plainTextList(packet.required_skills, 'work_packet.required_skills', listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'required_skills'));
+  const taskIds = listOfStrings(packet.slice_task_ids, 'work_packet.slice_task_ids', { nonEmpty: listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'slice_task_ids') });
   for (const [index, id] of taskIds.entries()) {
     if (!isLaneTaskId(mode, id)) fail('RESULT_INVALID', `work_packet.slice_task_ids[${index}] must be a canonical Task ID`);
     if (id.slice(0, id.lastIndexOf('-')) !== slice) {
       fail('RESULT_INVALID', `work_packet.slice_task_ids[${index}] must belong to slice ${slice}`);
     }
   }
-  const stopConditions = plainTextList(packet.stop_conditions, 'work_packet.stop_conditions', true);
+  const stopConditions = plainTextList(packet.stop_conditions, 'work_packet.stop_conditions', listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'stop_conditions'));
   if (packet.expected_result !== 'SLICE_CANDIDATE_READY') {
     fail('RESULT_INVALID', 'work_packet.expected_result must be "SLICE_CANDIDATE_READY"');
   }
@@ -561,28 +758,14 @@ export function validateSliceWorkPacket(value: unknown): SliceWorkPacket {
 /** Validate a per-task JIT Read Set. */
 export function validateJitReadSet(value: unknown): JitReadSet {
   const readSet = objectOrFail(value, 'jit_read_set');
-  const known = new Set([
-    'execution_mode',
-    'task_id',
-    'task_goal',
-    'plan_ref',
-    'authority_refs',
-    'code_anchors',
-    'maintenance_binding',
-    'allowed_scope',
-    'dependency_outputs',
-    'done_criteria',
-    'stop_conditions',
-    'required_skills',
-    'actionToken',
-  ]);
+  const known = new Set(JIT_READ_SET_FIELDS);
   checkUnknownFields(readSet, known, 'jit_read_set');
   // maintenance_binding is CONDITIONAL (required exactly under
   // MES_MAINTENANCE): it belongs to the closed known set but never to the
   // always-required set (closeMaintenanceBinding enforces the mode rule).
   requireFields(
     readSet,
-    [...known].filter((field) => field !== 'maintenance_binding'),
+    JIT_READ_SET_FIELDS.filter((field) => field !== 'maintenance_binding'),
     'jit_read_set',
   );
   const mode = executionMode(readSet.execution_mode, 'jit_read_set.execution_mode');
@@ -597,14 +780,21 @@ export function validateJitReadSet(value: unknown): JitReadSet {
       fail('RESULT_INVALID', `jit_read_set.plan_ref under MES_MAINTENANCE must EXACTLY equal the recovery candidate ${MAINTENANCE_LANE_PLAN_REF} (stale candidate / accepted Plan substitution fails closed)`);
     }
   }
-  const refs = authorityRefs(readSet.authority_refs, 'jit_read_set.authority_refs');
-  const anchors = listOfStrings(readSet.code_anchors, 'jit_read_set.code_anchors', { nonEmpty: true, paths: true });
+  const refs = authorityRefs(readSet.authority_refs, 'jit_read_set.authority_refs', jitListFieldNonEmpty('authority_refs', mode));
+  const anchors = listOfStrings(readSet.code_anchors, 'jit_read_set.code_anchors', { nonEmpty: jitListFieldNonEmpty('code_anchors', mode), paths: true });
   assertNoProtectedPath(anchors, 'jit_read_set.code_anchors');
-  const scope = validateJitScope(readSet.allowed_scope, 'jit_read_set.allowed_scope');
-  const dependencyOutputs = plainTextList(readSet.dependency_outputs, 'jit_read_set.dependency_outputs');
-  const doneCriteria = plainTextList(readSet.done_criteria, 'jit_read_set.done_criteria', true);
-  const stopConditions = plainTextList(readSet.stop_conditions, 'jit_read_set.stop_conditions', true);
-  const skills = plainTextList(readSet.required_skills, 'jit_read_set.required_skills', true);
+  const scope = validateJitScope(
+    readSet.allowed_scope,
+    'jit_read_set.allowed_scope',
+    jitListFieldNonEmpty('allowed_scope.code_paths', mode),
+    jitListFieldNonEmpty('allowed_scope.test_paths', mode),
+    jitListFieldNonEmpty('allowed_scope.forbidden_paths', mode),
+    jitScopeUnionNonEmptyFields(),
+  );
+  const dependencyOutputs = plainTextList(readSet.dependency_outputs, 'jit_read_set.dependency_outputs', jitListFieldNonEmpty('dependency_outputs', mode));
+  const doneCriteria = plainTextList(readSet.done_criteria, 'jit_read_set.done_criteria', jitListFieldNonEmpty('done_criteria', mode));
+  const stopConditions = plainTextList(readSet.stop_conditions, 'jit_read_set.stop_conditions', jitListFieldNonEmpty('stop_conditions', mode));
+  const skills = plainTextList(readSet.required_skills, 'jit_read_set.required_skills', jitListFieldNonEmpty('required_skills', mode));
   const token = opaque(readSet.actionToken, 'jit_read_set.actionToken');
   return {
     execution_mode: mode,
@@ -624,27 +814,42 @@ export function validateJitReadSet(value: unknown): JitReadSet {
 }
 
 /** Validate a taskless bounded Repair Work Packet. */
+/**
+ * Validate a taskless bounded Repair Work Packet (worker-template
+ * pointer-first closed set: `finding_ref` / `disposition_ref` /
+ * `current_basis_refs` / `allowed_scope` / `forbidden_scope` /
+ * `actionToken` / `expected_result`). The retired five-field repair shape
+ * (repair_scope / failed_criterion / concrete_counterexample /
+ * required_recheck_scope / repair_diff_basis) is outside the closed set and
+ * fails closed as unknown fields — finding content is never transcribed
+ * into the packet, it is re-read by the Worker through `finding_ref`.
+ */
 export function validateBoundedRepairWorkPacket(value: unknown): BoundedRepairWorkPacket {
   const packet = objectOrFail(value, 'repair_work_packet');
-  const known = new Set([
-    'repair_scope',
-    'failed_criterion',
-    'concrete_counterexample',
-    'required_recheck_scope',
-    'repair_diff_basis',
-  ]);
+  const known = new Set(REPAIR_PACKET_FIELDS);
   checkUnknownFields(packet, known, 'repair_work_packet');
-  requireFields(packet, [...known], 'repair_work_packet');
-  const repairScope = listOfStrings(packet.repair_scope, 'repair_work_packet.repair_scope', { nonEmpty: true, paths: true });
-  const recheckScope = listOfStrings(packet.required_recheck_scope, 'repair_work_packet.required_recheck_scope', { paths: true });
-  assertNoProtectedPath(repairScope, 'repair_work_packet.repair_scope');
-  assertNoProtectedPath(recheckScope, 'repair_work_packet.required_recheck_scope');
+  requireFields(packet, REPAIR_PACKET_FIELDS, 'repair_work_packet');
+  const findingRef = rootRelativePath(packet.finding_ref, 'repair_work_packet.finding_ref');
+  const dispositionRef = rootRelativePath(packet.disposition_ref, 'repair_work_packet.disposition_ref');
+  const basisRefs = listOfStrings(packet.current_basis_refs, 'repair_work_packet.current_basis_refs', {
+    nonEmpty: listFieldNonEmpty(REPAIR_NON_EMPTY_LIST_FIELDS, REPAIR_EMPTY_ALLOWED_LIST_FIELDS, 'current_basis_refs'),
+    paths: true,
+  });
+  const repairScope = listOfStrings(packet.allowed_scope, 'repair_work_packet.allowed_scope', {
+    nonEmpty: listFieldNonEmpty(REPAIR_NON_EMPTY_LIST_FIELDS, REPAIR_EMPTY_ALLOWED_LIST_FIELDS, 'allowed_scope'),
+    paths: true,
+  });
+  const forbiddenScope = listOfStrings(packet.forbidden_scope, 'repair_work_packet.forbidden_scope', { nonEmpty: listFieldNonEmpty(REPAIR_NON_EMPTY_LIST_FIELDS, REPAIR_EMPTY_ALLOWED_LIST_FIELDS, 'forbidden_scope'), paths: true });
+  assertNoProtectedPath(basisRefs, 'repair_work_packet.current_basis_refs');
+  assertNoProtectedPath(repairScope, 'repair_work_packet.allowed_scope');
   return {
-    repair_scope: repairScope,
-    failed_criterion: nonEmptyString(packet.failed_criterion, 'repair_work_packet.failed_criterion'),
-    concrete_counterexample: nonEmptyString(packet.concrete_counterexample, 'repair_work_packet.concrete_counterexample'),
-    required_recheck_scope: recheckScope,
-    repair_diff_basis: opaque(packet.repair_diff_basis, 'repair_work_packet.repair_diff_basis'),
+    finding_ref: findingRef,
+    disposition_ref: dispositionRef,
+    current_basis_refs: basisRefs,
+    allowed_scope: repairScope,
+    forbidden_scope: forbiddenScope,
+    actionToken: opaque(packet.actionToken, 'repair_work_packet.actionToken'),
+    expected_result: nonEmptyString(packet.expected_result, 'repair_work_packet.expected_result'),
   };
 }
 
@@ -660,7 +865,7 @@ export const validatePerTaskJitReadSet = validateJitReadSet;
  */
 export function getWorkPacketShape(value: unknown): WorkPacketShape {
   const object = isObject(value) ? value : undefined;
-  if (object !== undefined && Object.prototype.hasOwnProperty.call(object, 'repair_scope')) return 'repair';
+  if (object !== undefined && Object.prototype.hasOwnProperty.call(object, 'finding_ref')) return 'repair';
   if (object !== undefined && Object.prototype.hasOwnProperty.call(object, 'task_id')) return 'jit';
   return 'slice';
 }

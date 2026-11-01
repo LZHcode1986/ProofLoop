@@ -44,7 +44,7 @@ Contract 继续处理。Agent `idle`/`done`、Link `sent`、checkbox 或模型�
 Routing Boundary 都需要完整顺序。事件到具体 canonical owner 的分支只走 §3.1 的
 Event-local fresh-read pointers（每个事件只需一条分支），本节不新增第二张事件表。
 
-**Step 1 — RECONSTRUCT**：按 `tech-spec/contracts.md` §2.0「恢复依据」重读受影响事实，
+**Step 1 — RECONSTRUCT**：按 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「恢复依据」重读受影响事实，
 结合 incoming 结构化 Result/Finding 重建当前 scope、basis、事件 identity 与相关 relations。
 若当前 basis 无法唯一重建，留在既有 recovery 或 typed-blocker 路线。
 完成标准：下一个决策使用的每个 identity 都有当前 durable 或 repository 来源支撑；
@@ -56,7 +56,7 @@ Event-local fresh-read pointers（每个事件只需一条分支），本节不�
 完成标准：Brain 分类或路由当前事件前，context 中已有一个适用的 canonical owner
 working set。
 
-**Trigger 对齐（contracts.md §5.5）**：Brain 用新的 control-relevant observation（新 MES/status 观察、结构化 Role Result/Finding、SPV / CV / Stage Review verdict、Git / Integration / lifecycle transaction 结果、Result acceptance / close / reset / recheck 决策、blocker / invalidation / recovery evidence）做 Brain-owned 控制决策（route / dispatch / authorization）前，必须先 fresh-read 该事件对应的 canonical owner（本文件 §3.1 event-local pointer）——`control-decision-triggered fresh-read`；不得从对话记忆、旧 Skill name 或 Runtime 建议动作直接跳 transition。同一 Flow 无新 control-relevant event/basis change 时连续推进，明确 `no per-turn / full-workflow reread loop`；仅收集 evidence 的一次 read / 连续 `status` 下钻不属于 mandatory refresh trigger。trigger 精确定义见 `tech-spec/contracts.md` §5.5，本文件不复制其正文。
+**Trigger 对齐（本文件 §3.1，唯一 canonical owner）**：Brain 用新的 control-relevant observation（新 MES/status 观察、结构化 Role Result/Finding、SPV / CV / Stage Review verdict、Git / Integration / lifecycle transaction 结果、Result acceptance / close / reset / recheck 决策、blocker / invalidation / recovery evidence）做 Brain-owned 控制决策（route / dispatch / authorization）前，必须先 fresh-read 该事件对应的 canonical owner（本文件 §3.1 event-local pointer）——`control-decision-triggered fresh-read`；不得从对话记忆、旧 Skill name 或 Runtime 建议动作直接跳 transition。同一 Flow 无新 control-relevant event/basis change 时连续推进，明确 `no per-turn / full-workflow reread loop`；仅收集 evidence 的一次 read / 连续 `status` 下钻不属于 mandatory refresh trigger。trigger 精确定义见本文件 §3.1 event-local pointer（唯一 canonical owner），本文件不复制其正文。
 
 **Step 3 — ARBITRATE**：只裁决 Brain-owned 问题：currentness、normative support、
 accepted ownership、invalidation scope、continuation class、route。Brain 不设计
@@ -92,6 +92,10 @@ Disposition：
 reviewer preference。本文件不编码项目、reviewer、技术、Task 大小或历史 incident
 案例作为判据。
 
+**技术可行性与用户决策的分界：** Brain 在处理来自 Plan、Result 或 Finding 的方案取舍时，应依据当前 Authority 与可重读技术证据判断问题性质。若继续决策所需的技术可行性尚未验证，按 §3.1 加载 `technical-unknown.md`，通过现有 Researcher / Prototype 路由取得结论；若技术结论已经经过验证并由当前 owner 吸收，则使用现有合法路由继续，无需重复研究。仅当剩余缺口确实属于产品、权限或验收决定时，才确认 `USER_DECISION_REQUIRED`。
+
+**完成标准：** 每个拟升级为用户决策的事项，都能指出具体尚缺的产品、权限或验收决定及其可重读依据；技术未决事项已交由现有技术调查 owner 处理。方案数量或 Plan 自述的“需要用户确认”不单独构成产品决策缺口。
+
 **Step 4 — ROUTE**：只发送稳定 identities、bindings、refs、Brain-owned 授权与
 launch 所需 ephemeral transport identity；具体发送内容与 dispatch 顺序见 §5
 Global Dispatch Rule。接收 Role 自行决定其内部方法。
@@ -109,11 +113,11 @@ Global Dispatch Rule。接收 Role 自行决定其内部方法。
 | CV `PASS` 且 candidate ref durable | Integration：`.agents/contracts/brain/integration.md` | `NORMAL` → `INTEGRATED`；`MES_MAINTENANCE` → Git evidence integration；maintenance 完成后 → evidence-only maintenance Review，不写 MES |
 | `EXECUTION_READY_FOR_REVIEW` | Stage Review：`stage-reviewer` | `STAGE_ACCEPTED` → 当前 Delivery cycle 的下一 Stage 进入 Planning（Brain 按 current Map + MES/Git facts route）或该 cycle 的 `PROJECT_READY` |
 | verifier/reviewer finding 或事务 blocker | Brain arbitration / recovery | repair、Replan、Propose、Research/Prototype、HUMAN_REQUIRED 或 typed blocker |
-| shared MES writer integrity incident | Brain 按 `tech-spec/contracts.md` §2.0「故障影响」判定受影响操作；writer 修复入口读 `mes.md`「Maintenance/recovery implementation boundary」及 `execute.md` §3 | 维护 / controlled recovery 按 MES owner 闭合；再按 `agent-lifecycle.md` §7 重建 binding，由 Brain 做 impact decision |
+| shared MES writer integrity incident | Brain 按 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」判定受影响操作；writer 修复入口读 `mes.md`「Maintenance/recovery implementation boundary」及 `execute.md` §3 | 维护 / controlled recovery 按 MES owner 闭合；再按 `agent-lifecycle.md` §7 重建 binding，由 Brain 做 impact decision |
 | Planning/SPV formal `AUTHORITY_GAP` | Propose：current authorized Authority owner / `ai-structured-prd` + `prd-to-ai-architecture` | bounded Authority update → Brain acceptance → `authority-update` → `PROPOSE_READY` → fresh Planning/SPV；普通 repair不新增用户 checkpoint |
 | Agent/Host/Link/Brain loss 或 binding 失效 | Recovery | `RECOVER`、`REUSE`、`FRESH` 或 typed blocker |
 | `MES_RECOVERY_REQUIRED`（exact MES pre-image unrecoverable） | Recovery/integrity branch：Brain 保持 blocker；current Technical Authority owner 先定义不依赖 NORMAL writer 的 `MES_MAINTENANCE` seam；Planner 只在 Authority closure 后产出 remediation/recovery candidate，fresh SPV 验证 | forensic/audit → candidate boundary → fresh SPV `PLAN_READY` → `MES_MAINTENANCE` bounded evidence-only Worker/CV/Git/Review → fresh exact-bound recovery candidate/SPV → one controlled transaction → immediate quarantine → rehydrate/audit/restart → affected Stage `resume` / `replan` / `restart` |
-| 当前 Delivery cycle 全部计划内 Stage = `STAGE_ACCEPTED` | MES terminal fact | 记录该 cycle 的 `PROJECT_READY`；提醒 PM；历史 terminal 按自身 basis 保留，产品验收由用户完成 |
+| 当前 Delivery cycle 全部计划内 Stage 正式接纳 | Evidence terminal unit（flow-evidence-owner） | 发布该 cycle 的 project-ready Evidence unit；提醒 PM；历史 terminal 按自身 basis 保留，产品验收由用户完成 |
 
 ### 3.1 Event-local fresh-read pointers
 
@@ -122,20 +126,24 @@ Global Dispatch Rule。接收 Role 自行决定其内部方法。
 | WHEN | READ |
 |---|---|
 | `CANDIDATE_PLAN_READY` | Planning branch：`.agents/contracts/brain/planning.md#2.2`（+ `.agents/contracts/brain/commit-boundary.md`） |
-| SPV `FINDINGS` / `BLOCKED` | Planning branch：`.agents/contracts/brain/planning.md#2.3`（+ verification/finding owner） |
+| SPV `FINDINGS` / `BLOCKED` | Planning branch：`.agents/contracts/brain/planning.md#2.3`；仅当 Finding 跨 binding boundary 或同一 failure family 再现时另读 `.agents/contracts/brain/finding-convergence.md` |
 | `PLAN_READY` → Plan acceptance / continuation / close | Planning branch：`.agents/contracts/brain/planning.md#2.4`；生命周期另读 `.agents/contracts/brain/agent-lifecycle.md`；MES durable write 另读 `.agents/contracts/brain/mes.md` |
 | `SLICE_CANDIDATE_READY` | Execute branch：`.agents/contracts/brain/execute.md#2.3`（+ CV 派发） |
-| CV dispatch / CV `FINDINGS` / repair / recheck | Execute branch：`.agents/contracts/brain/execute.md#2.4`；finding 仲裁另读 `.agents/contracts/brain/finding-convergence.md` |
+| CV dispatch / CV `FINDINGS` / repair / recheck | Execute branch：`.agents/contracts/brain/execute.md#2.4`；仅当 Finding 跨 binding boundary 或同一 failure family 再现时另读 `.agents/contracts/brain/finding-convergence.md` 与 `.agents/contracts/brain/multi-round-repair.md` |
 | CV `PASS` → candidate publication → `READY_TO_INTEGRATE` | Execute branch：`.agents/contracts/brain/execute.md#2.5`/`#2.6`；Git boundary 另读 `.agents/contracts/brain/commit-boundary.md` |
-| Result acceptance、lifecycle continuation、recall/reset 或准备 `herdr_link_close` | `.agents/contracts/brain/agent-lifecycle.md` 对应 role row；NORMAL durable Result/Finding write 另读 `.agents/contracts/brain/mes.md`，Git transaction 另读其 owner |
+| `WORKER_RESULT` / `TASK_RESULT_ACK` | Execute branch：`.agents/contracts/brain/execute.md#2.2`；Result binding / ACK / 生命周期读 `.agents/contracts/brain/agent-lifecycle.md` §4 / §4.1；acceptance barrier 读 `.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier`；Result envelope / ACK 字段读 `.agents/skills/worker/references/worker-template.md`；NORMAL durable write 另读 `.agents/contracts/brain/mes.md` |
+| 其它角色 Result acceptance、lifecycle continuation、recall/reset 或准备 `herdr_link_close` | `.agents/contracts/brain/agent-lifecycle.md` 对应 role row；NORMAL durable Result/Finding write 另读 `.agents/contracts/brain/mes.md`，Git transaction 另读其 owner |
 | MES read/write/status decision | `.agents/contracts/brain/mes.md` |
 | Git boundary request 或 candidate freeze | `.agents/contracts/brain/commit-boundary.md` |
 | `READY_TO_INTEGRATE`、Integration request 或 Integration failure | `.agents/contracts/brain/integration.md`；生命周期判断另读 `.agents/contracts/brain/agent-lifecycle.md` |
-| Stage Review dispatch/result/recheck | `.agents/contracts/brain/stage-review.md`；retain/close/reset 另读 `.agents/contracts/brain/agent-lifecycle.md` |
+| Stage Review dispatch / `PASS` / recheck | `.agents/contracts/brain/stage-review.md` 对应分支；生命周期判断才另读 `.agents/contracts/brain/agent-lifecycle.md`（retain/close/reset 读其 §6） |
+| Stage Review `FINDINGS` → 裁决前 | `.agents/contracts/brain/stage-review.md` 的 **Operational verdict** 与 **Bounded recheck** |
+| Stage Review `BLOCKED` | `.agents/contracts/brain/stage-review.md` 的 typed recovery 分支 |
 | Finding 跨 binding boundary 或同一 failure family 再现 | `.agents/contracts/brain/finding-convergence.md`；首次局部 Finding 继续既有 arbitration route |
-| `TECHNICAL_UNKNOWN` | `.agents/contracts/brain/technical-unknown.md` |
-| Agent/Host/Link loss、binding invalidation、cancel/reset/recovery | `.agents/contracts/brain/agent-lifecycle.md` §7 + 当前 branch owner；事实重建依据读 `tech-spec/contracts.md` §2.0「恢复依据」 |
-| context/tool-output pressure | `AGENTS.md` 的 context cleanup 规则；只调用 `ctx_reduce`，不推导 Agent completion |
+| 发起 `FINDING_DISPOSITION` 前 | `.agents/contracts/brain/mes.md` 的 **Finding disposition**（其指向 Framework 唯一 `finding-disposition-contract`）；先确认同一 Finding 的分类可唯一解释，再写入 |
+| `TECHNICAL_UNKNOWN`；或路由前发现技术可行性尚未闭合 | `.agents/contracts/brain/technical-unknown.md` |
+| Agent/Host/Link loss、binding invalidation、cancel/reset/recovery | `.agents/contracts/brain/agent-lifecycle.md` §7 + 当前 branch owner；事实重建依据读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「恢复依据」 |
+| context/tool-output pressure | 同一 Flow 内按需清理已消费的工具输出；真正跨 Flow 时才按本文件 §4「Cross-Flow Context Rollover」切换上下文。未解决的约束与证据继续保留；不推导 Agent completion |
 
 `PLAN_READY`、Task 完成、CV `PASS` 和 `INTEGRATED` 都只触发各自表中的下一
 边界，不越过未完成的 Flow。SPV、CV 和 Stage Reviewer 的 claimed route 不能绕过
@@ -153,7 +161,7 @@ Brain arbitration 直接驱动迁移。
 - finding 必须先回 Brain；Brain 不使用模糊的“当前 Authority”自行解释，也不在 workflow 复制 phase 到 Authority 文件的映射；Brain 使用 current Flow binding + canonical Contract/Skill pointer 取得 normative basis，再结合 current MES/Git/code reality 做 disposition，再选择 repair、Replan、Propose、Research/Prototype、局部 `HUMAN_REQUIRED` 或 recovery。workflow 不成为第二个 Authority mapping owner。
 - Formal `AUTHORITY_GAP` remains a Planning/SPV route: it covers PRD→tech-spec omission/contradiction or unchanged Product intent whose bounded current code/runtime reality invalidates or proves insufficient the current Technical Authority. Brain routes it to the current Propose owner; implementation choice, feasibility uncertainty, and Runtime defect remain `PLAN_GAP`, `TECHNICAL_UNKNOWN`, or normal repair routes.
 - After an authorized Authority owner completes a bounded update, Brain fresh-reads the canonical package, accepts the exact update, and uses `authority-update` as the mechanical Git boundary. This is not a new phase or approval Gate.
-- 共享 MES writer integrity incident 的跨 Flow 决策先读 `tech-spec/contracts.md` §2.0「故障影响」，按当前操作确认授权；public `EXECUTE` projection 不替代授权。writer 修复按 `mes.md`「Maintenance/recovery implementation boundary」进入 `execute.md` §3 的 evidence-only branch。
+- 共享 MES writer integrity incident 的跨 Flow 决策先读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」，按当前操作确认授权；public `EXECUTE` projection 不替代授权。writer 修复按 `mes.md`「Maintenance/recovery implementation boundary」进入 `execute.md` §3 的 evidence-only branch。
 - User presence, a new user message, and ephemeral transport state are not Flow continuation prerequisites. Only a Brain-confirmed real `USER_DECISION_REQUIRED` forms local `HUMAN_REQUIRED`.
 - `PROJECT_READY` 只关闭当前 Delivery cycle 的 planned Stage set；历史 terminal 按自身 planned set / delivery basis 保持有效，不派发 Project Reviewer，不新增
   Project Gate 或自动产品验收。历史 terminal 不单独决定当前 workflow 的终态；新的实质工作必须回到 Propose。
@@ -183,7 +191,11 @@ Brain 只能发送：
 5. 必要时激活 Herdr Link gateway；
 6. configured start（`herdr_link_start(name, config_agent, with?, cwd?)`）；placement 由 Link
    机械创建，Brain 不持有 raw pane/tab/workspace ID；
-7. start success 后 send minimal packet；
+7. start success 后，首条 `herdr_link_send` 的正文首行必须是 Role Skill 指针，canonical dispatch packet 紧随其后。发送前逐项判定，任一不成立即**不得发送**该消息：
+   - 首行文本匹配 `^Role Skill（执行角色任务前先读取）：\.agents/skills/<config_agent>/SKILL\.md`（`<config_agent>` 取 step 2 的值，指针独占首行）；
+   - 该匹配解析出的路径在仓库内**存在**（`test -f` 为真）。
+
+   指针样例：`Role Skill（执行角色任务前先读取）：.agents/skills/<config_agent>/SKILL.md`。接收者先读该文件，再处理 packet。`NEW / FRESH / RECOVERY-new-agent` 首包带指针；同一 Agent 的后续消息直接发 packet。判定范围仅此首包指针；
 8. lifecycle 接纳 Result；`sent`/pane state/idle/done 不代表完成。
 
 具体 dispatch：
@@ -226,7 +238,7 @@ Normal dispatch 不需要 `peers` 前置；`peers` 仅 address discovery / recov
 
 ## 7. Terminal and blocker discipline
 
-- 当前 Delivery cycle 的全部计划内 Stage accepted 后，Brain 发起 `PROJECT_READY` semantic event，由 MES transaction layer materialize 该 cycle 的 terminal fact 并提醒 PM；maintenance Review 永不触发 `STAGE_ACCEPTED`/`PROJECT_READY`。
+- 当前 Delivery cycle 的全部计划内 Stage 正式接纳后，Brain 发起该 cycle 的 project-ready Evidence publish（单一 owner `.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner`），terminal 由 Evidence unit 承载并提醒 PM；MES 不写 terminal fact；maintenance Review 永不触发 `STAGE_ACCEPTED`/`PROJECT_READY`。
   PM 的最终产品验收在本自动流程之外。历史 terminal 按自身 planned set / delivery basis 保持有效，后续 cycle 可共存。
 - 真实用户决策缺口才形成局部 `HUMAN_REQUIRED`，只影响受影响工作及其真实依赖后代；
   不把它当作全局终态。

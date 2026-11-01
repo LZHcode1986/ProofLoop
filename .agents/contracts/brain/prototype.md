@@ -10,6 +10,8 @@ Hard Parts are architecture risks owned by `tech-spec/architecture.md`; this con
 
 ## Required fields
 
+本小节是 Prototype Dispatch packet 的唯一 canonical schema（字段名/大小写/类型/必填与条件以此为准；其他文档只引用、不复制第二份 schema）。
+
 - Hard Part ID (an architecture entity reference)
 - Prototype ID: `<proto-xxx>`
 - Base Ref: `<git ref to branch from>`
@@ -27,6 +29,9 @@ Hard Parts are architecture risks owned by `tech-spec/architecture.md`; this con
 - `actionToken` and current business binding supplied by Brain
 
 ## Expected results
+
+本小节是 Prototype Result 的唯一 canonical schema（Result 分类、route_code/subtype 闭集、`status` 枚举、字段与条件以此为准；其他文档只引用、不复制第二份 schema）。
+机械接口：Prototype Dispatch/Result（normal completion 与三类 route）的发送前构造/校验与接收端校验经 `packages/runtime/src/envelope/research-prototype-message.ts` 同源入口（同一 schema 驱动 construct/validate，发送内容=通过校验的那一份）；字段闭集与本小节的 machine-consumed 形式见 §Machine-parsable closed sets，本文件不复制 Runtime 实现。
 
 ### Normal completion
 
@@ -110,3 +115,24 @@ When Prototype returns `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED`, Brain dispatches
 - The experiment answers the one packet question with actual commands and re-readable expected/actual evidence, and states `VALIDATED` or `ASSUMPTION_REJECTED`; unresolved or environment failures use the typed route above.
 - The complete Result passes the role schema, binding, `actionToken`, and evidence checks and is returned once to Brain.
 - `idle`, `done`, `sent`, a model summary, or a successful command without a structured Result is not completion.
+## Machine-parsable closed sets（机械可解析闭集）
+
+本小节是上文 canonical 声明的 machine-consumed 镜像：字段名（exact case，含空格）、枚举与闭集以本小节为机器可读的单一声明，Runtime 机械入口（`packages/runtime/src/envelope/research-prototype-message.ts`）与它逐项相等（PO-S15-D-02）；字段语义仍以上文各节及 `.agents/skills/prototype/SKILL.md` 为准，本小节不改变语义。prototype worktree / boundary 语义不变。
+
+```text
+prototype_dispatch_fields: Hard Part ID, Prototype ID, Base Ref, Branch Name, Worktree Path, Tech Spec Refs, Current phase owner, Validation Question, Success Criteria, Failure Criteria, Environment, Cleanup Continuation, Checkpoint Commit, External Research Status, actionToken
+prototype_cleanup_continuation_values: auto, manual
+prototype_checkpoint_commit_values: on-success, always, never
+prototype_external_research_status_values: not-required, already-provided, return-research-required
+prototype_normal_result_fields: result, producer, status, hard_part_id, prototype_id, conclusion, validated_constraints, rejected_assumptions, recommended_tech_spec_changes, remaining_unknowns, evidence
+prototype_result_values: TECHNICAL_RESULT_READY
+prototype_producer_value: Prototype
+prototype_status_values: VALIDATED, ASSUMPTION_REJECTED
+prototype_route_fields: route_code, subtype, hard_part_id, reason, evidence, research_question, suggested_owner, invalidation_scope, resume_target
+# TECHNICAL_UNKNOWN 的两对 subtype 恰为闭集；RUNTIME_BLOCKER 的 subtype 是开放非空字符串（<specific blocker>）
+prototype_closed_route_code_subtype_pairs: TECHNICAL_UNKNOWN/PROTOTYPE_INCONCLUSIVE, TECHNICAL_UNKNOWN/RESEARCH_REQUIRED
+prototype_open_subtype_route_code: RUNTIME_BLOCKER
+prototype_suggested_owners: Researcher, Prototype, User, Brain
+resume_target_fields: owner, phase, stage
+phase_owner_values: PROPOSE, PLANNING, EXECUTE, REVIEW
+```

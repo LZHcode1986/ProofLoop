@@ -9,12 +9,14 @@
  * `git worktree` invocation by Brain, no `.pi/...` or custom worktree path.
  *
  * Closed request sets (proofloop-common.ts):
- *   worktree create  → { domain, operation, stage, slice, base_ref }
- *   worktree remove  → { domain, operation, stage, slice }
+ *   worktree create  → { domain, operation, stage, slice, base_ref }      (Slice lane)
+ *                    | { domain, operation, hard_part_id, base_ref }      (Prototype lane)
+ *   worktree remove  → { domain, operation, stage, slice }                (Slice lane)
+ *                    | { domain, operation, hard_part_id }                (Prototype lane)
  *   worktree list    → { domain, operation }  (no mutation body)
  *
  * `.agents/contracts/brain/commit-boundary.md` and
- * `tech-spec/contracts.md` §5.3 own the create/remove/cleanup semantics;
+ * `.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership own the create/remove/cleanup semantics;
  * this file only maps the closed CLI input into the mechanical primitives
  * and emits the canonical envelope.
  */
@@ -42,8 +44,19 @@ function requestFromCli(request: CliRequestInput): GitWorktreeRequest {
   return {
     ...(request.stage !== undefined ? { stage: request.stage } : {}),
     ...(request.slice !== undefined ? { slice: request.slice } : {}),
+    ...(request.hard_part_id !== undefined ? { hard_part_id: request.hard_part_id } : {}),
     ...(request.base_ref !== undefined ? { base_ref: request.base_ref } : {}),
   };
+}
+
+/** True when the closed request carries a Slice lane identity. */
+function hasSliceIdentity(request: CliRequestInput): boolean {
+  return request.stage !== undefined || request.slice !== undefined;
+}
+
+/** True when the closed request carries a Prototype lane identity. */
+function hasPrototypeIdentity(request: CliRequestInput): boolean {
+  return request.hard_part_id !== undefined;
 }
 
 /** Run one closed worktree operation and return the canonical CLI envelope. */
@@ -54,14 +67,30 @@ export function runWorktreeDomain(
 ): CliEnvelope {
   const operation = command.operation;
   if (operation === 'create') {
-    if (request.stage === undefined || request.slice === undefined || request.base_ref === undefined) {
+    if (hasSliceIdentity(request) && hasPrototypeIdentity(request)) {
+      return errorEnvelope(
+        command,
+        'RUNTIME.INPUT_INVALID',
+        'worktree create accepts either stage+slice (Slice lane) or hard_part_id (Prototype lane), never both',
+      );
+    }
+    if (!hasSliceIdentity(request) && !hasPrototypeIdentity(request)) {
       return errorEnvelope(
         command,
         'USAGE',
-        'worktree create requires stage, slice and base_ref (--json or --request)',
+        'worktree create requires a lane identity (stage+slice for a Slice lane, or hard_part_id for a Prototype lane) and base_ref (--json or --request)',
       );
     }
+    if (request.base_ref === undefined) {
+      return errorEnvelope(command, 'USAGE', 'worktree create requires base_ref (--json or --request)');
+    }
     try {
+      if (request.hard_part_id !== undefined) {
+        return okEnvelope(
+          command,
+          createGitWorktree(root, { hard_part_id: request.hard_part_id, base_ref: request.base_ref as string }),
+        );
+      }
       return okEnvelope(command, createGitWorktree(root, requestFromCli(request)));
     } catch (error) {
       if (error instanceof GitWorktreeError) {
@@ -81,14 +110,24 @@ export function runWorktreeDomain(
     }
   }
   if (operation === 'remove') {
-    if (request.stage === undefined || request.slice === undefined) {
+    if (hasSliceIdentity(request) && hasPrototypeIdentity(request)) {
+      return errorEnvelope(
+        command,
+        'RUNTIME.INPUT_INVALID',
+        'worktree remove accepts either stage+slice (Slice lane) or hard_part_id (Prototype lane), never both',
+      );
+    }
+    if (!hasSliceIdentity(request) && !hasPrototypeIdentity(request)) {
       return errorEnvelope(
         command,
         'USAGE',
-        'worktree remove requires stage and slice (--json or --request)',
+        'worktree remove requires a lane identity (stage+slice for a Slice lane, or hard_part_id for a Prototype lane) (--json or --request)',
       );
     }
     try {
+      if (request.hard_part_id !== undefined) {
+        return okEnvelope(command, removeGitWorktree(root, { hard_part_id: request.hard_part_id }));
+      }
       return okEnvelope(command, removeGitWorktree(root, requestFromCli(request)));
     } catch (error) {
       if (error instanceof GitWorktreeError) {

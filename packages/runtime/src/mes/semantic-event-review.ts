@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — mechanical catalog family: Execute Stage Review
- * (R5-A / G6, ADR-026 / E2E-33 / STATIC-41, tech-spec/contracts.md §2.1.3 /
- * §5.1, architecture #/entities/mes-operational-transaction-boundary,
+ * (R5-A / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity /
+ * §5.1, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary,
  * review-result-contract).
  *
  * ONE high-level semantic event `execute.stage_review` (E2E-33 case 3)
@@ -13,8 +13,11 @@
  *     exact-resolves to the current accepted generation's durable PLAN_READY
  *     PVR (store-boundary closure, verifyAcceptedStageReviewResultSupport);
  *   - FINDINGS / BLOCKED: durable Review-owned `result` + the required
- *     `finding` fact(s) — Brain arbitration is a SEPARATE later event
- *     (R3-C), never materialized here.
+ *     `finding` fact(s), whose `finding_evidence_refs` carry the reviewer's
+ *     submitted ORDERED evidence refs (event `basis_refs`) verbatim, so the
+ *     owner re-reads the SAME refs from the durable Finding (review-result-
+ *     contract) — Brain arbitration is a SEPARATE later event (R3-C),
+ *     never materialized here.
  *
  * Caller-owned (semantic sources that cannot be derived from current durable
  * state): the reviewer verdict + stage identity (`verdict`, `stage_id`), the
@@ -30,11 +33,14 @@
  * reasoning.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import {
-  isCycleBearingPlanAcceptanceGeneration,
-  resolvePlanAcceptanceGenerationTips,
+  resolveCurrentAcceptedGeneration,
 } from './binding';
+import {
+  resolveCurrentOpenCycle,
+} from './cycle';
 import { materializeFail } from './materialization-error';
 import type {
   MesSemanticEvent,
@@ -43,6 +49,8 @@ import type {
   MesSemanticEventMaterialization,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
+import type { CrossSourceOccupancyExemption } from '../evidence/evidence-binding';
 
 /** The one Stage-Review event kind. */
 export const STAGE_REVIEW_EVENT_KIND = 'execute.stage_review';
@@ -53,100 +61,21 @@ type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
 const CLAIMED_ROUTE_CODES = [
   'IMPLEMENTATION_DEFECT',
   'PLAN_GAP',
-  'AUTHORITY_GAP',
   'TECHNICAL_UNKNOWN',
   'RUNTIME_BLOCKER',
   'USER_DECISION_REQUIRED',
   'EVIDENCE_GAP',
 ] as const;
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
-
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
-}
-
-function isClosedCycle(context: readonly MesFactEnvelope[], cycle: string, eventKind: string): boolean {
-  const terminal = context.find(
-    (fact) => fact.fact_kind === 'project_ready' && fact.delivery_cycle_id === cycle,
-  );
-  if (terminal === undefined) return false;
-  if (!Array.isArray(terminal.planned_stage_ids) || terminal.planned_stage_ids.length === 0) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} legal terminal closure is not re-readable — no-write`, eventKind);
-  }
-  return true;
-}
-
-function resolveCurrentOpenCycle(eventKind: string, current: readonly MesFactEnvelope[]): string {
-  const openCycles = new Set<string>();
-  for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isClosedCycle(current, cycle, eventKind)) openCycles.add(cycle);
-  }
-  if (openCycles.size > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} cannot resolve a unique current open delivery cycle（multiple open cycles: ${[...openCycles].sort().join(', ')}）— no-write`,
-      eventKind,
-    );
-  }
-  if (openCycles.size === 1) return [...openCycles][0];
-  materializeFail(
-    'binding-mismatch',
-    `semantic event ${eventKind} has no open delivery cycle — no Review materialization before an accepted Plan generation exists, no-write`,
-    eventKind,
-  );
-}
-
-function resolveCurrentAcceptedGeneration(
-  eventKind: string,
-  current: readonly MesFactEnvelope[],
-  stageId: string,
-  cycle: string,
-): MesFactEnvelope {
-  const resolved = resolvePlanAcceptanceGenerationTips(current);
-  if (!resolved.ok) {
-    materializeFail('binding-mismatch', `semantic event ${eventKind} cannot resolve accepted-generation tips: ${resolved.error}`, eventKind);
-  }
-  const cohort = resolved.tips.filter(
-    (fact) =>
-      fact.scope?.stage_id === stageId &&
-      fact.plan_binding?.binding_stage === 'accepted' &&
-      fact.plan_binding.delivery_cycle_id === cycle &&
-      isCycleBearingPlanAcceptanceGeneration(fact),
-  );
-  if (cohort.length === 0) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds no current accepted Plan generation for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no-write`,
-      eventKind,
-    );
-  }
-  if (cohort.length > 1) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} finds ${cohort.length} accepted generations for stage ${JSON.stringify(stageId)} cycle ${JSON.stringify(cycle)} — no-write`,
-      eventKind,
-    );
-  }
-  return cohort[0];
-}
+/**
+ * (S23-C-T01 / DEV-01) Cycle / accepted-generation resolution is the ONE shared
+ * implementation in `./binding`. This family contributes only its own wording.
+ */
+const REVIEW_TEXTS = {
+  noOpenCycle: 'no Review materialization before an accepted Plan generation exists',
+  noAcceptedGeneration: '',
+  noWorkAttempt: 'Review result',
+};
 
 /** Integrated-snapshot Git basis of the Review (caller-owned mechanical basis). */
 function reviewGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBasis {
@@ -164,8 +93,8 @@ function reviewGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBasis
   if (!isNonEmptyString(branch)) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.branch must be a non-empty string — no-write`, eventKind);
   }
-  if (!isNonEmptyString(worktree)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} git_basis.worktree must be a root-relative path — no-write`, eventKind);
+  if (!isCanonicalWorktreeIdentity(worktree)) {
+    materializeFail('invalid-field', `semantic event ${eventKind} git_basis.worktree must be a canonical root-relative worktree path ("." or a root-relative path that is not .git / .proofloop itself) — no-write`, eventKind);
   }
   return { head, branch, worktree };
 }
@@ -177,7 +106,7 @@ function reviewPayloadDigest(payload: Record<string, unknown>): string {
 /** Deterministic Review-owned payload of the review result fact. */
 function reviewResultEnvelope(
   eventKind: string,
-  context: { readonly current: readonly MesFactEnvelope[] },
+  context: { readonly current: readonly MesFactEnvelope[]; readonly replayCycle?: string },
   event: MesSemanticEvent,
 ): {
   readonly stageId: string;
@@ -216,8 +145,8 @@ function reviewResultEnvelope(
     materializeFail('invalid-field', `semantic event ${eventKind} PASS verdict must not carry a claimed_route_code — no-write`, eventKind);
   }
 
-  const cycle = resolveCurrentOpenCycle(eventKind, context.current);
-  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, REVIEW_TEXTS);
+  const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle, REVIEW_TEXTS);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
     materializeFail('binding-mismatch', `semantic event ${eventKind} accepted generation ${JSON.stringify(generation.fact_id)} carries no accepted binding — no-write`, eventKind);
@@ -268,7 +197,28 @@ export const stageReviewHandler: MesSemanticEventHandler = (event, context) => {
     (fact) => fact.fact_kind === 'result' && fact.fact_id === r.resultFactId,
   );
   if (existingResult !== undefined) {
-    if (existingResult.result_payload_digest !== payloadDigest) {
+    // (S42-A-T01 / D-route, Authority-decided) `result_payload_digest` is a
+    // DURABLE-only field: an Evidence-rebuilt Review result view (the bounded
+    // cycle-closure carrier of an already-published Review unit, see
+    // `evidence/family-review.ts`) carries NO payload digest, because the
+    // evidence unit stores only `{ fact_kind, ref }` and that field is
+    // Runtime-derived, never caller-supplied.
+    //
+    // A MISSING digest means "NOT COMPARABLE", never "different": the old
+    // comparison (`undefined !== sha`) turned an incomparable field into a
+    // fabricated conflict — the exact opposite of the one-fact-set-one-answer
+    // rule this Task restores. So the digest judgement runs ONLY when a durable
+    // digest actually exists (then the original criterion, wording and
+    // precedence are unchanged, byte for byte); a digest-less existing result
+    // defers to the downstream EXACT-CONTENT comparison the publish layer
+    // already performs on the deployed unit:
+    //   - byte-identical content  → the deployed-unit gate returns
+    //     `idempotent: true` with zero writes;
+    //   - different content       → the existing `CONFLICT_IDENTITY` no-write.
+    // Neither outcome can write, and neither can call different content
+    // idempotent, so nothing is relaxed: only the false positive is removed.
+    const durablePayloadDigest = existingResult.result_payload_digest;
+    if (typeof durablePayloadDigest === 'string' && durablePayloadDigest !== payloadDigest) {
       materializeFail(
         'conflict',
         `semantic event ${eventKind} durable review result ${JSON.stringify(r.resultFactId)} already exists with a different payload digest — same Review identity, different payload, no-write`,
@@ -335,13 +285,188 @@ export const stageReviewHandler: MesSemanticEventHandler = (event, context) => {
       git_basis: r.gitBasis,
       verifier_verdict: r.verdict,
       claimed_route_code: r.claim as string,
-      finding_evidence_refs: [r.resultRef],
+      // review-result-contract：non-PASS finding_evidence_refs must be the
+      // ordered, non-empty reviewer evidence refs (event basis_refs), so the
+      // owner can re-read the SAME refs from the durable Finding. The result
+      // pointer stays derivable via the shared Review identity; PASS carries
+      // no Finding at all.
+      finding_evidence_refs: [...r.basisRefs],
     } as MesFactEnvelope;
     facts.push(findingFact);
   }
 
   return { facts };
 };
+
+// ---------------------------------------------------------------------------
+// S33-B-T01 — the MES EXIT discrimination of the Stage-Review family
+// (.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner
+// evidence_binding ③ / ④; STATIC-48 / STATIC-29 / E2E-20).
+//
+// The ONE family handler above stays the shared producer for BOTH consumers
+// (the Git Evidence publisher REQUIRES the durable Review result), so the MES
+// exit — not the handler — decides what may be persisted, by OUTCOME +
+// OUTPUT FACTS, never by an event-level all-reject and never by a
+// result/finding fact-kind cut:
+//
+//   - PASS (or an undeterminable outcome)  ⇒ this family writes NOTHING to
+//     MES: `result` and `stage` persist only as Git Evidence;
+//   - non-PASS (FINDINGS / BLOCKED)        ⇒ `result` / `stage` still never
+//     enter MES; ONLY the operational `finding` may persist, and only when
+//     the SAME write declares an explicit `evidence_binding` whose
+//     reconstructed TRUSTED VIEWS carry exactly ONE `result` and exactly ONE
+//     `finding` of the SAME Review identity, with the same scope, the same
+//     accepted `plan_binding` and item-wise equal ordered
+//     `finding_evidence_refs` (the owner's pairing criterion);
+//   - anything else                        ⇒ typed `binding-mismatch` no-write.
+//
+// The pairing proof is taken from the trusted views ALONE (never from the
+// event payload, never from `finding_evidence_refs` by itself, never from the
+// handler's freshly derived result, never from the filtered output): dropping
+// the `result` from the persisted delta must not erase it. The surviving
+// Finding keeps the COMPLETE operational carrier the handler derived
+// (`verifier_verdict` / `claimed_route_code` / `work_id` / accepted binding /
+// ordered evidence refs).
+// ---------------------------------------------------------------------------
+
+const REVIEW_RESULT_FACT_PREFIX = 'mes:fact:result:';
+const REVIEW_FINDING_FACT_PREFIX = 'mes:fact:finding:';
+
+/** The Review identity embedded in one Review-side fact id (`<stageId>:<identity>`). */
+function reviewIdentityOf(factId: string, prefix: string): string | undefined {
+  if (!factId.startsWith(prefix)) return undefined;
+  const stageAndIdentity = factId.slice(prefix.length);
+  const separator = stageAndIdentity.indexOf(':');
+  if (separator <= 0 || separator === stageAndIdentity.length - 1) return undefined;
+  return stageAndIdentity.slice(separator + 1);
+}
+
+/** Order-sensitive canonical rendering of one compared relation field. */
+function canonicalExitField(value: unknown): string {
+  return canonicalStringify(value ?? null);
+}
+
+/** The MES exit verdict of one Stage-Review derivation (filtered facts + the narrow occupancy context). */
+export interface StageReviewMesExit {
+  /** The durable delta this family may persist (non-PASS: the operational Finding ONLY). */
+  readonly facts: readonly MesFactEnvelope[];
+  /**
+   * The NARROW cross-source occupancy authorization for the SAME operational
+   * Finding — present only after the pairing proof above succeeded. In-memory
+   * only; the shared predicate still scans the other side.
+   */
+  readonly occupancyExemption?: CrossSourceOccupancyExemption;
+}
+
+/**
+ * The ONE Stage-Review MES exit discrimination (see the block comment above).
+ * Throws the typed no-write on every non-qualifying case.
+ */
+export function resolveStageReviewMesExit(
+  eventKind: string,
+  derivedFacts: readonly MesFactEnvelope[],
+  evidenceViews: readonly MesFactEnvelope[],
+  hasEvidenceBinding: boolean,
+): StageReviewMesExit {
+  const findings = derivedFacts.filter((fact) => fact.fact_kind === 'finding');
+  const stages = derivedFacts.filter((fact) => fact.fact_kind === 'stage');
+  const verdict = findings.length === 1 ? findings[0].verifier_verdict : undefined;
+  const nonPass = verdict === 'FINDINGS' || verdict === 'BLOCKED';
+  if (!nonPass) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} outcome ${typeof verdict === 'string' ? JSON.stringify(verdict) : 'PASS'} never writes MES: the Review result / accepted stage persist only as Git Evidence (owner evidence_binding ③) — no-write`,
+      eventKind,
+    );
+  }
+  if (stages.length > 0) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} must never carry an accepted \`stage\` fact into MES (the accepted-stage support persists only as Git Evidence) — no-write`,
+      eventKind,
+    );
+  }
+  if (findings.length !== 1) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} must derive exactly ONE operational Review finding (found ${findings.length}) — no-write`,
+      eventKind,
+    );
+  }
+  const finding = findings[0];
+  if (!hasEvidenceBinding) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} non-PASS operational Finding requires an explicit evidence_binding naming the exact published Review unit (same Review identity result + finding pair) — no-write`,
+      eventKind,
+    );
+  }
+  const stageId = finding.scope?.stage_id;
+  const reviewIdentity = reviewIdentityOf(finding.fact_id, REVIEW_FINDING_FACT_PREFIX);
+  if (
+    typeof stageId !== 'string' ||
+    stageId.length === 0 ||
+    reviewIdentity === undefined ||
+    !finding.fact_id.startsWith(`${REVIEW_FINDING_FACT_PREFIX}${stageId}:`)
+  ) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} operational Review finding ${JSON.stringify(finding.fact_id)} does not carry a canonical mes:fact:finding:<stageId>:<reviewIdentity> identity — no-write`,
+      eventKind,
+    );
+  }
+  const resultFactId = `${REVIEW_RESULT_FACT_PREFIX}${stageId}:${reviewIdentity}`;
+  const resultViews = evidenceViews.filter((view) => view.fact_kind === 'result' && view.fact_id === resultFactId);
+  const findingViews = evidenceViews.filter((view) => view.fact_kind === 'finding' && view.fact_id === finding.fact_id);
+  if (resultViews.length !== 1 || findingViews.length !== 1) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} evidence_binding does not carry the SAME Review identity pairing: the reconstructed trusted views must hold exactly ONE result (${JSON.stringify(resultFactId)}) and exactly ONE finding (${JSON.stringify(finding.fact_id)}) of Review identity ${JSON.stringify(reviewIdentity)} — found ${resultViews.length} result / ${findingViews.length} finding — no-write (the payload and finding_evidence_refs never prove the pairing)`,
+      eventKind,
+    );
+  }
+  const resultView = resultViews[0];
+  const findingView = findingViews[0];
+  const expectedScope = canonicalExitField(finding.scope);
+  const expectedBinding = canonicalExitField(finding.plan_binding);
+  const expectedEvidenceRefs = canonicalExitField(finding.finding_evidence_refs);
+  if (
+    canonicalExitField(resultView.scope) !== expectedScope ||
+    canonicalExitField(findingView.scope) !== expectedScope
+  ) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} Review pairing is not same-origin: the trusted result / finding views do not share the written Finding's scope — no-write`,
+      eventKind,
+    );
+  }
+  if (
+    canonicalExitField(resultView.plan_binding) !== expectedBinding ||
+    canonicalExitField(findingView.plan_binding) !== expectedBinding
+  ) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} Review pairing is not same-origin: the trusted result / finding views do not share the written Finding's accepted plan_binding — no-write`,
+      eventKind,
+    );
+  }
+  if (canonicalExitField(findingView.finding_evidence_refs) !== expectedEvidenceRefs) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} Review pairing is not same-origin: the trusted finding view's ordered finding_evidence_refs do not equal the written Finding's (order is significant) — no-write`,
+      eventKind,
+    );
+  }
+  return {
+    facts: [finding],
+    occupancyExemption: {
+      family: 'execute.stage_review',
+      outcome: verdict,
+      reviewIdentity,
+      findingFactId: finding.fact_id,
+    },
+  };
+}
 
 /**
  * The ONE mechanical catalog entry of the Execute Stage-Review family.
@@ -396,6 +521,6 @@ export const STAGE_REVIEW_ENTRY: MesSemanticEventCatalogEntry = {
     'result_payload_digest = S03-A-T01 canonical digest over the validated review semantic payload',
     'result_id = review-<identity> (durable replay key, never caller-supplied)',
     'accepted binding + verification_result_ref from the current accepted generation; work_id = mes:work:<stage>:review:<identity>',
-    'PASS materializes Review Result + accepted Stage atomically; FINDINGS/BLOCKED materialize Review Result + Finding(s) (Brain arbitration is a separate later event)',
+    'PASS materializes Review Result + accepted Stage atomically; FINDINGS/BLOCKED materialize Review Result + Finding(s) whose finding_evidence_refs = the reviewer submitted ordered evidence refs (Brain arbitration is a separate later event)',
   ],
 };

@@ -4,7 +4,7 @@
  * The ONE shared agent-facing NORMAL MES durable-mutation transport. Both
  * hosts (Pi and OpenCode) use the same executable, so neither host needs
  * arbitrary-Node MES write permission and no second host-specific adapter
- * exists (tech-spec/contracts.md §1.1 / §1.2, acceptance STATIC-41).
+ * exists (.agents/contracts/framework/runtime.md#/entities/public-mechanical-cli, acceptance STATIC-41).
  *
  * The request is a closed high-level semantic event: `event_kind` + its
  * caller-owned `payload` + the NORMAL `binding`. The adapter:

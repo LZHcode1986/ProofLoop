@@ -21,7 +21,7 @@ export interface ProtectedScopeInput {
   readonly protectedRoots: readonly string[];
 }
 
-export const CANONICAL_PROTECTED_ROOTS: readonly string[] = ['.proofloop', '.git'] as const;
+export const CANONICAL_PROTECTED_ROOTS: readonly string[] = ['.proofloop', '.git', 'delivery/archive'] as const;
 
 function fail(code: VNextHandoffError['code'], message: string): never {
   throw new VNextHandoffError(code, message);

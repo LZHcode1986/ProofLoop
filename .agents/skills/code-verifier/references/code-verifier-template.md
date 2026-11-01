@@ -3,6 +3,7 @@
 本模板供 Execute Flow Contract（`.agents/contracts/brain/execute.md`）由 Brain 直接调度 Slice-level Code Verifier（CV）使用。CV 是只读的独立反驳者，验证 Worker 形成的 `SLICE_CANDIDATE_READY` 是否真实满足 Slice Goal。它不做 Task-level review，不调用任何旧 CLI，不写 Receipt/Manifest/Evidence/Context。本模型无 Context Evidence gate、无 admission、无 digest 链；finding 只是 evidence，route 由 Brain 决定。`MES_MAINTENANCE` 下 CV 仍只读验证 recovery candidate/Git evidence，不写 MES。
 
 ## 派发数据包
+以下 fenced 块是 `cv_dispatch` packet 字段闭集、大小写、必填与条件的 **machine-consumed canonical 声明（唯一 owner）**；`maintenance_binding` 是 **`MES_MAINTENANCE` 条件闭集嵌套对象**（`NORMAL` 下必须省略），`git_basis` 为闭集嵌套对象，`forbidden_scope` 为字符串列表。Runtime 同源入口 `packages/runtime/src/envelope/worker-cv-family.ts` 的 `CV_DISPATCH_FIELDS` / `CV_DISPATCH_MAINTENANCE_BINDING_FIELDS` / `CV_DISPATCH_GIT_BASIS_FIELDS` 与该块逐项相等，且不新增块外字段。
 
 ```yaml
 execution_mode: NORMAL | MES_MAINTENANCE
@@ -16,7 +17,7 @@ thin_plan_ref: <NORMAL=root-relative-accepted-thin-plan; MES_MAINTENANCE=root-re
 slice_goal_ref: <ref-id>
 authority_refs: []        # Technical Authority: Architecture / Contracts / Acceptance 稳定 ref（CV 不读 PRD）
 acceptance_refs: []
-maintenance_binding:  # MES_MAINTENANCE only; omitted for NORMAL
+maintenance_binding:  # closed nested object {frozen_snapshot_ref, frozen_snapshot_sha256, frozen_fact_count, forensic_ref, forensic_sha256, audit_ref, audit_sha256} — MES_MAINTENANCE only; omitted for NORMAL
   frozen_snapshot_ref: <root-relative-frozen-MES-snapshot>
   frozen_snapshot_sha256: <exact-source-sha256>
   frozen_fact_count: <exact-source-fact-count>
@@ -25,7 +26,7 @@ maintenance_binding:  # MES_MAINTENANCE only; omitted for NORMAL
   audit_ref: <root-relative-read-only-audit-ref>
   audit_sha256: <exact-audit-sha256>
 actionToken: <current-dispatch-token>
-git_basis:
+git_basis:  # closed nested object {candidate_ref, diff_ref, head}
   candidate_ref: <NORMAL=live Slice worktree branch/ref — pre-CV 验证 basis，非 durable canonical proofloop-<stage>-<slice> ref; MES_MAINTENANCE=live maintenance Slice worktree branch/ref — pre-CV 验证 basis>
   diff_ref: <root-relative-diff-or-patch-ref — NORMAL/MES_MAINTENANCE=当前待验证 worktree diff>
   head: <NORMAL/MES_MAINTENANCE=live worktree 当前 HEAD>
@@ -44,12 +45,12 @@ expected_result: PASS | FINDINGS | BLOCKED
 ## 必需输入
 
 - Slice Goal、Technical Authority/Acceptance 稳定 ref（tech-spec-only，不包含 PRD）、对应模式的 Plan binding、candidate Git ref/diff、real code/tests；`MES_MAINTENANCE` 另需完整 frozen/forensic/audit binding 与 physical quarantine 证据。
-- `NORMAL` 使用 accepted Thin Plan 与 MES work identity/resultRef；`MES_MAINTENANCE` 使用 recovery candidate Thin Plan + current Technical Authority + live maintenance Git basis + exact frozen/forensic/audit tuple + Brain bounded dispatch authorization，不要求或产生 MES identity/resultRef；CV packet 必须能支撑对应 Worker→CV→Integration 链路。
+- `NORMAL` 使用 accepted Thin Plan 与 MES work identity，且首次合法 CV 提交**省略 resultRef**：durable `result_ref` 由 Runtime materializer 从 replay tuple 派生（CV 不能预测/伪造尚不存在的 durable identity），经 readback 返回后可在重放时回显；回显值与任意/foreign ref 一样不进入 payload digest、不参与 durable identity（digest 定义与 pre-patch 一致：旧带-ref 提交对未改写 snapshot 幂等 byte-stable 重放，不同语义 payload 仍为 typed conflict）；`MES_MAINTENANCE` 使用 recovery candidate Thin Plan + current Technical Authority + live maintenance Git basis + exact frozen/forensic/audit tuple + Brain bounded dispatch authorization，不要求或产生 MES identity/resultRef；CV packet 必须能支撑对应 Worker→CV→Integration 链路。
 - Worker Result refs / Worker Link evidence 仅作 supporting evidence，不替代独立验证；
 - 验证 basis 按 mode 显式：`NORMAL` 是 live Slice worktree basis（`candidate_ref` 指向当前 live worktree branch/ref，`head` 绑定该 worktree 当前 HEAD，`diff_ref` 绑定当前待验证 worktree diff）；这不是 durable canonical `proofloop-<stage>-<slice>` candidate ref（后者只在 post-PASS `slice-output` 建立，作为 Integration 输入）；`MES_MAINTENANCE` 使用 recovery candidate Plan ref + live maintenance worktree basis + frozen/forensic/audit binding；后者不在 PASS 前发明 durable MES result 或第二 candidate store。
 - read-only 约束与 expected result；`MES_MAINTENANCE` 下 CV 可只读核对 frozen snapshot exact digest/count、forensic/audit refs、quarantine 与 isolated fixture 结果，但不得写真实 project MES。
-- MES writer incident 的 packet 授权判据读 `tech-spec/contracts.md` §2.0「故障影响」；public `EXECUTE` observation 不能代替 dispatch authorization。`execution_mode: MES_MAINTENANCE` 要求上述 entry tuple fresh-valid；该 mode 输入不闭合则返回 `BLOCKED` 与 recovery evidence。
-- Result binding 按 mode 显式：`NORMAL` 是正式 CV verdict input，由 Brain 接纳/授权后交 MES operational transaction layer materialize；`MES_MAINTENANCE` 是结构化 Link evidence（binding = execution_mode + authority_refs + recovery candidate Plan ref + git_basis + maintenance_binding + actionToken），不写 MES、不指向 MES resultRef。各 mode 下 CV 都全程 read-only、独立反驳。
+- MES writer incident 的 packet 授权判据读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」；public `EXECUTE` observation 不能代替 dispatch authorization。`execution_mode: MES_MAINTENANCE` 要求上述 entry tuple fresh-valid；该 mode 输入不闭合则返回 `BLOCKED` 与 recovery evidence。
+- Result binding 按 mode 显式：`NORMAL` 是正式 CV verdict input，由 Brain 接纳/授权后交 MES operational transaction layer materialize，materialize 时 `result_ref` 由 transaction layer 从 replay tuple 派生（caller 提交的 resultRef 是 optional non-identity claimant，不消费为 durable identity，也不进入 payload digest——digest 定义不变，旧提交可 byte-stable 重放）；`MES_MAINTENANCE` 是结构化 Link evidence（binding = execution_mode + authority_refs + recovery candidate Plan ref + git_basis + maintenance_binding + actionToken），不写 MES、不指向 MES resultRef。各 mode 下 CV 都全程 read-only、独立反驳。
 
 本模型无 Manifest/Evidence skeleton/Receipt/admission/Context gate；CV 输入不需要任何 digest helper 或
 Runtime admission。缺任一输入、ref 无法解析或 scope 不闭合时返回 `BLOCKED`，不降级为猜测。
@@ -92,18 +93,28 @@ gitBasis:
   head: <NORMAL/MES_MAINTENANCE=current live-Git-HEAD>
   candidateRef: <candidate Git ref>
   diffRef: <root-relative-diff-or-patch-ref>
-resultRef: <NORMAL=root-relative-MES-result-ref; MES_MAINTENANCE=omitted>
+resultRef: <NORMAL=首次合法提交省略（durable result_ref 由 Runtime materializer 从 replay tuple 派生，CV 不预测/不伪造）；回显时=可选的 non-identity claimant（canonical root-relative，不进入 payload digest、不参与 durable identity——digest 定义与 pre-patch 一致，旧提交可 byte-stable 幂等重放）；MES_MAINTENANCE=omitted>
 summary: <non-empty-summary>
 acceptance_refs_checked: [<all-bound-acceptance-ref-ids>]
-failed_acceptance_refs: []
+failed_acceptance_refs: []  # 必须是 acceptance_refs_checked 的子集（referential closure）
 invalid_tests: []
 counterexamples: []
 scope_violations: []
 forbidden_substitutions: []
 regression_failures: []
 claimed_route_code: IMPLEMENTATION_DEFECT | PLAN_GAP | TECHNICAL_UNKNOWN | RUNTIME_BLOCKER | USER_DECISION_REQUIRED | EVIDENCE_GAP | null
-# FINDINGS only: failed_criterion, failure_signature and required_recheck_scope are required.
-# RECHECK only: previous_failure_signature and repair_diff_basis are required.
+# FINDINGS only（required 当且仅当 verdict=FINDINGS）：
+failed_criterion: <required>
+failure_signature: <required>
+required_recheck_scope: [<bounded recheck refs>]   # required，且 non-empty
+# RECHECK only（required 当且仅当 verification_type=recheck）：
+previous_failure_signature: <required>
+repair_diff_basis: <required>
+# NON-SUCCESS only（required 当且仅当 verdict=FINDINGS/BLOCKED）：
+subtype: <required>
+reason: <required>
+invalidation_scope: [<canonical-root-relative-refs>]   # required
+resume_target: producer | planner | authority-owner | research | recovery | verifier-lane   # required
 ```
 
 - `PASS`：无 concrete counterexample 且反驳完成；`NORMAL` 返回 Brain/MES transaction flow，`MES_MAINTENANCE` 返回 evidence-only freeze-and-boundary flow。各 mode 下只有 PASS 且 durable canonical candidate ref 已建立才允许进入对应 Integration；`MES_MAINTENANCE` 的 Integration 只形成 Git evidence，不形成 MES `INTEGRATED`。
@@ -115,4 +126,4 @@ claimed_route_code: IMPLEMENTATION_DEFECT | PLAN_GAP | TECHNICAL_UNKNOWN | RUNTI
 非成功结果必须包含 `claimed_route_code`、`subtype`、`reason`、`invalidation_scope` 与 `resume_target`；`claimed_route_code` 仅为 CV evidence。CV 不读 PRD，不判断 Product→Technical 权责，claimed_route_code 不包含 `AUTHORITY_GAP`（下游合法问题分类仅限 `IMPLEMENTATION_DEFECT`、`PLAN_GAP`、`TECHNICAL_UNKNOWN`、`RUNTIME_BLOCKER`、`USER_DECISION_REQUIRED`、`EVIDENCE_GAP`）。Finding 仅回 Brain；`NORMAL` 下如适用由 Brain 发起 `FINDING_DISPOSITION` semantic event，经 MES transaction layer materialize，`MES_MAINTENANCE` 下只保留结构化 evidence，不写 MES，不能直接 repair/replan。
 Brain 只能把 `PASS` 且 durable canonical candidate ref 已建立的 candidate 交给对应 Integration；`FINDINGS`/`BLOCKED` 先由 Brain 重读 Authority/Plan/scope/code reality；`NORMAL` 按现有 MES disposition，`MES_MAINTENANCE` 保持 evidence-only，不得把 `claimed_route_code` 直接当作 route 或把 finding 改写成通过。
 
-Result binding 按 `execution_mode` 显式：`NORMAL` 是正式 CV verdict input，由 Brain 接纳/授权后经 MES transaction layer materialize（绑定 MES work identity/resultRef）；`MES_MAINTENANCE` 是结构化 Link evidence（binding = execution_mode + authority_refs + recovery candidate Plan ref + git_basis + maintenance_binding + actionToken），不写 MES、不指向 MES resultRef；各 mode 下 reply 只出现一次、完整且关联当前 packet。
+Result binding 按 `execution_mode` 显式：`NORMAL` 是正式 CV verdict input，由 Brain 接纳/授权后经 MES transaction layer materialize（绑定 MES work identity；`result_ref` 由 transaction layer 从 replay tuple 派生，首次合法提交省略、CV 不预测/不伪造，回显/foreign ref 均不进入 payload digest、不可改变 durable identity（durable result_ref 恒为 replay tuple 派生值，不同语义 payload 仍为 typed conflict））；`MES_MAINTENANCE` 是结构化 Link evidence（binding = execution_mode + authority_refs + recovery candidate Plan ref + git_basis + maintenance_binding + actionToken），不写 MES、不指向 MES resultRef；各 mode 下 reply 只出现一次、完整且关联当前 packet。

@@ -3,16 +3,16 @@
  *
  * ONE high-level semantic event (`planning.acceptance`) replaces the Brain-side
  * hand-assembly of the accepted `planning_verification_result` + `plan_acceptance`
- * pair (ADR-026 / E2E-33 / STATIC-41; contracts.md §2.1.3 / §2.2.2 /
- * architecture #/entities/planning-acceptance-succession).
+ * pair (ADR-026 / E2E-33 / STATIC-41; .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity / §2.2.2 /
+ * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession).
  *
  * Caller-owned (semantic sources that cannot be derived from current durable
- * state — contracts §2.1.3):
+ * state — .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity):
  *   - the brain-authorized transition subject (`stage_id`);
  *   - the candidate Thin Plan ref + digest established by Planning Flow;
  *   - the accepted SPV structured outcome (`verdict`, `action_token`);
  *   - the delivery cycle identity when it is a NEW cycle (the cycle id is a new
- *     semantic source identity minted at Propose completion — contracts §2.1.3).
+ *     semantic source identity minted at Propose completion — .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity).
  *
  * Runtime-derived (never caller-supplied):
  *   - the current open delivery cycle (ambiguous / closed cycle fail closed);
@@ -29,11 +29,14 @@
  * from the caller.
  */
 import { createHash } from 'node:crypto';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import {
   promotePlanReadyToAccepted,
   resolvePlanAcceptanceGenerationTips,
 } from './binding';
+import {
+  isCycleClosed,
+} from './cycle';
 import { materializeFail } from './materialization-error';
 import { verifyProjectReadySupportError } from './terminal';
 import type {
@@ -44,6 +47,7 @@ import type {
   MesSemanticEventMaterializationContext,
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
+import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
 
 /** The one Planning acceptance event kind. */
 export const PLANNING_ACCEPTANCE_EVENT_KIND = 'planning.acceptance';
@@ -57,24 +61,6 @@ function isSha256Hex(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-/** Deterministic opaque identity of one semantic acceptance source. */
-function sourceIdentityDigest(parts: readonly string[]): string {
-  return createHash('sha256').update(Buffer.from(canonicalStringify(parts), 'utf8')).digest('hex');
-}
-
-function payloadString(event: MesSemanticEvent, field: string, eventKind: string): string {
-  const value = event.payload[field];
-  if (!isNonEmptyString(value)) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a non-empty string ${field}`, eventKind);
-  }
-  return value;
-}
-
-
 /**
  * A cycle anchor for current-cycle resolution: ANY cycle-bearing PVR/PA
  * planning fact — the SAME set the store's `planningBindingCycles` derives,
@@ -83,14 +69,6 @@ function payloadString(event: MesSemanticEvent, field: string, eventKind: string
 function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
   if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
   return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
-}
-function isClosedCycle(context: MesSemanticEventMaterializationContext, cycle: string): boolean {
-  return context.current.some(
-    (fact) =>
-      fact.fact_kind === 'project_ready' &&
-      fact.delivery_cycle_id === cycle &&
-      verifyProjectReadySupportError(fact, context.current) === undefined,
-  );
 }
 
 /**
@@ -107,7 +85,7 @@ function resolveCurrentCycle(
   for (const fact of context.current) {
     if (!isCycleAnchoredPlanningFact(fact)) continue;
     const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isClosedCycle(context, cycle)) planningCycles.add(cycle);
+    if (isNonEmptyString(cycle) && !isCycleClosed(context.current, cycle)) planningCycles.add(cycle);
   }
   if (planningCycles.size > 1) {
     materializeFail(
@@ -127,7 +105,7 @@ function resolveCurrentCycle(
     }
     return;
   }
-  if (isClosedCycle(context, callerCycle)) {
+  if (isCycleClosed(context.current, callerCycle)) {
     materializeFail(
       'binding-mismatch',
       `semantic event ${eventKind} delivery_cycle_id ${JSON.stringify(callerCycle)} is already CLOSED by a legal matching terminal — closed-cycle planning facts are history-only and never accept a new generation — no-write`,

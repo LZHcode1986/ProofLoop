@@ -23,6 +23,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { canonicalPathWithinRoot } from './path-guard';
 import { readGitHead, resolveGitRoot } from './git-source';
+import { deriveEnginePublicationProvenance, type EnginePublicationProvenance } from './evidence/source-admission';
 
 export const BOUNDARY_TYPES = [
   'baseline-authority',
@@ -45,6 +46,14 @@ export interface BoundaryCloseRequest {
   readonly stage?: string;
   readonly slice?: string;
   /**
+   * Attempt-scoped candidate identity (slice-output only): the canonical
+   * 64-hex Work identity tag of THIS attempt (`mes:work:<stage>:<slice>:<tag>`).
+   * REQUIRED for slice-output; REJECTED for every other boundary type. The
+   * durable candidate ref derives as `proofloop-<stage>-<slice>-<attempt_scope>`;
+   * a legacy/plain Work identity omits the field and keeps the plain ref.
+   */
+  readonly attempt_scope?: string;
+  /**
    * Files declared dirty by OTHER Slices' persisted Worker facts (slice-output
    * only). Tolerance scope ONLY: these paths may remain dirty in an
    * interleaved worktree but are NEVER selected, staged or committed by this
@@ -59,6 +68,16 @@ export interface BoundaryCloseRequest {
   readonly other_slice_declared_files?: readonly string[];
   readonly paths?: readonly string[];
   readonly description?: string;
+  /**
+   * Full-Stage cross-directory archive cycle-key (artifact-archive ONLY). When
+   * present, the staged rename set must cover EXACTLY the complete tracked
+   * inventory of `delivery/stages/<stage>/**` renamed (same relative suffix)
+   * into `delivery/archive/<archive_cycle_key>/<stage>/**` — the ONE
+   * controlled archive transaction (Runtime-internal git mv batch; see
+   * stage-archive.ts). Absent = the legacy Brain-pre-staged single same-Stage
+   * rename. Any other boundary type → REQUEST_INVALID.
+   */
+  readonly archive_cycle_key?: string;
   readonly expected_branch?: string;
 }
 
@@ -118,8 +137,14 @@ const SLICE_TOKEN_RE = /^[A-Z]+(?:-[A-Z]+)?$/;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 
 const SHA_RE = /^[a-f0-9]{40}$/;
+/** Canonical attempt-scoped Work identity tag: exactly 64 lowercase hex (sha256). */
+export const ATTEMPT_SCOPE_RE = /^[a-f0-9]{64}$/;
 const GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/@-]*$/;
 const CANDIDATE_REF_PREFIX = 'proofloop';
+/** Read-only archive root: only the controlled artifact-archive transaction may write it. */
+const ARCHIVE_ROOT = 'delivery/archive';
+/** Canonical archive cycle-key path segment (full-Stage cross-directory archive only). */
+const ARCHIVE_CYCLE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Boundary types whose canonical commit message embeds ids/digests, not a free-form description. */
 const ID_MESSAGE_TYPES: ReadonlySet<BoundaryType> = new Set([
   'baseline-authority',
@@ -270,11 +295,20 @@ function canonicalSliceToken(stageId: string, sliceToken: string): string {
  * be supplied as either its full `S03-A` form or its token `A`; the Stage prefix
  * is emitted exactly once (`proofloop-s03-a`).
  */
-export function canonicalCandidateRef(stageId: string, sliceToken: string): string {
+export function canonicalCandidateRef(stageId: string, sliceToken: string, attemptScope?: string): string {
   if (!STAGE_RE.test(stageId)) {
     fail('BOUNDARY.REQUEST_INVALID', `stage_id must match /^S\\d+$/, received "${stageId}"`);
   }
   const token = canonicalSliceToken(stageId, sliceToken);
+  if (attemptScope !== undefined) {
+    if (!ATTEMPT_SCOPE_RE.test(attemptScope)) {
+      fail(
+        'BOUNDARY.REQUEST_INVALID',
+        `attempt_scope must be a canonical 64-hex lowercase Work identity tag, received ${JSON.stringify(attemptScope)}`
+      );
+    }
+    return `${CANDIDATE_REF_PREFIX}-${stageId.toLowerCase()}-${token.toLowerCase()}-${attemptScope}`;
+  }
   return `${CANDIDATE_REF_PREFIX}-${stageId.toLowerCase()}-${token.toLowerCase()}`;
 }
 
@@ -410,7 +444,7 @@ function requireToleratedPaths(request: BoundaryCloseRequest, root: string): str
 }
 
 /** Approved authority roots (commit-boundary.md authority-update scope). */
-const AUTHORITY_ROOTS: readonly string[] = ['CONTEXT.md', 'PRD.md', 'progress.md', 'tech-spec'];
+const AUTHORITY_ROOTS: readonly string[] = ['PRD.md', 'progress.md', 'tech-spec'];
 
 /** Canonical Project Stage Map path (commit-boundary.md stage-plan scope). */
 export const CANONICAL_STAGE_MAP_PATH = 'delivery/project-stage-map.md';
@@ -418,7 +452,6 @@ export const CANONICAL_STAGE_MAP_PATH = 'delivery/project-stage-map.md';
 /** runtime-repair forbidden roots: Stage artifacts, authority documents and agent configuration. */
 const RUNTIME_REPAIR_DENIED_ROOTS: readonly string[] = [
   'delivery',
-  'CONTEXT.md',
   'PRD.md',
   'progress.md',
   'tech-spec',
@@ -487,7 +520,7 @@ function prefixScope(request: BoundaryCloseRequest): readonly string[] {
   const stage = validateStage(request.stage, STAGE_REQUIRED_TYPES.has(type));
   switch (type) {
     case 'baseline-authority':
-      return ['CONTEXT.md', 'PRD.md', 'progress.md', 'tech-spec'];
+      return ['PRD.md', 'progress.md', 'tech-spec'];
     case 'stage-plan':
       return [`delivery/stages/${stage as string}`, CANONICAL_STAGE_MAP_PATH];
     case 'stage-close':
@@ -609,13 +642,20 @@ function readIndexEntries(root: string, path: string): readonly string[] {
 }
 
 /**
- * Validate the already-staged exact pure rename for artifact-archive.
- * Brain (not this adapter) pre-executes the `git mv`; the adapter verifies that
- * the staged result covers precisely the declared source/destination paths
- * inside the same Stage directory, preserves the source blob/mode, and stages
- * no other path. It understands only source/destination/path/stage/Git facts,
- * never any Manifest credential or naming convention. This validator never
- * changes the worktree or index.
+ * Validate the already-staged exact pure rename set for artifact-archive.
+ * Two closed forms (commit-boundary.md):
+ *  - LEGACY (no `archive_cycle_key`): exactly ONE staged pure Git rename whose
+ *    source AND destination stay inside the same Stage directory.
+ *  - FULL-STAGE ARCHIVE (`archive_cycle_key` present): a bounded multi-file
+ *    rename set covering EXACTLY the complete tracked inventory of
+ *    `delivery/stages/<stage>/**` at the pre-commit HEAD, each file renamed
+ *    (same relative suffix) into `delivery/archive/<archive_cycle_key>/<stage>/**`.
+ * Brain (or the controlled stage-archive transaction) pre-executes the
+ * `git mv` batch; the adapter verifies that the staged result covers precisely
+ * the declared source/destination paths, preserves each source blob/mode, and
+ * stages no other path. It understands only source/destination/path/stage/Git
+ * facts, never any Manifest credential or naming convention. This validator
+ * never changes the worktree or index.
  */
 function assertArtifactArchiveRename(
   root: string,
@@ -625,91 +665,160 @@ function assertArtifactArchiveRename(
   preCommitHead: string,
 ): void {
   const stagedEntries = before.filter((entry) => entry.index !== ' ' && entry.index !== '?');
-  const renamePaths = statusPaths(stagedEntries);
-  if (
-    stagedEntries.length !== 1 ||
-    stagedEntries[0].index !== 'R' ||
-    stagedEntries[0].worktree !== ' ' ||
-    requested.length !== 2 ||
-    renamePaths.length !== 2 ||
-    renamePaths[0] !== requested[0] ||
-    renamePaths[1] !== requested[1]
-  ) {
+  for (const entry of stagedEntries) {
+    if (entry.index !== 'R' || entry.worktree !== ' ' || entry.paths.length !== 2) {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        'artifact-archive requires staged pure Git renames only (worktree clean for every renamed path)',
+      );
+    }
+  }
+  const renamePaths = stagedEntries.flatMap((entry) => entry.paths).sort();
+  if (requested.length !== renamePaths.length || requested.some((value, index) => value !== renamePaths[index])) {
     fail(
       'BOUNDARY.RENAME_INVALID',
-      'artifact-archive requires exactly one staged pure Git rename (worktree clean for both paths) covering exactly the declared paths',
+      'artifact-archive requires the declared paths to cover exactly the staged pure Git rename set',
     );
   }
   // Porcelain -z rename records carry both paths without a stable side
   // order; identify the roles mechanically: after `git mv`, EXACTLY ONE
   // side remains in the index (the destination) while the other was removed
   // by the move (the source). This also proves the source is fully unstaged.
-  const pathA = stagedEntries[0].paths[0];
-  const pathB = stagedEntries[0].paths[1];
-  const indexEntriesA = readIndexEntries(root, pathA);
-  const indexEntriesB = readIndexEntries(root, pathB);
-  let source: string;
-  let destination: string;
-  let destinationEntries: readonly string[];
-  if (indexEntriesA.length > 0 && indexEntriesB.length === 0) {
-    destination = pathA;
-    destinationEntries = indexEntriesA;
-    source = pathB;
-  } else if (indexEntriesB.length > 0 && indexEntriesA.length === 0) {
-    destination = pathB;
-    destinationEntries = indexEntriesB;
-    source = pathA;
-  } else {
-    fail(
-      'BOUNDARY.RENAME_INVALID',
-      `artifact-archive requires exactly one staged rename side (one path in the index, the other fully removed): ${pathA}, ${pathB}`,
-    );
-  }
-  // Same-Stage containment (commit-boundary.md: source and destination are
-  // explicit paths inside the same Stage directory).
   const stageBase = `delivery/stages/${request.stage as string}`;
-  if (!pathWithin(source, stageBase) || !pathWithin(destination, stageBase)) {
-    fail(
-      'BOUNDARY.SCOPE_VIOLATION',
-      `artifact-archive source and destination must stay inside ${stageBase}/`,
-    );
-  }
-  // Blob identity: HEAD:<source> vs the staged destination index entry.
-  const headLines = runGit(root, ['ls-tree', preCommitHead, '--', source], 'BOUNDARY.RENAME_INVALID')
-    .trim()
-    .split('\n')
-    .filter((line) => line.length > 0);
-  if (headLines.length !== 1) {
-    fail('BOUNDARY.RENAME_INVALID', `artifact-archive source is not tracked at the pre-commit HEAD: ${source}`);
-  }
-  const headObject = parseGitObjectLine(headLines[0], `HEAD:${source}`);
-  // Destination novelty (commit-boundary.md: the destination is absent):
-  // nothing may be tracked at that path in the pre-commit HEAD.
-  const destinationHeadLines = runGit(root, ['ls-tree', preCommitHead, '--', destination], 'BOUNDARY.RENAME_INVALID')
-    .trim()
-    .split('\n')
-    .filter((line) => line.length > 0);
-  if (destinationHeadLines.length !== 0) {
+  const archiveBase =
+    request.archive_cycle_key !== undefined
+      ? `${ARCHIVE_ROOT}/${request.archive_cycle_key}/${request.stage as string}`
+      : undefined;
+  if (archiveBase === undefined && stagedEntries.length !== 1) {
     fail(
       'BOUNDARY.RENAME_INVALID',
-      `artifact-archive destination must be absent at the pre-commit HEAD: ${destination}`,
+      `artifact-archive without archive_cycle_key requires exactly one staged pure Git rename covering exactly the declared paths (found ${stagedEntries.length})`,
     );
   }
-  if (destinationEntries.length !== 1) {
-    fail('BOUNDARY.RENAME_INVALID', `artifact-archive destination is not staged uniquely: ${destination}`);
+  if (archiveBase !== undefined) {
+    // Full-Stage archive mode: the staged sources must cover EXACTLY the
+    // complete tracked inventory of the Stage directory at the pre-commit HEAD
+    // (source inventory drift — an extra or missing tracked file — fails).
+    const trackedSources = runGit(root, ['ls-tree', '-r', '--name-only', '-z', preCommitHead, '--', stageBase], 'BOUNDARY.RENAME_INVALID')
+      .split('\u0000')
+      .filter((value) => value.length > 0)
+      .sort();
+    const stagedSources = stagedEntries.map((entry) => entry.paths).map((paths) => {
+      // Role identification happens below; here both sides are candidates.
+      return paths;
+    }).flat().filter((value) => pathWithin(value, stageBase)).sort();
+    if (
+      trackedSources.length !== stagedSources.length ||
+      trackedSources.some((value, index) => value !== stagedSources[index])
+    ) {
+      fail(
+        'BOUNDARY.SCOPE_VIOLATION',
+        `artifact-archive full-Stage rename must cover exactly the tracked Stage inventory (expected=${trackedSources.join(',')} actual=${stagedSources.join(',')})`,
+      );
+    }
   }
-  const destinationEntry = parseIndexEntryLine(destinationEntries[0], `index:${destination}`);
-  if (destinationEntry.stage !== '0') {
-    fail(
-      'BOUNDARY.RENAME_INVALID',
-      `artifact-archive destination has unresolved merge-conflict stages: ${destination}`,
-    );
-  }
-  if (destinationEntry.blob !== headObject.blob || destinationEntry.mode !== headObject.mode) {
-    fail(
-      'BOUNDARY.RENAME_INVALID',
-      `artifact-archive must be a pure rename: the staged destination blob/mode differs from the HEAD source (${destinationEntry.blob} ${destinationEntry.mode} != ${headObject.blob} ${headObject.mode})`,
-    );
+  for (const entry of stagedEntries) {
+    const pathA = entry.paths[0];
+    const pathB = entry.paths[1];
+    const indexEntriesA = readIndexEntries(root, pathA);
+    const indexEntriesB = readIndexEntries(root, pathB);
+    let source: string;
+    let destination: string;
+    let destinationEntries: readonly string[];
+    if (indexEntriesA.length > 0 && indexEntriesB.length === 0) {
+      destination = pathA;
+      destinationEntries = indexEntriesA;
+      source = pathB;
+    } else if (indexEntriesB.length > 0 && indexEntriesA.length === 0) {
+      destination = pathB;
+      destinationEntries = indexEntriesB;
+      source = pathA;
+    } else {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        `artifact-archive requires exactly one staged rename side (one path in the index, the other fully removed): ${pathA}, ${pathB}`,
+      );
+    }
+    if (archiveBase === undefined) {
+      // Legacy same-Stage containment (commit-boundary.md: source and
+      // destination are explicit paths inside the same Stage directory).
+      if (!pathWithin(source, stageBase) || !pathWithin(destination, stageBase)) {
+        fail(
+          'BOUNDARY.SCOPE_VIOLATION',
+          `artifact-archive source and destination must stay inside ${stageBase}/`,
+        );
+      }
+    } else {
+      // Full-Stage cross-directory containment: sources inside the Stage
+      // directory, destinations inside the trusted cycle-key archive root,
+      // same relative suffix (a cross-Stage or out-of-archive destination
+      // fails closed).
+      if (!pathWithin(source, stageBase)) {
+        fail(
+          'BOUNDARY.SCOPE_VIOLATION',
+          `artifact-archive archive-mode source must stay inside ${stageBase}/: ${source}`,
+        );
+      }
+      if (!pathWithin(destination, archiveBase)) {
+        fail(
+          'BOUNDARY.SCOPE_VIOLATION',
+          `artifact-archive archive-mode destination must stay inside ${archiveBase}/: ${destination}`,
+        );
+      }
+      const suffix = source.slice(stageBase.length + 1);
+      if (destination !== `${archiveBase}/${suffix}`) {
+        fail(
+          'BOUNDARY.RENAME_INVALID',
+          `artifact-archive must preserve the source relative path under the archive root (expected ${archiveBase}/${suffix}, actual ${destination})`,
+        );
+      }
+    }
+    // Blob identity: HEAD:<source> vs the staged destination index entry.
+    const headLines = runGit(root, ['ls-tree', preCommitHead, '--', source], 'BOUNDARY.RENAME_INVALID')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    if (headLines.length !== 1) {
+      fail('BOUNDARY.RENAME_INVALID', `artifact-archive source is not tracked at the pre-commit HEAD: ${source}`);
+    }
+    const headObject = parseGitObjectLine(headLines[0], `HEAD:${source}`);
+    // Destination novelty (commit-boundary.md: the destination is absent):
+    // nothing may be tracked at that path in the pre-commit HEAD.
+    const destinationHeadLines = runGit(root, ['ls-tree', preCommitHead, '--', destination], 'BOUNDARY.RENAME_INVALID')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    if (destinationHeadLines.length !== 0) {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        `artifact-archive destination must be absent at the pre-commit HEAD: ${destination}`,
+      );
+    }
+    // Full-Stage archive mode additionally refuses a destination that EVER
+    // existed in Git history (even though now deleted) — archive destinations
+    // are single-use.
+    if (archiveBase !== undefined && runGit(root, ['rev-list', 'HEAD', '--', destination], 'BOUNDARY.RENAME_INVALID').trim().length > 0) {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        `artifact-archive destination must never have existed in Git history: ${destination}`,
+      );
+    }
+    if (destinationEntries.length !== 1) {
+      fail('BOUNDARY.RENAME_INVALID', `artifact-archive destination is not staged uniquely: ${destination}`);
+    }
+    const destinationEntry = parseIndexEntryLine(destinationEntries[0], `index:${destination}`);
+    if (destinationEntry.stage !== '0') {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        `artifact-archive destination has unresolved merge-conflict stages: ${destination}`,
+      );
+    }
+    if (destinationEntry.blob !== headObject.blob || destinationEntry.mode !== headObject.mode) {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        `artifact-archive must be a pure rename: the staged destination blob/mode differs from the HEAD source (${destinationEntry.blob} ${destinationEntry.mode} != ${headObject.blob} ${headObject.mode})`,
+      );
+    }
   }
 }
 /**
@@ -753,12 +862,12 @@ export interface CandidateRefResult {
   readonly created: boolean;
 }
 
-function validateCandidateRefInput(stageId: string, sliceToken: string, commitSha: string, baseRef: string): void {
+function validateCandidateRefInput(stageId: string, sliceToken: string, commitSha: string, baseRef: string, attemptScope?: string): void {
   if (!STAGE_RE.test(stageId)) {
     fail('BOUNDARY.REQUEST_INVALID', `stage_id must match /^S\\d+$/, received "${stageId}"`);
   }
-  // canonicalCandidateRef performs the closed Slice-token validation.
-  canonicalCandidateRef(stageId, sliceToken);
+  // canonicalCandidateRef performs the closed Slice-token AND attempt-scope validation.
+  canonicalCandidateRef(stageId, sliceToken, attemptScope);
   if (!SHA_RE.test(commitSha)) {
     fail('BOUNDARY.POST_COMMIT_INVALID', `candidate commit_sha is not a 40-char lowercase Git SHA: ${commitSha}`);
   }
@@ -787,8 +896,9 @@ export function ensureCandidateRef(
   slice_token: string,
   commit_sha: string,
   base_ref: string,
+  attempt_scope?: string,
  ): CandidateRefResult {
-  validateCandidateRefInput(stage_id, slice_token, commit_sha, base_ref);
+  validateCandidateRefInput(stage_id, slice_token, commit_sha, base_ref, attempt_scope);
   const gitRoot = (() => {
     try {
       return resolveGitRoot(root);
@@ -800,7 +910,7 @@ export function ensureCandidateRef(
   if (!isAncestorCommit(gitRoot, baseSha, commit_sha)) {
     fail('BOUNDARY.POST_COMMIT_INVALID', `candidate base_ref ${base_ref} is not an ancestor of candidate commit ${commit_sha}`);
   }
-  const candidate_ref = `refs/heads/${canonicalCandidateRef(stage_id, slice_token)}`;
+  const candidate_ref = `refs/heads/${canonicalCandidateRef(stage_id, slice_token, attempt_scope)}`;
   const existing = optionalCommitRef(gitRoot, candidate_ref);
   if (existing !== undefined) {
     if (existing !== commit_sha) {
@@ -907,6 +1017,25 @@ function assertStagedSet(root: string, expected: readonly string[]): void {
   }
 }
 
+/**
+ * Shared mechanical engine (PO-S11-A-11a / F4): stage the EXACT validated
+ * path set, run the narrow post-stage drift guard AND the staged-set barrier
+ * (`assertBoundaryPathsStaged` + `assertStagedSet`) AFTER `git add` and
+ * BEFORE the commit, then diff --cached check and commit. Both the public
+ * `closeGitBoundary` and the controlled `commitEvidencePurpose` entry reuse
+ * this SAME engine, so a concurrently injected index entry fails
+ * BOUNDARY.SCOPE_VIOLATION pre-commit with HEAD/index unchanged — never
+ * committed first and corrected after the fact.
+ */
+function stageExactSetAndCommit(root: string, requested: readonly string[], message: string): void {
+  runGit(root, ['diff', '--check', '--', ...requested], 'BOUNDARY.DIFF_INVALID');
+  runGit(root, ['add', '--', ...requested], 'BOUNDARY.COMMIT_FAILED');
+  assertBoundaryPathsStaged(root, requested);
+  assertStagedSet(root, requested);
+  runGit(root, ['diff', '--cached', '--check', '--'], 'BOUNDARY.DIFF_INVALID');
+  runGit(root, ['commit', '-m', message], 'BOUNDARY.COMMIT_FAILED');
+}
+
 
 function readCommittedPaths(root: string, commitSha: string): string[] {
   // Plumbing diff-tree has no rename detection by default; --no-renames makes
@@ -1000,7 +1129,8 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
     // expected_head is REQUIRED for slice-output: the current HEAD must be
     // pinned so that a HEAD mismatch fails before any Git write. The Work
     // Packet declares the allowed scope via `paths` (no receipt/manifest
-    // binding).
+    // binding). attempt_scope is the REQUIRED attempt-scoped Work identity tag
+    // (canonical 64-hex) that scopes the durable candidate ref.
     if (
       request.stage === undefined ||
       request.slice === undefined ||
@@ -1009,6 +1139,18 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
       fail(
         'BOUNDARY.REQUEST_INVALID',
         'slice-output requires stage, slice, and expected_head',
+      );
+    }
+    if (request.attempt_scope === undefined) {
+      fail(
+        'BOUNDARY.REQUEST_INVALID',
+        'slice-output requires attempt_scope (canonical 64-hex Work identity tag)',
+      );
+    }
+    if (!ATTEMPT_SCOPE_RE.test(request.attempt_scope)) {
+      fail(
+        'BOUNDARY.REQUEST_INVALID',
+        `attempt_scope must be a canonical 64-hex lowercase Work identity tag, received ${JSON.stringify(request.attempt_scope)}`,
       );
     }
   }
@@ -1020,10 +1162,32 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
       `other_slice_declared_files is only valid for slice-output, not ${request.boundary_type}`
     );
   }
+  // attempt_scope is slice-output ONLY: the attempt-scoped candidate identity
+  // is a Slice boundary policy, never an exact/prefix-type field.
+  if (request.boundary_type !== 'slice-output' && request.attempt_scope !== undefined) {
+    fail(
+      'BOUNDARY.REQUEST_INVALID',
+      `attempt_scope is only valid for slice-output, not ${request.boundary_type}`
+    );
+  }
   if (request.boundary_type === 'slice-output' && request.tolerated_paths !== undefined) {
     fail(
       'BOUNDARY.REQUEST_INVALID',
       'tolerated_paths is not valid for slice-output; use other_slice_declared_files',
+    );
+  }
+  // archive_cycle_key is artifact-archive ONLY (the full-Stage cross-directory
+  // archive transaction identity). Any other boundary type → typed no-write.
+  if (request.boundary_type !== 'artifact-archive' && request.archive_cycle_key !== undefined) {
+    fail(
+      'BOUNDARY.REQUEST_INVALID',
+      `archive_cycle_key is only valid for artifact-archive, not ${request.boundary_type}`,
+    );
+  }
+  if (request.archive_cycle_key !== undefined && !ARCHIVE_CYCLE_KEY_RE.test(request.archive_cycle_key)) {
+    fail(
+      'BOUNDARY.REQUEST_INVALID',
+      `archive_cycle_key must be a canonical cycle-key path segment, received ${JSON.stringify(request.archive_cycle_key)}`,
     );
   }
 
@@ -1076,6 +1240,18 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
   const selectionActual = actual.filter((value) => !toleratedPaths.includes(value));
   const requested = requestedPaths(request, gitRoot, selectionActual);
 
+  // Read-only archive protection (PO-S32-D-03): only the controlled
+  // artifact-archive transaction may write delivery/archive. Every other
+  // boundary type refuses it fail-closed BEFORE any Git write.
+  if (request.boundary_type !== 'artifact-archive') {
+    const archiveHit = requested.find((value) => value === ARCHIVE_ROOT || value.startsWith(`${ARCHIVE_ROOT}/`));
+    if (archiveHit !== undefined) {
+      fail(
+        'BOUNDARY.SCOPE_VIOLATION',
+        `${request.boundary_type} boundary cannot write the read-only archive root ${ARCHIVE_ROOT}: ${archiveHit}`,
+      );
+    }
+  }
   let pureArchiveRename = false;
   if (request.boundary_type === 'artifact-archive') {
     // Artifact-archive responsibility: Brain pre-executes the exact `git mv`
@@ -1089,17 +1265,21 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
   }
   const message = commitMessage(request);
 
-  // ---- Stage exactly the validated set ----
+// ---- Stage exactly the validated set + run the shared staged-set barrier,
+  //      then commit. The barrier (assertBoundaryPathsStaged + assertStagedSet)
+  //      runs AFTER git add and BEFORE git commit, so a concurrently injected
+  //      index entry fails BOUNDARY.SCOPE_VIOLATION pre-commit with HEAD
+  //      unchanged — the SAME engine path the purpose entry reuses (F4).
   if (pureArchiveRename) {
-    // Brain already staged the exact rename; only validate and commit it.
+    // Brain already staged the exact rename; the shared barrier still runs
+    // (staged-set equality + drift guard) BEFORE the commit — same engine.
+    assertBoundaryPathsStaged(gitRoot, requested);
+    assertStagedSet(gitRoot, requested);
+    runGit(gitRoot, ['diff', '--cached', '--check', '--'], 'BOUNDARY.DIFF_INVALID');
+    runGit(gitRoot, ['commit', '-m', message], 'BOUNDARY.COMMIT_FAILED');
   } else {
-    runGit(gitRoot, ['diff', '--check', '--', ...requested], 'BOUNDARY.DIFF_INVALID');
-    runGit(gitRoot, ['add', '--', ...requested], 'BOUNDARY.COMMIT_FAILED');
+    stageExactSetAndCommit(gitRoot, requested, message);
   }
-  assertBoundaryPathsStaged(gitRoot, requested);
-  assertStagedSet(gitRoot, requested);
-  runGit(gitRoot, ['diff', '--cached', '--check', '--'], 'BOUNDARY.DIFF_INVALID');
-  runGit(gitRoot, ['commit', '-m', message], 'BOUNDARY.COMMIT_FAILED');
 
   // ---- Post-commit facts ----
   let commitSha: string;
@@ -1114,7 +1294,7 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
   // traceability fact and is never deleted here.  If this post-commit write
   // fails, the commit remains durable and POST_COMMIT_INVALID is returned.
   if (request.boundary_type === 'slice-output') {
-    ensureCandidateRef(gitRoot, request.stage as string, request.slice as string, commitSha, preCommitHead);
+    ensureCandidateRef(gitRoot, request.stage as string, request.slice as string, commitSha, preCommitHead, request.attempt_scope);
   }
   const committed = readCommittedPaths(gitRoot, commitSha);
   if (committed.length === 0 || committed.some(isProtectedPath)) {
@@ -1139,4 +1319,154 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
     dirty_after: dirtyAfter,
     tolerated_paths: toleratedPaths,
   };
+}
+/**
+ * Closed controlled Git purposes for Flow Evidence writes (S11-A / PO-S11-A-04).
+ *
+ * The purpose is a SEPARATE closed set from `BOUNDARY_TYPES`: the public
+ * `boundary close` CLI can never select an Evidence purpose or destination
+ * (.agents/contracts/brain/commit-boundary.md; the destination is derived by
+ * the Evidence layer from the unit identity). Only the Evidence publish
+ * transaction (a later Task) drives Git writes through this purpose, reusing
+ * the existing dirty-gate / index / scope / commit / post-commit engine —
+ * no second Git commit implementation is added here.
+ */
+export const EVIDENCE_PURPOSES = ['evidence-publish'] as const;
+export type EvidencePurpose = (typeof EVIDENCE_PURPOSES)[number];
+
+/**
+ * Pre-Git validation of a controlled Evidence purpose write: the purpose must
+ * be closed, and every exact path must be canonical, root-bound, non-protected
+ * and duplicate-free. Fails closed typed before any Git access.
+ */
+export function assertEvidencePurposeScope(root: string, purpose: EvidencePurpose, exactPaths: readonly string[]): string[] {
+  if (!(EVIDENCE_PURPOSES as readonly string[]).includes(purpose)) {
+    fail('BOUNDARY.REQUEST_INVALID', `purpose must be one of ${EVIDENCE_PURPOSES.join('|')}, received "${String(purpose)}"`);
+  }
+  if (!Array.isArray(exactPaths) || exactPaths.length === 0) {
+    fail('BOUNDARY.REQUEST_INVALID', 'evidence purpose requires a non-empty exact path set');
+  }
+  const resolved = exactPaths.map((value, index) => relativePath(root, value, `evidence path[${index}]`));
+  if (new Set(resolved).size !== resolved.length) {
+    fail('BOUNDARY.REQUEST_INVALID', 'evidence paths must be duplicate-free');
+  }
+  // Read-only archive protection (PO-S32-D-03): the ordinary Evidence purpose
+  // writer can never target the controlled archive root.
+  const archiveHit = resolved.find((value) => value === ARCHIVE_ROOT || value.startsWith(`${ARCHIVE_ROOT}/`));
+  if (archiveHit !== undefined) {
+    fail(
+      'BOUNDARY.SCOPE_VIOLATION',
+      `the controlled Evidence writer cannot write the read-only archive root ${ARCHIVE_ROOT}: ${archiveHit}`,
+    );
+  }
+  return resolved.sort();
+}
+
+/**
+ * Git dirty-gate for a controlled Evidence purpose: resolve the canonical Git
+ * root, require an initially empty index, and require every actual
+ * dirty/untracked path to stay inside the exact Evidence paths. Fails closed
+ * typed (BOUNDARY.*) leaving HEAD, the index and the worktree unchanged.
+ */
+export function assertEvidencePurposeClean(root: string, purpose: EvidencePurpose, exactPaths: readonly string[]): void {
+  const gitRoot = (() => {
+    try {
+      return resolveGitRoot(root);
+    } catch (error) {
+      fail('BOUNDARY.GIT_UNAVAILABLE', `canonical Git project root is unavailable: ${errorText(error)}`);
+    }
+  })();
+  const resolved = assertEvidencePurposeScope(gitRoot, purpose, exactPaths);
+  const before = parseStatus(runGit(gitRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], 'BOUNDARY.GIT_UNAVAILABLE'));
+  if (hasStagedIndex(before)) {
+    fail('BOUNDARY.INDEX_NOT_EMPTY', 'evidence purpose requires an initially empty Git index');
+  }
+  const actual = statusPaths(before).map((value, index) => relativePath(gitRoot, value, `Git changed path[${index}]`));
+  const outside = actual.filter((value) => !resolved.some((base) => pathWithin(value, base)));
+  if (outside.length > 0) {
+    fail(
+      'BOUNDARY.SCOPE_VIOLATION',
+      `evidence purpose scope violation: dirty/untracked path(s) outside the exact evidence paths: ${outside.join(', ')}`,
+    );
+  }
+}
+/**
+ * Controlled-purpose commit/post-commit entry for Flow Evidence
+ * (PO-S11-A-11a): the ONLY Git mutator the Evidence layer may drive.
+ *
+ * Reuses the existing dirty-gate / index / scope engine
+ * (`assertEvidencePurposeScope` + `assertEvidencePurposeClean`) and the
+ * existing commit / post-commit machinery with `BOUNDARY.*` typed codes, so
+ * the Evidence layer never carries a second `git add` / `git commit`
+ * implementation. Public `boundary close` (`BOUNDARY_TYPES`) can never select
+ * an Evidence purpose (disjoint closed sets). The caller prepares the exact
+ * root-bound path content; this entry stages the exact path set, commits, and
+ * post-commit re-reads HEAD + the changed set.
+ */
+export interface EvidencePurposeCommitRequest {
+  readonly purpose: EvidencePurpose;
+  readonly exact_paths: readonly string[];
+  readonly expected_head: string;
+  readonly commit_message: string;
+}
+
+export interface EvidencePurposeCommitResult {
+  readonly pre_commit_head: string;
+  readonly commit_sha: string;
+  readonly changed_files: readonly string[];
+  /** Engine-derived publication provenance (S11-B-T07 / PO-S11-B-18): derived by the entry from its own engine facts — the caller never chooses it. */
+  readonly publication_provenance: EnginePublicationProvenance;
+}
+
+export function commitEvidencePurpose(root: string, request: EvidencePurposeCommitRequest): EvidencePurposeCommitResult {
+  if (!(EVIDENCE_PURPOSES as readonly string[]).includes(request.purpose)) {
+    fail('BOUNDARY.REQUEST_INVALID', `purpose must be one of ${EVIDENCE_PURPOSES.join('|')}, received "${String(request.purpose)}"`);
+  }
+  if (typeof request !== 'object' || request === null || !Array.isArray(request.exact_paths) || request.exact_paths.length === 0) {
+    fail('BOUNDARY.REQUEST_INVALID', 'evidence purpose commit requires a non-empty exact path set');
+  }
+  if (typeof request.commit_message !== 'string' || request.commit_message.length === 0 || CONTROL_CHARS_RE.test(request.commit_message)) {
+    fail('BOUNDARY.REQUEST_INVALID', 'evidence purpose commit requires a non-empty commit message');
+  }
+  const gitRoot = (() => {
+    try {
+      return resolveGitRoot(root);
+    } catch (error) {
+      fail('BOUNDARY.GIT_UNAVAILABLE', `canonical Git project root is unavailable: ${errorText(error)}`);
+    }
+  })();
+  const preCommitHead = readGitHead(gitRoot);
+  if (request.expected_head !== preCommitHead) {
+    fail('BOUNDARY.HEAD_MISMATCH', `expected HEAD ${JSON.stringify(request.expected_head)} does not match current HEAD ${JSON.stringify(preCommitHead)}`);
+  }
+  // Reuse the existing dirty-gate / index / scope engine (index empty; every
+  // dirty/untracked path inside the exact Evidence paths), then the staged
+  // exact-path set must equal the request set.
+  assertEvidencePurposeClean(gitRoot, request.purpose, request.exact_paths);
+  const resolved = assertEvidencePurposeScope(gitRoot, request.purpose, request.exact_paths);
+  // Shared mechanical engine (PO-S11-A-11a / F4): stage the EXACT paths and
+  // run the SAME post-stage drift guard + staged-set barrier as the public
+  // `closeGitBoundary` — one engine, one staged-set barrier, `BOUNDARY.*`
+  // typed codes. A concurrently injected index entry fails
+  // BOUNDARY.SCOPE_VIOLATION BEFORE the commit; HEAD/index stay unchanged.
+  stageExactSetAndCommit(gitRoot, resolved, request.commit_message);
+  const commitSha = readGitHead(gitRoot);
+  // POST-COMMIT re-read: the committed changed set must equal the exact paths.
+  const committed = readCommittedPaths(gitRoot, commitSha);
+  if (committed.length !== resolved.length || committed.some((value, index) => value !== resolved[index])) {
+    fail('BOUNDARY.POST_COMMIT_INVALID', `committed changed set drifted from the exact evidence paths (expected=${resolved.join(',')} actual=${committed.join(',')})`);
+  }
+  // EMIT the engine-derived publication provenance (S11-B-T07 / PO-S11-B-18):
+  // purpose + pinned pre-commit head + commit sha + exact committed changed
+  // set — ALL fields come from this entry's own engine facts; the caller never
+  // chooses them (the request carries no provenance field). Reuses the same
+  // shared commit/post-commit engine; public `boundary close` semantics
+  // unchanged.
+  const publicationProvenance = deriveEnginePublicationProvenance({
+    purpose: request.purpose,
+    pre_commit_head: preCommitHead,
+    commit_sha: commitSha,
+    changed_files: committed,
+  });
+  return { pre_commit_head: preCommitHead, commit_sha: commitSha, changed_files: committed, publication_provenance: publicationProvenance };
 }

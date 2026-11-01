@@ -68,7 +68,7 @@ Optional:
    When grilling engages, you MUST read `references/grilling-protocol.md` and follow it exactly.
 
 ### Brownfield seam grounding
-当 Architecture 即将 `confirmed` 一个会约束现有系统的 public/cross-module seam 时，先对该 seam 做 bounded grounding：只读取相关 existing public interface、durable fact model、state representation、producer/consumer 与 persistence boundary。该 grounding 不是 repo-wide scan，也不替 Architecture 设计 helper/signature；若现实不可证实，保留为 `open` 并进入技术澄清，不把实现选择固化为 Authority。
+当 Architecture 即将 `confirmed` 一个会约束现有系统的 public/cross-module seam 时，先对该 seam 做 bounded grounding：只读取相关 existing public interface、durable fact model、state representation、producer/consumer 与 persistence boundary。该 grounding 不是 repo-wide scan，也不替 Architecture 设计 helper/signature；基于有界本地事实作反事实判断：若关键假设为假，是否实质改变接口、信任边界、数据流或 owner？若会改变且证据不足，维持 `open` 并向 Brain 返回包含待验证事实与受影响决策的 `TECHNICAL_UNKNOWN`，吸收 Researcher/Prototype 结果后继续原 Propose；技术路径已证成、仅剩实现时正常交给下游，不把实现选择固化为 Authority。
 
 3. **Architecture Brief**
    - Create `tech-spec/architecture.md`.

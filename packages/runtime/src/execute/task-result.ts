@@ -3,7 +3,7 @@
  * (S03-B-T01).
  *
  * Pure validation of the Worker Task Result envelope (worker-template Result
- * envelope schema + tech-spec/contracts.md §4.3, E2E-19). The seam is a
+ * envelope schema + .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier, E2E-19). The seam is a
  * closed function: it never reads MES facts and never writes the store — the
  * durable write boundary for accepted results stays `MesSnapshotStore.write`
  * (owned by S03-A-T01) and the read-side acceptance mapping is
@@ -15,6 +15,14 @@
  * keys, transport / session metadata (Link message id, pane/session,
  * sent/idle/done), next-action / route / reasoning fields — fails closed
  * (STATIC-08 / FR-014).
+ * NORMAL `resultRef` is an OPTIONAL claimant, never a pre-constructed durable
+ * identity: the binding-critical `result_ref` is derived by the MES materializer from
+ * the semantic replay tuple (runtime.md mes-binding-critical-identity /
+ * mes-operational-transaction-boundary), so the first legal NORMAL submission OMITS it
+ * — the caller neither fabricates nor predicts the canonical ref. When present it is
+ * still format-checked as a canonical root-relative ref and still enters the submitted
+ * digest (a divergent value can never smuggle a different payload under the same replay
+ * identity); MES_MAINTENANCE forbids it (Git-bound Link evidence only).
  *
  * Failures raise `TaskResultValidationError` carrying a closed §7 outcome:
  *   - `RESULT_INVALID` — unknown keys, control characters, invalid closed
@@ -40,14 +48,16 @@
  */
 import * as crypto from 'node:crypto';
 import { CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
-import { canonicalStringify } from '../cli/proofloop-common';
+import { canonicalStringify } from '../canonical';
 import { MES_SLICE_ID_RE, MES_TASK_ID_RE } from '../mes/types';
 import type { MesGitBasis } from '../mes/types';
 import {
   isCanonicalRootRelativeRef,
   isCanonicalAuthorityRef,
 } from '../mes/binding';
+import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { MAINTENANCE_LANE_PLAN_REF, MAINTENANCE_LANE_STAGE } from '../mes/maintenance-seam';
+import { isNonEmptyString } from '../mes/semantic-event-common';
 
 /** Closed Worker Task Result execution modes (worker-template). */
 export const TASK_RESULT_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
@@ -71,6 +81,30 @@ export const TASK_RESULT_OUTCOMES = [
   'failed',
 ] as const;
 export type TaskResultOutcome = (typeof TASK_RESULT_OUTCOMES)[number];
+
+/**
+ * Canonical closed Worker Task Result field-name set (worker-template Result
+ * envelope schema). This validator is the single schema source: it consumes
+ * this exact list as its closed field set, and the envelope family re-exports
+ * it (S15-J-T01 / PO-S15-J-01) — no second hand-maintained field list.
+ */
+export const WORKER_RESULT_FIELDS: readonly string[] = [
+  'executionMode',
+  'stageId',
+  'sliceId',
+  'taskId',
+  'outcome',
+  'resultRef',
+  'changedFiles',
+  'verificationRuns',
+  'summary',
+  'planRef',
+  'authorityRefs',
+  'gitBasis',
+  'actionToken',
+  'resultId',
+  'maintenanceBinding',
+];
 
 /** Closed sub-shapes: a per-task result, or a taskless slice-ready/repair result. */
 export type TaskResultSubShape = 'task' | 'taskless';
@@ -99,7 +133,7 @@ export interface TaskResultFieldError {
   readonly message: string;
 }
 
-/** Fail-closed typed error (contracts.md §7: RESULT_INVALID / RESULT_BINDING_MISMATCH). */
+/** Fail-closed typed error (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules: RESULT_INVALID / RESULT_BINDING_MISMATCH). */
 export class TaskResultValidationError extends Error {
   public readonly outcome: TaskResultValidationCode;
   public readonly fieldErrors: readonly TaskResultFieldError[];
@@ -161,10 +195,6 @@ export interface ValidatedWorkerTaskResult {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
 }
 
 /** C0 control / DEL / line/paragraph separator guard (same rule as MES facts). */
@@ -306,23 +336,7 @@ export function validateWorkerTaskResult(
 
   // 1) Closed field set — unknown keys (incl. transport/session metadata,
   //    next-action / route / reasoning fields) fail closed.
-  const KNOWN_FIELDS = new Set([
-    'executionMode',
-    'stageId',
-    'sliceId',
-    'taskId',
-    'outcome',
-    'resultRef',
-    'changedFiles',
-    'verificationRuns',
-    'summary',
-    'planRef',
-    'authorityRefs',
-    'gitBasis',
-    'actionToken',
-    'resultId',
-    'maintenanceBinding',
-  ]);
+  const KNOWN_FIELDS = new Set(WORKER_RESULT_FIELDS);
   for (const key of Object.keys(record)) {
     if (!KNOWN_FIELDS.has(key)) {
       pushError(
@@ -419,7 +433,7 @@ export function validateWorkerTaskResult(
 
   // 4) Opaque lane / replay keys: non-empty, no control characters. The token
   //    is never derived from Link message id / Agent Name / pane / session —
-  //    it is opaque input only (contracts §4.3).
+  //    it is opaque input only (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier).
   const expectOpaque = (
     value: unknown,
     path: string,
@@ -473,19 +487,24 @@ export function validateWorkerTaskResult(
       pushError(errors, 'result.planRef', `MES_MAINTENANCE planRef must EXACTLY equal the recovery candidate ${MAINTENANCE_LANE_PLAN_REF} (stale candidate / accepted Plan substitution fails closed)`);
     }
   }
+  // 5b) NORMAL resultRef is an OPTIONAL claimant: the durable result_ref is
+  //     materializer-derived (runtime.md mes-binding-critical-identity), so
+  //     the first legal NORMAL submission omits it; when present it must be
+  //     a canonical root-relative ref and enters the submitted digest.
   const resultRef =
     record.resultRef === undefined
       ? undefined
       : expectRootRelative(record.resultRef, 'result.resultRef', 'resultRef');
 
-  // 6) resultRef mode rule: NORMAL requires it, MES_MAINTENANCE forbids it.
-  if (executionMode === 'NORMAL' && resultRef === undefined) {
-    pushError(
-      errors,
-      'result.resultRef',
-      'NORMAL Task Result requires a root-relative MES resultRef',
-    );
-  }
+  // 6) resultRef mode rule: OPTIONAL for NORMAL, FORBIDDEN for
+  //    MES_MAINTENANCE. The durable `result_ref` is a binding-critical
+  //    identity derived by the MES materializer from the semantic replay
+  //    tuple — a NORMAL first submission has no durable result yet and MUST
+  //    omit it (the caller never pre-constructs or predicts the canonical
+  //    identity). When present it is still format-checked (§5) and still
+  //    enters the submitted digest, so a foreign/divergent ref cannot smuggle
+  //    a different payload under the same replay identity (the fail-closed
+  //    same-id-different-payload rule keeps holding).
   if (executionMode === 'MES_MAINTENANCE' && record.resultRef !== undefined) {
     pushError(
       errors,
@@ -621,11 +640,7 @@ export function validateWorkerTaskResult(
       );
     }
     const worktree = basis.worktree;
-    if (
-      !isNonEmptyString(worktree) ||
-      hasControlCharacter(worktree) ||
-      !isCanonicalRootRelativeRef(worktree)
-    ) {
+    if (!isCanonicalWorktreeIdentity(worktree)) {
       pushError(
         bindingErrors,
         'result.gitBasis.worktree',
