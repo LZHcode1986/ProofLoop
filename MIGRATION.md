@@ -15,7 +15,7 @@
 | `.pi/extensions/proofloop-mode.ts`、`.pi/extensions/proofloop-flow-control.ts` | Pi Brain host entry（thin host）：`proofloop-mode.ts` 只保留 mode 切换、持久化与同一 canonical workflow pointer（`.agents/contracts/brain/automation/workflow.md`）；`proofloop-flow-control.ts` 是 Host 侧收信/信封校验/门禁扩展（`envelope validate` 与结果信封的 same-source 校验在此） |
 | `scripts/`（7 个框架工具） | 框架流程直接调用的机械工具：`verification-artifact.mjs`（回归面工件的生成与 `--verify` 校验）、`stage-review-publish.mjs`（Stage Review PASS 单元的唯一发布入口）、`stage-archive.mjs`（Stage 归档）、`read-planning-binding.mjs`（只读规划绑定三元组）、`derive-request.mjs`（从既有闭集派生请求）、`static-active-surface.mjs`（静态活跃面扫描）、`executed-files-reporter.mjs`（执行文件报告）。**除这 7 个外的脚本属设计仓库测试工具，不复制** |
 | `.proofloop/runtime.lock` | 框架运行时锁；直接复制即可（内容见第三步「runtime.lock 初始化」） |
-| `.github/workflows/ci.yml` | 可选：CI（`npm ci` → `npm run build` → CLI smoke）；离线环境可跳过 |
+| `.github/` | **不要复制**：CI 只属于框架仓库（Windows 侧上传 GitHub 时使用），业务仓库不使用、也不带这套 workflow |
 | `.gitattributes`、`.gitignore`、`README.md`、`AGENTS.md`、`opencode.json` | 工程骨架与项目规则：`README.md` 说明框架用法，`AGENTS.md` 是流程纪律与职责边界，`opencode.json` 是 harness 配置（按需；`tui.json` 保持停用，不得恢复旧 plugin dispatch） |
 
 ## 第二步：创建自己的权威文档（从零创建，不复制）
@@ -95,6 +95,8 @@ node packages/runtime/dist/cli/proofloop.js status --json            # 只读 ME
   Contract 和 Template 语义。
 - 流程入口：`ai-structured-prd`（Propose）→ `prd-to-ai-architecture`（Authority）→
   `planner`（Planning）→ `worker`（Execute，CV 由 `code-verifier` 承担）→ `stage-reviewer`（Review）。
+- **不复制 `.github/`**：CI（`npm ci` → `npm run build` → CLI smoke）只服务**框架仓库**的 GitHub 上传流程；
+  业务仓库不带这套 workflow（`MIGRATION` 第一步的复制表也标注了「不要复制」）。
 
 ## Historical / legacy（单一简短说明，不作为可执行路径）
 
