@@ -36,14 +36,17 @@
  *     record whose arguments the Host dropped (only `argumentsBytes` remains)
  *     is named in the refusal, never silently assumed sent or unsent.
  *   - §3.5 Host workspace-idle self-check reminder (U50 / ADR-088): when Herdr
- *     reports THIS workspace as idle, wake Brain ONCE with a custom message that
- *     asks it to self-check `stop` (workflow §7) and the user's own `finish`.
- *     Not a Gate: no MES fact, no Evidence, no write precondition, no work-item
- *     judgement, no second workflow controller and no polling. The trigger is
- *     Herdr's own workspace `agent_status` (socket `pane.agent_status_changed`
- *     pushes + a live snapshot read-back); the dedupe state is this process's
- *     memory plus ONE session entry per delivered reminder. A worker pane in the
- *     same workspace is dormant (its own `proofloop:brain_mode` entry decides).
+ *     reports THIS workspace as idle or `done`, wake Brain ONCE with a custom
+ *     message that asks it to self-check `stop` (workflow §7) and the user's own
+ *     `finish`. Not a Gate: no MES fact, no Evidence, no write precondition, no
+ *     work-item judgement, no second workflow controller and no polling. The
+ *     trigger is Herdr's own workspace `agent_status` (socket
+ *     `pane.agent_status_changed` pushes + a live snapshot read-back); the dedupe
+ *     state is this process's memory plus ONE session entry per delivered
+ *     reminder. Only another pane still `working` / `blocked` ends the episode as
+ *     busy (Herdr's `done` and `unknown` panes are not work in progress). A worker
+ *     pane in the same workspace is dormant (its own `proofloop:brain_mode` entry
+ *     decides).
  *
  * Scope discipline: it writes no MES fact, no Evidence and no business state; its
  * only file write is the §3.5 diagnostic scratch log under the project root's
@@ -51,6 +54,7 @@
  * Herdr-environment read; it adds no
  * Link tool, no capability, no error code and no envelope field.
  */
+import { Worker } from "node:worker_threads";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
@@ -126,12 +130,129 @@ const SOURCE_INTAKE_SESSION_MODULE = path.join(DIST_ROOT, 'evidence', 'source-in
 
 // (user rule 2026-12-07) The workspace-idle reminder's FLOW judge: the SAME
 // `runStatusDomain` observer the `status` CLI prints, from the ONE Runtime build
-// already imported above (`WORK_ITEM_QUERY_MODULE`). No second MES read exists.
+// above (`WORK_ITEM_QUERY_MODULE`). No second MES read exists. It runs on a
+// WORKER THREAD: the read is synchronous and spawns one `git` per cycle/Stage
+// closure read (≈500 spawns, ~2 s on a mature project), so calling it on the
+// Host's own loop froze the TUI for the length of the read.
 export function isFlowIdleObservation(result: Record<string, unknown> | undefined): boolean {
   if (!isRecord(result)) return false;
   if (result.observation === 'idle') return true;
   const terminal = result.project_terminal;
   return isRecord(terminal) && terminal.project_ready === true;
+}
+
+/** The outcome of the ONE flow-idle read: the suppression judge's input. */
+export interface FlowIdleObservation {
+  readonly idle: boolean;
+  /**
+   * The TECHNICAL failure that kept the reminder (a missing build, an entry that
+   * throws, a timeout, an unreadable answer). Absent means the read answered —
+   * including a typed refusal, which is a legal "not observed idle", never a
+   * technical failure.
+   */
+  readonly reason?: string;
+}
+
+/**
+ * The flow-idle read's ONE injection point. The locator's failure legs drive it
+ * (a throw / an absent answer); every other caller leaves it absent and gets the
+ * real off-thread `status` read below.
+ */
+export interface FlowIdleReadSeams {
+  readonly observe?: (root: string) => Promise<FlowIdleObservation>;
+}
+
+/** A bounded read: an observation that never answers is not a reason to hang. */
+const FLOW_IDLE_READ_TIMEOUT_MS = 30_000;
+
+/**
+ * The read body, run on a WORKER thread: the same build's `runStatusDomain` (the
+ * entry the `status` CLI prints), required and called there. It is synchronous by
+ * nature — which is exactly why it may not run on the Host's own event loop.
+ */
+const FLOW_IDLE_WORKER_SOURCE = [
+  "const { parentPort, workerData } = require('node:worker_threads');",
+  '(async () => {',
+  '  try {',
+  '    const entry = require(workerData.cliPath);',
+  '    const envelope = entry.runStatusDomain(workerData.root, { detail: false, jsonOutput: true });',
+  "    parentPort.postMessage({ kind: 'answered', envelope });",
+  '  } catch (error) {',
+  "    parentPort.postMessage({ kind: 'failed', reason: String((error && error.message) || error) });",
+  '  }',
+  '})();',
+].join('\n');
+
+/**
+ * The REAL flow-idle read: the SAME build's `status` observation, on a WORKER
+ * thread.
+ *
+ * Why a thread: `runStatusDomain` re-derives the whole cycle closure with one
+ * `git` spawn per Stage/Evidence read (≈500 spawns, ~2 s on a mature project). On
+ * the Host's loop it froze the TUI before every reminder; the worker keeps that
+ * work off the loop, and the mechanism still starts no process and polls nothing
+ * — the read is made only for a push-driven reminder candidate.
+ *
+ * The answer is the same envelope the CLI prints, judged by the same
+ * `isFlowIdleObservation`: no second MES read exists. Every technical failure
+ * resolves `idle: false` (the reminder keeps its previous behaviour) with the
+ * reason kept for the project scratch log.
+ */
+export function observeFlowIdleOffThread(
+  root: string,
+  options: { readonly cliPath?: string; readonly timeoutMs?: number } = {},
+): Promise<FlowIdleObservation> {
+  const cliPath = options.cliPath ?? WORK_ITEM_QUERY_MODULE;
+  const timeoutMs = options.timeoutMs ?? FLOW_IDLE_READ_TIMEOUT_MS;
+  return new Promise((resolve) => {
+    let settled = false;
+    let worker: Worker;
+    try {
+      worker = new Worker(FLOW_IDLE_WORKER_SOURCE, { eval: true, workerData: { cliPath, root } });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      resolve({ idle: false, reason: `the status observation could not start: ${reason}` });
+      return;
+    }
+    const finish = (observation: FlowIdleObservation): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void worker.terminate();
+      resolve(observation);
+    };
+    const timer = setTimeout(
+      () => finish({ idle: false, reason: `the status observation did not answer within ${timeoutMs}ms` }),
+      timeoutMs,
+    );
+    // A Host observation never keeps the Pi process alive on its own.
+    (timer as { unref?: () => void }).unref?.();
+    worker.unref();
+    worker.once('message', (message: unknown) => {
+      if (!isRecord(message)) {
+        finish({ idle: false, reason: 'the status observation answered in an unreadable shape' });
+        return;
+      }
+      if (message.kind === 'failed') {
+        finish({ idle: false, reason: `the status observation threw: ${String(message.reason)}` });
+        return;
+      }
+      const envelope = isRecord(message.envelope) ? message.envelope : undefined;
+      // A typed refusal is the read working: the flow is simply not observed
+      // idle, so the reminder keeps its eligibility without a failure line.
+      if (envelope?.ok !== true) {
+        finish({ idle: false });
+        return;
+      }
+      finish({ idle: isFlowIdleObservation(isRecord(envelope.result) ? envelope.result : undefined) });
+    });
+    worker.once('error', (error: Error) => {
+      finish({ idle: false, reason: `the status observation could not start: ${error.message}` });
+    });
+    worker.once('exit', (code: number) => {
+      finish({ idle: false, reason: `the status observation stopped without an answer (exit ${code})` });
+    });
+  });
 }
 export interface SendBoundarySeams {
   readonly isEnvelopeKind: (value: unknown) => boolean;
@@ -1460,6 +1581,15 @@ export function herdrEnvironment(env: NodeJS.ProcessEnv = process.env): HerdrEnv
   return { socketPath, workspaceId, ...(isNonEmptyString(paneId) ? { paneId } : {}) };
 }
 
+/**
+ * The Herdr pane statuses that mean "this pane is still doing work" — the closed
+ * set's `working` / `blocked` members. Herdr's `done` is a finished turn the user
+ * has not seen yet, and `unknown` is Herdr unable to classify the pane (a bare
+ * shell pane included); neither is work in progress, so neither may stand in for
+ * "another agent is busy".
+ */
+const HERDR_WORKING_PANE_STATUSES: ReadonlySet<HerdrAgentStatus> = new Set<HerdrAgentStatus>(['working', 'blocked']);
+
 /** ONE live reading of the target workspace, taken from Herdr's own snapshot. */
 export interface WorkspaceLiveStatus {
   readonly workspaceId: string;
@@ -1469,6 +1599,13 @@ export interface WorkspaceLiveStatus {
   readonly paneIds: readonly string[];
   /** Panes of this workspace whose own `agent_status` is not `idle`. */
   readonly busyPaneIds: readonly string[];
+  /**
+   * Panes of this workspace still doing work (`working` / `blocked`, the closed
+   * set's own members). A resting workspace is only suppressed by THESE — an
+   * unseen `done` worker or a bare shell pane must not silence Brain's reminder
+   * for good.
+   */
+  readonly workingPaneIds: readonly string[];
 }
 
 /**
@@ -1487,16 +1624,19 @@ export function workspaceLiveStatusFrom(snapshot: unknown, workspaceId: string):
   if (status === undefined) return undefined;
   const paneIds: string[] = [];
   const busyPaneIds: string[] = [];
+  const workingPaneIds: string[] = [];
   if (Array.isArray(snapshot.panes)) {
     for (const pane of snapshot.panes) {
       if (!isRecord(pane) || pane.workspace_id !== workspaceId) continue;
       const paneId = pane.pane_id;
       if (!isNonEmptyString(paneId)) continue;
       paneIds.push(paneId);
-      if (herdrAgentStatusOf(pane.agent_status) !== 'idle') busyPaneIds.push(paneId);
+      const paneStatus = herdrAgentStatusOf(pane.agent_status);
+      if (paneStatus !== 'idle') busyPaneIds.push(paneId);
+      if (paneStatus !== undefined && HERDR_WORKING_PANE_STATUSES.has(paneStatus)) workingPaneIds.push(paneId);
     }
   }
-  return { workspaceId, status, paneIds, busyPaneIds };
+  return { workspaceId, status, paneIds, busyPaneIds, workingPaneIds };
 }
 
 /**
@@ -1538,11 +1678,25 @@ export function workspaceIdleOutcome(
   if (live.status === 'unknown') {
     return idleSilent(episode, 'Herdr reports an unclassifiable workspace status — fail open to silence');
   }
-  if (live.status === 'idle') {
+  const otherPaneBusy = live.busyPaneIds.some((paneId) => brainPaneId === undefined || paneId !== brainPaneId);
+  const otherPaneWorking = live.workingPaneIds.some((paneId) => brainPaneId === undefined || paneId !== brainPaneId);
+  // (Herdr semantics) `done` = this turn finished but the user has not seen it yet;
+  // it turns `idle` only after an explicit focus. So `done` and `idle` are the SAME
+  // resting point: both are reminder-eligible under the same one-per-episode bound.
+  // The bound's other half is narrower than `busyPaneIds`: only a pane still DOING
+  // work (`working` / `blocked`) ends the episode, because a `done` worker (unseen
+  // completion) or an `unknown` shell pane would otherwise suppress the reminder
+  // for the rest of the workspace's time in this resting point.
+  if (live.status === 'idle' || live.status === 'done') {
+    if (otherPaneWorking) {
+      return idleSilent(
+        { phase: 'busy' },
+        `the workspace reports ${live.status} — another agent is still working, so this idle episode ended`,
+      );
+    }
     if (episode.phase === 'spent') return idleSilent(episode, 'this idle episode already got its one reminder');
     return { kind: 'remind', episode: { phase: 'spent' } };
   }
-  const otherPaneBusy = live.busyPaneIds.some((paneId) => brainPaneId === undefined || paneId !== brainPaneId);
   if (!otherPaneBusy) {
     // Only this Brain pane is busy: its own turn never opens a new episode.
     return idleSilent(episode, `the workspace is not idle (${live.status}) but only this Brain pane is busy`);
@@ -1977,7 +2131,7 @@ export function createWorkspaceIdleObserver(
 // §5 The ONE Host registration.
 // ---------------------------------------------------------------------------
 
-export default function registerFlowControl(pi: ExtensionAPI): void {
+export default function registerFlowControl(pi: ExtensionAPI, flowIdleSeams?: FlowIdleReadSeams): void {
   let sendSeamsPromise: Promise<SendBoundarySeams | undefined> | undefined;
   const sendSeams = (): Promise<SendBoundarySeams | undefined> => {
     sendSeamsPromise ??= resolveSendBoundarySeams();
@@ -2180,21 +2334,19 @@ export default function registerFlowControl(pi: ExtensionAPI): void {
         pi.sendMessage({ customType: WORKSPACE_IDLE_ENTRY_TYPE, content, display: false }, { triggerTurn: true }),
       recordEpisode: (data) => pi.appendEntry(WORKSPACE_IDLE_ENTRY_TYPE, data),
       // (user rule 2026-12-07) The FLOW judge is the EXISTING status observer from
-      // the SAME Runtime build — never a second reading of MES. A build without it
-      // leaves `flowIdle` absent, and the reminder keeps its previous behaviour.
+      // the SAME Runtime build — never a second reading of MES — run OFF the Host's
+      // event loop so its synchronous, git-heavy read never blocks the TUI. A build
+      // without the entry (or any technical failure) keeps the reminder.
       flowIdle: async () => {
-        const status = await importRuntimeModule(WORK_ITEM_QUERY_MODULE);
-        const run = status?.runStatusDomain;
-        if (typeof run !== 'function') return false;
-        const envelope = (run as (
-          root: string,
-          options: { detail: boolean; jsonOutput: boolean },
-        ) => { ok?: boolean; result?: Record<string, unknown> })(ctx.cwd, {
-          detail: false,
-          jsonOutput: true,
-        });
-        if (envelope?.ok !== true) return false;
-        return isFlowIdleObservation(envelope.result);
+        const observe = flowIdleSeams?.observe ?? ((root: string) => observeFlowIdleOffThread(root));
+        const observation = await observe(ctx.cwd);
+        if (observation.reason !== undefined) {
+          appendWorkspaceIdleLog(
+            ctx.cwd,
+            `proofloop workspace idle reminder suppression read failed (reminder kept): ${observation.reason}`,
+          );
+        }
+        return observation.idle;
       },
       log: (message) => appendWorkspaceIdleLog(ctx.cwd, message),
     });
