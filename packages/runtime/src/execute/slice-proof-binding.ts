@@ -23,10 +23,11 @@
  *     default_required_skills(顺序), map_entry_facts } — slices/tasks are
  *     EXPLICITLY excluded so slice/task edits never flip the stage digest.
  *   map_entry_facts resolves the current Map row through the existing Map seam
- *   (`resolveStageMapEntry`) and normalizes
- *   { stage_id, depends_on, goal(原文), entry_criteria(原文),
- *     authority_refs (canonical-only, row order) } — Map row edits flip the
- *   stage digest (FR-013 Case 3); missing/duplicate/invalid rows fail closed
+ *   (`resolveStageMapEntry`) and normalizes its closed 7-field row
+ *   { stage_id, outcome, boundary_rationale, depends_on, entry_criteria,
+ *     exit_outcome, seam_downstream } — any Map row edit flips the stage digest
+ *   (FR-013 Case 3); the `exit_outcome` cell is the row's canonical-ref cell
+ *   (canonical-only, row order); missing/duplicate/invalid rows fail closed
  *   with PLAN_GAP semantics.
  *
  * Deterministic ref mapping (adapter-owned, no vague passthrough):
@@ -42,13 +43,21 @@
  *     tech-spec files are admitted as Authority paths; supported kinds are
  *     acceptance/seam/oracle/risk plus stage-level goal. Authority task and
  *     proof_spec have no projection bucket here and fail closed.
- *     Filter = canonical no-whitespace refs only; sort within class ascending,
- *     dedup; .agents bare refs / PO test identifiers / plan-internal non-derived
- *     refs / bare or non-canonical refs are excluded. Goal-kind refs are
+ *     CONSUMED SET (H-7 / ADR-091): only ENTITY-FORM canonical Authority refs
+ *     (`<Authority-file>#/entities/<id>`) are resolved, classed, indexed and
+ *     listed in the stage authority set. A section anchor is a legal general
+ *     canonical ref but not an entity ref, so it is excluded from that set (and
+ *     from `tasks[].refs`) while it REMAINS a member of the frozen digest lists
+ *     (`slice_level_digest.authority_refs`, `task_proof_digest.verification_refs`
+ *     / `code_anchors`) through `isCitableCanonicalRef`; `.agents` bare refs / PO
+ *     test identifiers / plan-internal non-derived refs / bare or non-canonical
+ *     refs stay excluded
+ *     from both faces. Sort within class ascending, dedup. Goal-kind refs are
  *     indexed and tracked in the stage authority set but own no Slice: their
  *     change fails closed to Stage-wide (never guessed task-local). Missing /
  *     mismatched / unsupported resolved descriptors fail closed with
- *     REPLAN.IMPACT_INPUT_INVALID.
+ *     REPLAN.IMPACT_INPUT_INVALID (entity-form refs only — never a section
+ *     anchor).
  *
  * Closed execution binding (sealed in this adapter): every projected snapshot
  * REQUIRED-fills `execution_binding` = { plan_ref, work_id, git_basis } and the
@@ -67,6 +76,26 @@
  * `carry_forward_provenance` — reuse preserves the producer ownership instead
  * of copying a completion fact onto the consumer Work.
  *
+ * Task obligation classification (S52 / E2E-38 U4): `TaskFacts.obligation_state`
+ * is part of the Task proof boundary, so the projected `task_proof_digest`
+ * compares it together with proof_obligation_ids /
+ * code_anchors / verification_refs. A cross-generation
+ * `EXISTING_SEAM` ⇄ `IMPLEMENTATION_MISSING` flip therefore moves that digest
+ * and reaches the discriminator outside the seam-first early return. The field
+ * stays OPTIONAL: the projection omits the key entirely for an absent value (an
+ * explicit `key: undefined` would canonicalize as `null` and move every existing
+ * digest literal), so an absent-vs-absent pair keeps the frozen digest
+ * literal (existing fixtures unchanged). A present value must be one of the
+ * closed set, else REPLAN.IMPACT_INPUT_INVALID; the rest of the digest formula
+ * and the coarser section/file digest granularity are untouched.
+ *
+ * semantic_scope removal (S97 H-2 / `tech-spec/contracts.md#/entities/slice-proof-projection-input-contract`):
+ * the dead U12 field is neither an input of this projection nor part of
+ * `task_contract_fields` / the Task proof-boundary digest, so a Plan pair that
+ * differs ONLY in that field's prose text projects an equal pair. The digest
+ * formula change is carried together with the affected fixture literals; no
+ * accepted durable fact or delivered Evidence is rewritten.
+ *
  * Pure seam: reads no MES, writes no store, runs no Git commands. Tests live in
  * packages/runtime/test/slice-proof-binding.test.ts (PO-S03-F-01 / F-02).
  */
@@ -78,6 +107,7 @@ import {
   type VNextReferenceIndex,
 } from '@proofloop/kernel';
 import { isCanonicalAuthorityRef, isCanonicalRootRelativeRef } from '../mes/binding';
+import type { PlanTaskObligationState } from './plan-task-graph';
 import {
   resolveStageMapEntry,
   StageMapResolutionError,
@@ -115,13 +145,20 @@ export interface TaskFacts {
   readonly task_id: string;
   readonly slice_id: string;
   readonly goal: string;
-  readonly semantic_scope: string;
   readonly dependencies: readonly string[];
   readonly required_skills: readonly string[];
   readonly proof_obligation_ids: readonly string[];
   readonly execution_scope: SliceProofExecutionScope;
   readonly code_anchors: readonly string[];
   readonly verification_refs: readonly string[];
+  /**
+   * Closed Task obligation classification as read from the accepted Plan
+   * (S52 / E2E-38 U4). OPTIONAL: absent means "not carried by this side" and
+   * the projected `task_proof_digest` then omits the key, so the frozen digest
+   * literal of existing callers is unchanged. A present value outside
+   * the closed set fails closed with REPLAN.IMPACT_INPUT_INVALID.
+   */
+  readonly obligation_state?: PlanTaskObligationState;
 }
 
 /** Accepted Thin-Plan slice block facts consumed by the projection. */
@@ -211,7 +248,7 @@ type CanonicalClass = 'acceptance' | 'goal' | 'risk' | 'seam' | 'oracle';
  * the plan ref). Everything else (bare paths, `.agents` file refs, PO ids,
  * plan-internal non-derived refs, non-canonical strings) is excluded.
  */
-function isCitableCanonicalRef(ref: string, planRef: string): boolean {
+export function isCitableCanonicalRef(ref: string, planRef: string): boolean {
   if (!isCanonicalAuthorityRef(ref)) return false;
   const hash = ref.indexOf('#');
   const section = ref.slice(hash + 1);
@@ -219,6 +256,32 @@ function isCitableCanonicalRef(ref: string, planRef: string): boolean {
   if (/^PO-S\d+/.test(section)) return false;
   if (ref.slice(0, hash) === planRef) return false; // plan-internal non-derived ref
   return true;
+}
+
+const ENTITY_ANCHOR_PREFIX = '/entities/';
+
+/**
+ * The CONSUMED SET of the full projection (`tech-spec/contracts.md#/entities/slice-proof-projection-input-contract`
+ * H-7 consumed-set closure, ADR-091): an entity-form canonical Authority ref
+ * `<Authority-file>#/entities/<id>`.
+ *
+ * A section anchor (`<Authority-file>#<section/heading>`) is a LEGAL general
+ * canonical ref and a legal Plan authoring / prose pointer, but it has no marker
+ * identity — it is NOT an entity ref. It therefore stays a member of the digest
+ * lists (`isCitableCanonicalRef`, frozen H-5 formulas) and is EXCLUDED here from
+ * the resolution index, the reference-binding buckets and the per-Task resolvable
+ * ref set. That exclusion is an explicit closed-set rule: never a fail-closed
+ * case, never a silent degradation, and never a section-level parse / heading
+ * digest / second resolution surface.
+ *
+ * The existing fail-closed rules of an entity-form ref (missing / duplicate
+ * marker, unsupported kind, unreadable file) are unchanged.
+ */
+export function isEntityFormAuthorityRef(ref: string, planRef: string): boolean {
+  if (!isCitableCanonicalRef(ref, planRef)) return false;
+  const section = ref.slice(ref.indexOf('#') + 1);
+  if (!section.startsWith(ENTITY_ANCHOR_PREFIX)) return false;
+  return section.length > ENTITY_ANCHOR_PREFIX.length;
 }
 
 /** Path is an Authority allowlist; only the resolved descriptor owns the kind. */
@@ -259,6 +322,15 @@ function canonicalOnly(values: readonly string[], planRef: string): string[] {
   return [...new Set(values.filter((v) => isCitableCanonicalRef(v, planRef)))];
 }
 
+/**
+ * The CONSUMED SET of one ref list: entity-form canonical Authority refs only.
+ * Used for every face that must RESOLVE a ref (reference index, reference-binding
+ * buckets, per-Task `refs`), never for the frozen digest lists.
+ */
+function entityFormOnly(values: readonly string[], planRef: string): string[] {
+  return [...new Set(values.filter((v) => isEntityFormAuthorityRef(v, planRef)))];
+}
+
 /** Row-order tokenization of an opaque Map authority-refs cell. */
 function mapCellCanonicalRefs(cell: string): string[] {
   return cell
@@ -276,7 +348,6 @@ function taskContractBlock(task: TaskFacts, planRef: string): Record<string, unk
   return {
     task_id: task.task_id,
     goal: task.goal,
-    semantic_scope: task.semantic_scope,
     dependencies: [...task.dependencies],
     required_skills: [...task.required_skills],
     proof_obligation_ids: [...task.proof_obligation_ids],
@@ -353,6 +424,31 @@ function assertNonEmptyString(value: unknown, name: string): void {
   }
 }
 
+/** Closed Task obligation classification set (.agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract §4.1.1). */
+const PLAN_TASK_OBLIGATION_STATES: readonly PlanTaskObligationState[] = [
+  'IMPLEMENTATION_MISSING',
+  'EXISTING_SEAM',
+];
+
+/**
+ * Close one Task's obligation classification for the proof digest (S52 /
+ * E2E-38 U4). Absent stays `undefined` and the projection then omits the digest
+ * key entirely, so an absent-vs-absent pair keeps the frozen digest literal. A present
+ * value must be in the closed set; anything else (JS callers, deserialized
+ * shapes) fails closed instead of being silently ignored.
+ */
+function taskObligationState(task: TaskFacts): PlanTaskObligationState | undefined {
+  const raw: unknown = task.obligation_state;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !(PLAN_TASK_OBLIGATION_STATES as readonly string[]).includes(raw)) {
+    throw new SliceProofBindingError(
+      'REPLAN.IMPACT_INPUT_INVALID',
+      `task ${JSON.stringify(task.task_id)} obligation_state ${JSON.stringify(raw)} is not the closed IMPLEMENTATION_MISSING | EXISTING_SEAM value`,
+    );
+  }
+  return raw as PlanTaskObligationState;
+}
+
 /**
  * Deterministically derive the closed snapshot descriptor for one accepted
  * Plan side. Never reads files / MES / Git: the caller supplies the plan
@@ -391,13 +487,22 @@ export function projectSliceProofSnapshot(
   }
 
   // --- stage_contract_fields (stage-global facts only; slices/tasks excluded) ---
+  // --- stage_contract_fields (stage-global facts only; slices/tasks excluded) ---
+  // The Map row is the closed 7-field §4.0 form; every raw cell participates in
+  // the frozen digest, so ANY row edit moves `stage_contract_digest` (FR-013
+  // Case 3). The canonical-ref cell of that form is `exit outcome` (where the
+  // Stage cites the acceptance anchors it exits on); it feeds owner attribution
+  // exactly as the legacy `Authority refs` cell did.
   const mapEntryFacts = {
     stage_id: entry.stage_id,
+    outcome: entry.outcome,
+    boundary_rationale: entry.boundary_rationale,
     depends_on: entry.depends_on,
-    goal: entry.goal,
     entry_criteria: entry.entry_criteria,
-    authority_refs: mapCellCanonicalRefs(entry.authority_refs),
+    exit_outcome: entry.exit_outcome,
+    seam_downstream: entry.seam_downstream,
   };
+  const mapAuthorityRefs = mapCellCanonicalRefs(entry.exit_outcome);
   const stageContractFields = {
     stage_id: side.stage_id,
     project_stage_map_ref: side.project_stage_map_ref,
@@ -414,10 +519,12 @@ export function projectSliceProofSnapshot(
   // an identity-only Map-source re-spelling to nothing.
   const stageContractSemantics: ReplanStageContractInput = {
     project_stage_map_ref: side.project_stage_map_ref,
-    goal_digest: computeDigest(entry.goal),
+    goal_digest: computeDigest(entry.outcome),
     entry_criteria_digest: computeDigest(entry.entry_criteria),
+    boundary_rationale_digest: computeDigest(entry.boundary_rationale),
+    seam_downstream_digest: computeDigest(entry.seam_downstream),
     stage_depends_on: entry.depends_on,
-    map_authority_refs: mapEntryFacts.authority_refs,
+    map_authority_refs: mapAuthorityRefs,
     shared_forbidden_paths: [...side.shared_forbidden_paths],
     default_required_skills: [...side.default_required_skills],
   };
@@ -447,14 +554,16 @@ export function projectSliceProofSnapshot(
     }
   }
 
-  // Canonical ref source = slice authority_refs + task verification_refs.
+  // Ref source = slice authority_refs + task verification_refs, FILTERED to the
+  // H-7 consumed set (entity-form). Section anchors are legal declarations but
+  // contribute no descriptor, no binding bucket and no authority id.
   const stageCanonical = new Map<string, CanonicalClass>();
   const sliceAcceptance = new Map<string, string[]>();
   const sliceSeam = new Map<string, string[]>();
   const sliceOracle = new Map<string, string[]>();
   const sliceRisk = new Map<string, string[]>();
   const addClassed = (sliceId: string, ref: string): void => {
-    if (!isCitableCanonicalRef(ref, side.plan_ref)) return;
+    if (!isEntityFormAuthorityRef(ref, side.plan_ref)) return;
     const desc = side.resolved_reference_index[ref];
     if (desc === undefined || desc === null || typeof desc !== 'object' || Array.isArray(desc)) {
       throw new SliceProofBindingError(
@@ -566,31 +675,45 @@ export function projectSliceProofSnapshot(
     };
   });
 
-  const tasks: ReplanTaskContractInput[] = side.tasks.map((t) => ({
-    task_id: t.task_id,
-    slice_id: t.slice_id,
-    goal: t.goal,
-    refs: uniqueSorted(canonicalOnly(t.verification_refs, side.plan_ref)),
-    dependencies: [...t.dependencies],
-    required_skills: [...t.required_skills],
-    execution_scope: {
-      kind: t.execution_scope.kind,
-      code_paths: [...t.execution_scope.code_paths],
-      test_paths: [...t.execution_scope.test_paths],
-      forbidden_paths: [...t.execution_scope.forbidden_paths],
-    },
+  const tasks: ReplanTaskContractInput[] = side.tasks.map((t) => {
     // Task-LEVEL proof-boundary digest (cv-1-recheck-1): the task's
     // proof-boundary fields that are NOT part of the ordinary task contract
     // digest. The engine compares it per task per slice UNCONDITIONALLY so a
     // completed predecessor's boundary change forces slice-wide invalidation
-    // even when another same-slice task has an ordinary change.
-    task_proof_digest: computeDigest({
-      semantic_scope: t.semantic_scope,
+    // even when another same-slice task has an ordinary change. The obligation
+    // classification belongs to that boundary (S52 / E2E-38 U4): an
+    // EXISTING_SEAM ⇄ IMPLEMENTATION_MISSING flip must move this digest and
+    // reach the discriminator outside the seam-first early return.
+    const proofBoundary: Record<string, unknown> = {
       proof_obligation_ids: [...t.proof_obligation_ids],
       code_anchors: [...canonicalOnly(t.code_anchors, side.plan_ref)],
       verification_refs: [...canonicalOnly(t.verification_refs, side.plan_ref)],
-    }),
-  }));
+    };
+    // An absent classification stays ABSENT, never `key: undefined`: the frozen
+    // canonicalization renders an explicit undefined as `null`, which would
+    // move the digest literal of every existing caller. Absent-vs-absent keeps
+    // the pre-merge literal (both-sides-default equivalence).
+    const obligationState = taskObligationState(t);
+    if (obligationState !== undefined) proofBoundary.obligation_state = obligationState;
+    return {
+      task_id: t.task_id,
+      slice_id: t.slice_id,
+      goal: t.goal,
+      // Resolvable reference set (H-7 consumed set): entity-form only. A section
+      // anchor stays in `task_proof_digest.verification_refs` (digest list) but
+      // is never a reference-index / binding entry here.
+      refs: uniqueSorted(entityFormOnly(t.verification_refs, side.plan_ref)),
+      dependencies: [...t.dependencies],
+      required_skills: [...t.required_skills],
+      execution_scope: {
+        kind: t.execution_scope.kind,
+        code_paths: [...t.execution_scope.code_paths],
+        test_paths: [...t.execution_scope.test_paths],
+        forbidden_paths: [...t.execution_scope.forbidden_paths],
+      },
+      task_proof_digest: computeDigest(proofBoundary),
+    };
+  });
 
   const executionBinding: ReplanExecutionBindingInput = {
     plan_ref: binding.plan_ref,

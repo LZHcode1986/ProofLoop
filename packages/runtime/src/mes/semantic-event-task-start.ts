@@ -2,7 +2,7 @@
  * @proofloop/runtime — mechanical catalog family: Execute Task start.
  *
  * ONE high-level semantic event `execute.task.start` (Authority closure
- * `.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier` / `.agents/contracts/framework/execution.md#/entities/stage-readiness` / `.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership`, E2E-19 / E2E-33 /
+ * `.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier` / `.agents/contracts/brain/automation/execution.md#/entities/stage-readiness` / `.agents/contracts/brain/automation/runtime.md#/entities/git-worktree-mechanical-ownership`, E2E-19 / E2E-33 /
  * STATIC-41, ADR-026 / ADR-027).
  *
  * Brain owns dependency-ready Task selection (Brain selects the current
@@ -27,10 +27,10 @@
  *     fabricated;
  *   - lane `actionToken` current (re-derived deterministically from the
  *     caller token against the current Work identity — the token itself is
- *     NOT durable, .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier);
+ *     NOT durable, .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier);
  *   - submitted event Git basis equals the current Work lane basis
  *     (relation owner: event → current Work, NOT → planning generation,
- *     .agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership).
+ *     .agents/contracts/brain/automation/runtime.md#/entities/git-worktree-mechanical-ownership).
  *
  * It NEVER selects the next Task, routes, outputs a next action, dispatches
  * a Worker, interprets Plan prose or mutates the dependency graph. Replay of
@@ -44,8 +44,10 @@ import { canonicalStringify } from '../canonical';
 import {
   resolveCurrentAcceptedGeneration,
   resolveCurrentWorkTip,
+  withResolvedRequestVersionMembers,
 } from './binding';
 import {
+  openCycleDurabilityOfContext,
   resolveCurrentOpenCycle,
 } from './cycle';
 import { materializeFail } from './materialization-error';
@@ -54,9 +56,16 @@ import {
   readAcceptedPlanExecutionGraph,
   readAcceptedPlanExecutionScopes,
 } from './accepted-plan-reader';
-import { selectNextReadyTask, SuccessorBarrierError } from '../execute/successor-barrier';
+import {
+  describeReadySelection,
+  renderReadySelection,
+  SuccessorBarrierError,
+} from '../execute/successor-barrier';
+import type { ReadySelectionDescription } from '../execute/successor-barrier';
 import type { ClassifySliceProofImpactInput } from '../execute/slice-proof-binding';
-import { buildTaskFact } from '../execute/lane';
+import { deriveSliceProofImpact, SliceProofProjectionError } from '../execute/slice-proof-projection';
+import { EffectiveOutcomeError } from '../execute/effective-outcome';
+import { buildTaskFact, deriveNarrowCarrySliceConclusions } from '../execute/lane';
 import { resolveCurrentTaskStatus } from './task-status';
 import { MES_TASK_ID_RE } from './types';
 import type {
@@ -72,26 +81,99 @@ import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semanti
 export const TASK_START_EVENT_KIND = 'execute.task.start';
 
 
-/** Validate the NORMAL binding carries the mechanical worktree Git basis. */
-function bindingGitBasis(event: MesSemanticEvent, eventKind: string): MesGitBasis {
+/**
+ * The SUBMITTED request-level version object of a task-start, with the closed
+ * shape check of every member the caller actually named.
+ *
+ * (contracts.md §2.1.3 增量 / E2E-97) `binding.git_basis` is optional once the
+ * lane's Work attempt exists: an omitted object / member is resolved from that
+ * Work's durable basis (`withResolvedRequestVersionMembers`), never from the
+ * main repository's latest HEAD. A SUBMITTED member keeps its own shape check
+ * here, so a provided value is never silently replaced.
+ */
+function requestGitBasis(event: MesSemanticEvent, eventKind: string): Record<string, unknown> | undefined {
   const basis = event.binding.git_basis;
-  if (basis === undefined || typeof basis !== 'object' || basis === null) {
-    materializeFail('invalid-field', `semantic event ${eventKind} requires a git_basis (current mechanical worktree basis)`, eventKind);
+  if (basis === undefined) return undefined;
+  if (typeof basis !== 'object' || basis === null) {
+    materializeFail('invalid-field', `semantic event ${eventKind} git_basis must be a closed object`, eventKind);
   }
   const record = basis as unknown as Record<string, unknown>;
   const head = record.head;
   const branch = record.branch;
   const worktree = record.worktree;
-  if (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head)) {
+  if (head !== undefined && (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head))) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.head must be a 40-char lowercase Git SHA`, eventKind);
   }
-  if (!isNonEmptyString(branch)) {
+  if (branch !== undefined && !isNonEmptyString(branch)) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.branch must be a non-empty string`, eventKind);
   }
-  if (!isNonEmptyString(worktree)) {
+  if (worktree !== undefined && !isNonEmptyString(worktree)) {
     materializeFail('invalid-field', `semantic event ${eventKind} git_basis.worktree must be a root-relative path`, eventKind);
   }
-  return { head, branch, worktree };
+  return record;
+}
+
+/**
+ * (S97-B-T01 / PO-S97-B-01, PO-S97-B-02) The SAME public full-projection
+ * derivation entry the Stage readiness seam consumes, invoked INSIDE this Execute
+ * transaction: the closed pairwise input is derived from the durable fact closure
+ * + the two EXACT digest-verified Plan blobs (each at its own `plan_acceptance`
+ * Git basis) and handed to the successor barrier, which re-binds it to THIS
+ * lane's Work identity and lets the ONE impact owner classify it. The caller /
+ * Worker supplies nothing.
+ *
+ * An input the derivation cannot prove is never fabricated: the barrier then
+ * keeps the EXISTING E2E-39 Case K minimal derivation byte-identically. The
+ * derivation is read-only and never degrades an unprovable input to `unknown`.
+ */
+function projectedReplanImpactFor(args: {
+  readonly gitRoot: string;
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly cycle: string;
+}): ClassifySliceProofImpactInput | undefined {
+  try {
+    return deriveSliceProofImpact({
+      gitRoot: args.gitRoot,
+      facts: args.facts,
+      stageId: args.stageId,
+      cycleId: args.cycle,
+    }).impact;
+  } catch (error) {
+    // An unprovable derivation (unreadable / digest-mismatched blob, unsupported
+    // marker, ambiguous relation) is NOT fabricated: the barrier keeps the
+    // EXISTING Case K minimal derivation and fails closed on its own terms.
+    if (error instanceof SliceProofProjectionError || error instanceof EffectiveOutcomeError) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * (S97-B-T01 / PO-S97-B-02 same-transaction currentness) The SAME projected
+ * pairwise input re-bound to THIS lane's Work identity + Git basis — the binding
+ * the successor barrier applies to its OWN projection channel
+ * (`rebindProjectedImpact`). The accepted-Plan JIT derivation entry re-closes any
+ * supplied impact against the current lane relation (`resolveImpactCarryIndex`),
+ * so an unbound Stage-level projection would be refused there. Only the binding
+ * members are re-written: the pairwise content (previous / candidate Plan
+ * identities, Tasks, completed ids, accepted outcomes) is carried through
+ * byte-identically, so the ONE classifier still decides carry / invalidate.
+ */
+function laneBoundProjectedImpact(
+  impact: ClassifySliceProofImpactInput,
+  workId: string,
+  gitBasis: MesGitBasis,
+): ClassifySliceProofImpactInput {
+  const laneBinding = {
+    work_id: workId,
+    git_basis: { head: gitBasis.head, branch: gitBasis.branch, worktree: gitBasis.worktree },
+  };
+  return {
+    ...impact,
+    execution_binding: { plan_ref: impact.execution_binding.plan_ref, ...laneBinding },
+    previous: { ...impact.previous, ...laneBinding },
+    candidate: { ...impact.candidate, ...laneBinding },
+  };
 }
 
 /**
@@ -115,9 +197,11 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     materializeFail('invalid-field', `semantic event ${eventKind} cannot derive stage/slice from task_id ${JSON.stringify(taskId)} — no-write`, eventKind);
   }
 
-  // Fail-fast closed-input validation BEFORE any state read: a task-start
-  // request always requires the current mechanical worktree basis.
-  const gitBasis = bindingGitBasis(event, eventKind);
+  // Fail-fast closed-input validation BEFORE any state read: every member the
+  // caller actually submitted must carry the mechanical worktree shape. An
+  // omitted object / member is resolved from the current Work basis below
+  // (contracts.md §2.1.3 / E2E-97).
+  const requestBasis = requestGitBasis(event, eventKind);
   const gitRoot = context.root;
   if (!isNonEmptyString(gitRoot)) {
     materializeFail('unreadable', `semantic event ${eventKind} requires a canonical project root to read the accepted Plan blob — no-write`, eventKind);
@@ -130,7 +214,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     // derived from the canonical task_id: the no-open-cycle diagnosis may only
     // use facts of THIS Stage. The default (task-start) wording is kept.
     // Selection / generation / closedness are unchanged.
-    { requestStageId: stageId },
+    { requestStageId: stageId, ...openCycleDurabilityOfContext(context) },
   );
   const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle);
   const acceptedBinding = generation.plan_binding;
@@ -176,7 +260,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     );
   }
 
-  // (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §4.3) an EXISTING_SEAM obligation is already
+  // (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read / §4.3) an EXISTING_SEAM obligation is already
   // satisfied by the current code reality: it is never a new implementation
   // start, and starting it would fabricate Work/Task/Result history.
   if (graph.task_obligations[taskId]?.obligation_state === 'EXISTING_SEAM') {
@@ -191,7 +275,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   const workTip = resolveCurrentWorkTip(eventKind, context.current, stageId, sliceId, acceptedBindingTyped);
   const workId = workTip.work_id as string;
 
-  // Lane actionToken current: the token is NOT durable (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier);
+  // Lane actionToken current: the token is NOT durable (.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier);
   // the Work identity embeds it deterministically, so re-deriving the lane's
   // work identity from the caller token must equal the current Work tip.
   const expectedWorkTag = sourceIdentityDigest([stageId, sliceId, cycle, verification_result_ref, laneActionToken]);
@@ -207,6 +291,10 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   // Submitted event Git basis must equal the current Work lane basis
   // (relation owner: event → current Work, NOT → planning generation; §5.3).
   const workBasis = workTip.git_basis;
+  // (contracts.md §2.1.3 / E2E-97) A member the caller omitted resolves from
+  // THIS Work's durable basis; a submitted member is passed through untouched,
+  // so the exact comparison right below still refuses a wrong explicit value.
+  const gitBasis = withResolvedRequestVersionMembers(requestBasis, workBasis);
   if (
     workBasis === undefined ||
     workBasis.head !== gitBasis.head ||
@@ -232,11 +320,26 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   const identity = sourceIdentityDigest([stageId, sliceId, cycle, verification_result_ref, taskId, laneActionToken]);
   const inProgressFactId = `mes:fact:task:${taskId}:${identity}:IN_PROGRESS`;
   const existing = context.current.find((fact) => fact.fact_kind === 'task' && fact.fact_id === inProgressFactId);
-  if (existing !== undefined) {
-    // Byte-identical replay: return the already-durable IN_PROGRESS fact;
-    // the transaction dedups byte-identical facts, so there is never a second
-    // IN_PROGRESS history and the snapshot semantics never change.
-    return { facts: [existing], acceptedPlanTaskGraph: graph };
+  // (A byte-identical replay is NOT short-circuited here anymore: contracts
+  // §4.2 增量 requires the replay to re-deliver the Task's CURRENT derived JIT,
+  // so it passes the same currentness gates as a fresh start and returns after
+  // the ONE derivation below — with the already-durable IN_PROGRESS fact, so no
+  // second start record is ever minted.)
+  //
+  // (S93-B-T02 / PO-S93-B-03 / contracts §4.2) The replay's OWN gate runs first:
+  // the durable start it replays is only re-readable while it is still the
+  // CURRENT state of the attempt. A Task already submitted / completed must not
+  // re-fetch the material — typed no-write, no JIT, never a second start record.
+  const replaying = existing !== undefined;
+  if (replaying) {
+    const replayTask = resolveCurrentTaskStatus(context.current, taskId, workId);
+    if (replayTask?.task_status !== 'IN_PROGRESS') {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} Task ${JSON.stringify(taskId)} replay is refused: the current Work attempt's Task is at ${JSON.stringify(replayTask?.task_status ?? null)}, not a still-current IN_PROGRESS start — no JIT is re-delivered, no-write（contracts §4.2）`,
+        eventKind,
+      );
+    }
   }
   // (Authority E2E-19 stable-order) the requested Task must be the FIRST
   // dependency-ready Task of the accepted-Plan stable order. The Runtime
@@ -244,7 +347,13 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   // Brain owns Task SELECTION, but a request that skips a ready predecessor
   // (same Slice, both dependency-ready) is typed no-write. Reuses the
   // existing successor-barrier oracle (no reinvented selection rules).
-  let firstReady: string[] = [];
+  // (S72-A-T01 / PO-S72-A-03, E2E-85) The ready decision AND its description are
+  // ONE owner: `describeReadySelection` returns every candidate Task's typed
+  // reason and the selected Task, and `selectNextReadyTask` is exactly its
+  // `selectedTaskId` projection. `execute.task.start` therefore reports the
+  // description it actually decided from — never a second selection rule and
+  // never a route / next action.
+  let readySelection: ReadySelectionDescription | undefined;
   // (Framework Maintenance C2 ①) Optional RAW reliable-impact facts for an
   // older accepted-Plan generation: the successor barrier re-closes them against
   // its own CURRENT accepted binding and delegates the carry/invalidate decision
@@ -252,8 +361,55 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   // carry-list / boolean; an absent value leaves an older-generation outcome
   // explicitly `unknown` (typed no-write), never an automatic redo.
   const rawReplanImpact: unknown = event.payload.replan_impact;
+  // (S97-B-T01 / PO-S97-B-02) The cross-generation pairwise proof is derived by
+  // the SAME public entry the readiness seam consumes and handed to the ONE
+  // barrier owner (which re-binds it to THIS lane Work and classifies it). An
+  // unprovable derivation keeps the EXISTING E2E-39 Case K minimal derivation —
+  // it is never fabricated here.
+  const projectedReplanImpact = projectedReplanImpactFor({
+    gitRoot,
+    facts: context.current,
+    stageId,
+    cycle,
+  });
+  // (S97-B-T01 / PO-S97-B-02 same-transaction currentness) The accepted-Plan JIT
+  // derivation runs its OWN ready-selection + dependency-availability proof INSIDE
+  // this SAME transaction, so it must decide from the SAME Runtime-derived
+  // projected impact the ready-selection below decides from. The caller's raw
+  // `replan_impact` therefore never overrides the derived value: otherwise a
+  // materially revised producer Task's OLD-generation Result would still be read
+  // as its CURRENT result and the derivation would demand the successor (two
+  // currentness owners inside one transaction). When the derivation cannot prove
+  // the pairwise impact (no Plan revision / no direct predecessor) the caller's
+  // raw value keeps its existing carry behaviour byte-identically. The derived
+  // value is re-bound to THIS lane exactly as the barrier binds its own projection
+  // channel, because the derivation entry re-closes any supplied impact against
+  // the current lane relation.
+  const jitReplanImpact: unknown =
+    projectedReplanImpact === undefined
+      ? rawReplanImpact
+      : laneBoundProjectedImpact(projectedReplanImpact, workId, workBasis);
+  // (S100-K-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 8 条,
+  // ADR-092) The ONE narrow-carry conclusion of THIS transaction: the SAME facts +
+  // the SAME exact digest-verified blobs + the SAME availability owner the Stage
+  // readiness judgement consumes, derived ONCE here because that leg reads the
+  // accepted Plan above this seam. Both the ready-selection AND the JIT
+  // dependency-evidence derivation consume it, so an older-generation outcome of
+  // a narrow-carried Slice is not blocked by an independently invalidated
+  // projection — caller zero input, no disposition rewrite, no second carry
+  // judgement.
+  const narrowCarriedSlices = [
+    ...deriveNarrowCarrySliceConclusions({
+      facts: context.current,
+      stageId,
+      gitRoot,
+      acceptedPlanRef: accepted_plan_ref,
+      acceptedPlanDigest: plan_digest,
+      consumerBasis: { head: workBasis.head, worktree: workBasis.worktree },
+    }),
+  ];
   try {
-    firstReady = selectNextReadyTask({
+    readySelection = describeReadySelection({
       sliceId,
       taskOrder: sliceTasks.map((task) => ({
         taskId: task,
@@ -271,6 +427,8 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
       taskObligations: graph.task_obligations,
       gitRoot,
       replanImpact: rawReplanImpact as ClassifySliceProofImpactInput | undefined,
+      projectedReplanImpact,
+      narrowCarriedSlices,
     });
   } catch (error) {
     if (error instanceof SuccessorBarrierError && error.code === 'RESULT_BINDING_MISMATCH') {
@@ -286,25 +444,27 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
       eventKind,
     );
   }
-  if (firstReady.length === 0 || firstReady[0] !== taskId) {
+  const firstReadyTaskId = readySelection.selectedTaskId;
+  if (firstReadyTaskId !== taskId) {
     materializeFail(
       'binding-mismatch',
-      `semantic event ${eventKind} task ${JSON.stringify(taskId)} is not the first dependency-ready Task of the accepted-Plan stable order (first-ready: ${JSON.stringify(firstReady[0] ?? '(none)')}) — wrong Task relative to stable ready order, no-write（E2E-19）`,
+      `semantic event ${eventKind} task ${JSON.stringify(taskId)} is not the first dependency-ready Task of the accepted-Plan stable order (first-ready: ${JSON.stringify(firstReadyTaskId ?? '(none)')}) — ${renderReadySelection(readySelection)} — wrong Task relative to stable ready order, no-write（E2E-19）`,
       eventKind,
     );
   }
 
 
-  // Record-gap tolerant start (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / §4.3 / §5.1): the durable
+  // Record-gap tolerant start (.agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse / §4.3 / §5.1): the durable
   // Task process enum is a real-event record, NOT an independent permission
   // chain. `execute.task.start` does not require a durable `PLANNED`
   // predecessor — a Task with no durable process fact of the current attempt
   // starts directly, and the missing middle states are never fabricated. A Task
   // already past the start (IN_PROGRESS / TASK_RESULT_SUBMITTED / TASK_COMPLETE)
-  // is a typed no-write; a byte-identical replay was returned above from its
-  // durable IN_PROGRESS fact.
+  // is a typed no-write — EXCEPT the byte-identical replay of THIS attempt's own
+  // start, whose own gate above already proved it is still at IN_PROGRESS (it
+  // re-delivers its current derived JIT below, contracts §4.2 增量).
   const currentTask = resolveCurrentTaskStatus(context.current, taskId, workId);
-  if (currentTask !== undefined && currentTask.task_status !== 'PLANNED') {
+  if (existing === undefined && currentTask !== undefined && currentTask.task_status !== 'PLANNED') {
     materializeFail(
       'binding-mismatch',
       `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is already at ${JSON.stringify(currentTask.task_status)} in the current Work attempt — task.start is not re-materialized, no-write`,
@@ -349,7 +509,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     : undefined;
   let jitReadSet: Record<string, unknown> | undefined;
   if (declaredScope !== undefined) {
-    // The ONE derivation entry (`.agents/contracts/brain/execute.md`): its input
+    // The ONE derivation entry (`.agents/contracts/brain/automation/execute.md`): its input
     // is derived entirely from this event's already-validated current relation —
     // the caller never supplies a static field, a scope or any dependency value.
     const derivation = deriveAcceptedPlanJitReadSet({
@@ -358,7 +518,8 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
       taskId,
       laneActionToken,
       gitBasis: workBasis,
-      ...(rawReplanImpact !== undefined ? { replanImpact: rawReplanImpact } : {}),
+      ...(jitReplanImpact !== undefined ? { replanImpact: jitReplanImpact } : {}),
+      narrowCarriedSlices,
     });
     // (PO-S21-A-12 source conflict) Two independent readers of the SAME
     // digest-verified blob must agree on this Task's classification; a
@@ -378,6 +539,21 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
       );
     }
     jitReadSet = derivation.jit_send_content;
+  }
+
+  // (S93-B-T02 / PO-S93-B-03 / contracts §4.2 增量) A still-valid replay returns
+  // the ALREADY-DURABLE IN_PROGRESS fact (the transaction dedups it
+  // byte-identically, so there is never a second start record and not a single
+  // durable byte changes) TOGETHER WITH the Task's CURRENT derived JIT Read Set
+  // — the value the ONE derivation entry just produced from this call's current
+  // relation, never a replay of the original dispatch's text. The graph-only
+  // (no `execution_scope`) Task keeps its pre-existing shape: no JIT at all.
+  if (existing !== undefined) {
+    return {
+      facts: [existing],
+      acceptedPlanTaskGraph: graph,
+      ...(jitReadSet !== undefined ? { jitReadSet } : {}),
+    };
   }
   const planBinding = acceptedBinding as unknown as MesPlanBinding;
   let inProgressFact: MesFactEnvelope;
@@ -407,6 +583,11 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
     // as the family ACK: verbatim, never re-serialized, never durable. Absent on
     // the graph-only path, so that path's narrow result is unchanged.
     ...(jitReadSet !== undefined ? { jitReadSet } : {}),
+    // (S72-A-T01 / PO-S72-A-03) The ready-selection description this Task start
+    // ACTUALLY decided from: every candidate Task with its closed typed reason.
+    // Same non-durable control channel as the JIT Read Set — nothing durable, no
+    // route / next action.
+    describeReadySelection: readySelection,
   };
 };
 

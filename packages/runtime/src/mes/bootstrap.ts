@@ -36,7 +36,7 @@ import * as crypto from 'node:crypto';
 import { isSha256Hex, VNEXT_REF_GRAMMAR_RE, CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
 import { canonicalStringify } from '../canonical';
 import { canonicalPathWithinRoot, openNoFollowRead, readRootBoundFile } from '../path-guard';
-import { MES_SCHEMA_VERSION } from './types';
+import { MES_GIT_BASIS_FIELDS, MES_SCHEMA_VERSION } from './types';
 import type { MesFactEnvelope, MesGitBasis } from './types';
 import { MesSnapshotStore } from './store';
 import { isCanonicalRootRelativeRef, isCanonicalAuthorityRef } from './binding';
@@ -61,7 +61,7 @@ export type MesAnomalyCounterKey = (typeof MES_ANOMALY_COUNTERS)[number];
 
 /**
  * Closed per-Stage phase set for the status tuple
- * (.agents/contracts/framework/execution.md#/entities/stage-readiness): the phase is VALIDATED, never derived or migrated
+ * (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness): the phase is VALIDATED, never derived or migrated
  * (HP-001 / STATIC-05).
  */
 export const MES_STATUS_PHASES = [
@@ -172,8 +172,7 @@ function expectPlanRef(accepted_plan_ref: string, plan_digest: unknown): void {
   }
 }
 
-/** Closed fields a git_basis object may carry (unknown fails closed). */
-const GIT_BASIS_KNOWN_FIELDS = ['head', 'branch', 'worktree'] as const;
+/** The closed git_basis field set is the ONE owner declaration (`MES_GIT_BASIS_FIELDS`). */
 
 /** Validate the baseline/current Git basis (fail closed on unknown fields). */
 function expectGitBasis(value: unknown, code: MesBootstrapErrorCode = 'invalid-seed'): MesGitBasis {
@@ -182,11 +181,11 @@ function expectGitBasis(value: unknown, code: MesBootstrapErrorCode = 'invalid-s
   }
   const basis = value as Record<string, unknown>;
   for (const key of Object.keys(basis)) {
-    if (!(GIT_BASIS_KNOWN_FIELDS as readonly string[]).includes(key)) {
+    if (!(MES_GIT_BASIS_FIELDS as readonly string[]).includes(key)) {
       seedFail(code, `git_basis has unknown field "${key}"`);
     }
   }
-  for (const key of ['head', 'branch', 'worktree'] as const) {
+  for (const key of MES_GIT_BASIS_FIELDS) {
     if (typeof basis[key] !== 'string' || (basis[key] as string).length === 0) {
       seedFail(code, `git_basis.${key} must be a non-empty string`);
     }

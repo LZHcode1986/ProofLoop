@@ -22,7 +22,10 @@ import type {
   MesGitBasis,
   MesPlanBinding,
 } from '../mes/types';
-import { isCanonicalRootRelativeRef } from '../mes/binding';
+import { isCanonicalRootRelativeRef, resolveWorkLineageTips } from '../mes/binding';
+// (S95-C-T01 / PO-S95-C-01) the readable-but-non-authorizing conflict closure
+// lives in the invalid-history oracle (the ONE readability-vs-authority seam).
+import { isIntegrationConflictFinding } from '../mes/history-oracle';
 import { validateMesFactEnvelope } from '../mes/validate';
 
 /** Slice lifecycle states consumed by the integration/cleanup seam. */
@@ -52,6 +55,7 @@ const INTEGRATION_ERROR_CODES = [
   'INTEGRATION.CONFLICT',
   'INTEGRATION.COMMIT_FAILED',
   'INTEGRATION.POST_COMMIT_INVALID',
+  'INTEGRATION.PRECONDITION_UNPROVEN',
  ] as const;
 const WORKTREE_ERROR_CODES = new Set([
   'WORKTREE.REQUEST_INVALID',
@@ -778,10 +782,63 @@ function integrationFailureDetails(value: unknown): { code: string; message: str
   return { code, message };
 }
 
+/**
+ * (S95-B-T01 / PO-S95-B-02) The re-readable conflict tuple of ONE real
+ * `INTEGRATION.CONFLICT`, validated against the durable candidate Git fact the
+ * finding is recorded against: Stage/Slice scope, candidate ref, candidate SHA,
+ * base ref and the exact changed-path set must all BE that fact's own values,
+ * and the conflict-time HEAD + base SHA must be full commit ids. A tuple that
+ * disagrees with the fact (a forged / drifted handback, "同键异对象") is a typed
+ * no-write — it can never become recovery evidence.
+ */
+interface ConflictHandback {
+  readonly expected_head: string;
+  readonly base_sha: string;
+}
+
+const COMMIT_SHA_RE = /^[a-f0-9]{40}$/;
+
+function conflictHandbackOf(raw: unknown, bindingFact: MesFactEnvelope): ConflictHandback | undefined {
+  const handback = isObject(raw) ? raw.conflict : undefined;
+  if (handback === undefined) return undefined;
+  if (!isObject(handback)) {
+    stateFail('RESULT_INVALID', 'integration failure conflict handback must be an object');
+  }
+  const changedFiles = handback.changed_files;
+  const expectedHead = handback.expected_head;
+  const baseSha = handback.base_sha;
+  // The changed-path set is compared as a SET (the tuple is sorted, the durable
+  // fact keeps its recorded order): the SAME paths, never a re-ordering.
+  const recordedFiles = [...(bindingFact.changed_files ?? [])].sort();
+  const handbackFiles = Array.isArray(changedFiles) && changedFiles.every((file) => typeof file === 'string')
+    ? [...changedFiles].sort()
+    : undefined;
+  if (
+    handback.stage !== bindingFact.scope?.stage_id ||
+    handback.slice !== bindingFact.scope?.slice_id ||
+    handback.candidate_ref !== bindingFact.candidate_ref ||
+    handback.candidate_sha !== bindingFact.commit_sha ||
+    handback.candidate_base_ref !== bindingFact.candidate_base_ref ||
+    typeof expectedHead !== 'string' ||
+    !COMMIT_SHA_RE.test(expectedHead) ||
+    typeof baseSha !== 'string' ||
+    !COMMIT_SHA_RE.test(baseSha) ||
+    handbackFiles === undefined ||
+    canonicalStringify(handbackFiles) !== canonicalStringify(recordedFiles)
+  ) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      'integration failure conflict handback does not match the candidate Git fact (stage / slice / candidate_ref / candidate_sha / candidate_base_ref / changed_files / expected_head / base_sha) — a forged or drifted conflict tuple never becomes durable evidence, no-write',
+    );
+  }
+  return { expected_head: expectedHead, base_sha: baseSha };
+}
+
 function failureFinding(
   bindingFact: MesFactEnvelope,
   failure: { code: string; message: string },
   factId: string,
+  conflict?: ConflictHandback,
 ): MesFactEnvelope {
   const evidence = [
     failure.code,
@@ -790,6 +847,11 @@ function failureFinding(
     `candidate_ref:${String(bindingFact.candidate_ref)}`,
     `candidate_base_ref:${String(bindingFact.candidate_base_ref)}`,
     `commit_sha:${String(bindingFact.commit_sha)}`,
+    // (S95-B-T01 / PO-S95-B-02) The conflict handback's own re-readable facts:
+    // the HEAD this very application verified, and the base SHA it merged onto.
+    ...(conflict === undefined
+      ? []
+      : [`expected_head:${conflict.expected_head}`, `base_sha:${conflict.base_sha}`]),
     ...(bindingFact.changed_files ?? []).map((file) => `changed_file:${file}`),
   ];
   try {
@@ -838,11 +900,224 @@ export function buildIntegrationFailureFinding(value: unknown): MesFactEnvelope 
     suppliedFactId,
     `mes:fact:finding:${integration.scope?.stage_id}:${integration.scope?.slice_id}:integration-${failure.code.slice('INTEGRATION.'.length).toLowerCase()}`,
   );
-  return failureFinding(integration, failure, factId);
+  return failureFinding(integration, failure, factId, conflictHandbackOf(rawError, integration));
 }
 
 export const buildIntegrationFailureFindingFact = buildIntegrationFailureFinding;
 
+
+// ──────────────────────────────────────────────────────────────────────────
+// Conflict closure + same-lane rebuild basis
+// (S95-C-T01 / PO-S95-C-01, PO-S95-C-02, PO-S95-C-03;
+//  `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`
+//  「冲突授权」/「同 lane 重建」)
+// ──────────────────────────────────────────────────────────────────────────
+
+/** The ONE re-readable value of an evidence `<field>:<value>` entry (unique or nothing). */
+function evidenceValueOf(evidence: readonly string[], field: string): string | undefined {
+  const values = evidence
+    .filter((entry) => entry.startsWith(`${field}:`))
+    .map((entry) => entry.slice(field.length + 1));
+  return values.length === 1 ? values[0] : undefined;
+}
+
+/**
+ * (S95-C-T01 / PO-S95-C-02, PO-S95-C-03) The EXACT conflict tuple the same-lane
+ * rebuild is authorized by, resolved from the ONE durable conflict Finding the
+ * Brain already accepted — never from a caller-supplied tuple.
+ *
+ * Every member is proven before any Git write:
+ *   - the finding is a real `INTEGRATION.CONFLICT` finding of THIS Stage/Slice;
+ *   - its Work attempt is still the lineage tip of the lane;
+ *   - an ACCEPTED disposition names that same finding (the Brain's acceptance
+ *     is what closes the old attempt's eligibility);
+ *   - the recorded conflict-time HEAD, the merge base, the candidate ref and
+ *     the candidate commit are all present and well formed.
+ */
+export interface ConflictRebuildBasis {
+  readonly finding_fact_id: string;
+  readonly work_id: string;
+  readonly conflict_head: string;
+  readonly base_sha: string;
+  readonly candidate_ref: string;
+  readonly candidate_base_ref: string;
+  readonly candidate_sha: string;
+  readonly changed_files: readonly string[];
+}
+
+export interface ConflictRebuildBasisInput {
+  readonly stage: string;
+  readonly slice: string;
+  readonly conflict_finding_ref: string;
+}
+
+export function resolveConflictRebuildBasis(
+  facts: readonly MesFactEnvelope[],
+  input: ConflictRebuildBasisInput,
+): ConflictRebuildBasis {
+  const findings = facts.filter((fact) => fact.fact_kind === 'finding' && fact.fact_id === input.conflict_finding_ref);
+  if (findings.length !== 1) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `same-lane rebuild requires exactly ONE durable conflict Finding named ${JSON.stringify(
+        input.conflict_finding_ref,
+      )} (found ${findings.length}) — no-write`,
+    );
+  }
+  const finding = findings[0];
+  if (!isIntegrationConflictFinding(finding)) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `finding ${JSON.stringify(finding.fact_id)} does not carry the INTEGRATION.CONFLICT evidence of a real three-way conflict — a non-conflict finding never authorizes a rebuild, no-write`,
+    );
+  }
+  if (finding.scope?.stage_id !== input.stage || finding.scope?.slice_id !== input.slice) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `finding ${JSON.stringify(finding.fact_id)} belongs to stage ${JSON.stringify(
+        finding.scope?.stage_id,
+      )} slice ${JSON.stringify(finding.scope?.slice_id)}, not ${JSON.stringify(input.stage)} / ${JSON.stringify(
+        input.slice,
+      )} — no-write`,
+    );
+  }
+  const workId = typeof finding.work_id === 'string' ? finding.work_id : '';
+  if (workId.length === 0) {
+    stateFail('RESULT_BINDING_MISMATCH', `finding ${JSON.stringify(finding.fact_id)} carries no Work attempt — no-write`);
+  }
+  const acceptances = facts.filter(
+    (fact) =>
+      fact.fact_kind === 'finding_disposition' &&
+      fact.finding_disposition === 'ACCEPTED' &&
+      fact.finding_ref === finding.fact_id,
+  );
+  if (acceptances.length === 0) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `the conflict Finding ${JSON.stringify(
+        finding.fact_id,
+      )} has no ACCEPTED disposition — the old attempt's write and queue eligibility is only closed by the Brain's acceptance, no-write`,
+    );
+  }
+  const tips = resolveWorkLineageTips(facts);
+  if (!tips.ok) {
+    stateFail('RESULT_BINDING_MISMATCH', `cannot resolve the current Work lineage tips (${tips.error}) — no-write`);
+  }
+  const laneWork = facts.filter(
+    (fact) =>
+      fact.fact_kind === 'work' &&
+      fact.scope?.stage_id === input.stage &&
+      fact.scope?.slice_id === input.slice &&
+      fact.scope?.task_id === undefined,
+  );
+  const laneTipIds = new Set(
+    tips.tips
+      .filter(
+        (fact) =>
+          fact.fact_kind === 'work' &&
+          fact.scope?.stage_id === input.stage &&
+          fact.scope?.slice_id === input.slice &&
+          fact.scope?.task_id === undefined,
+      )
+      .map((fact) => String(fact.work_id)),
+  );
+  if (laneWork.length === 0 || laneTipIds.size !== 1 || !laneTipIds.has(workId)) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `the conflict Finding's Work attempt ${JSON.stringify(
+        workId,
+      )} is not the unique current tip of the lane (current tips: ${[...laneTipIds]
+        .map((id) => JSON.stringify(id))
+        .sort()
+        .join(', ') || 'none'}) — an old or foreign attempt never authorizes a rebuild, no-write`,
+    );
+  }
+  const evidence = finding.finding_evidence_refs ?? [];
+  const conflictHead = evidenceValueOf(evidence, 'expected_head');
+  const baseSha = evidenceValueOf(evidence, 'base_sha');
+  if (
+    conflictHead === undefined ||
+    !COMMIT_SHA_RE.test(conflictHead) ||
+    baseSha === undefined ||
+    !COMMIT_SHA_RE.test(baseSha)
+  ) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `finding ${JSON.stringify(
+        finding.fact_id,
+      )} does not carry exactly ONE recorded conflict-time HEAD and merge base (expected_head / base_sha) — a rebuild target cannot be proven, no-write`,
+    );
+  }
+  /**
+   * (S95-H-T01 / PO-S95-C-05) The production `failureFinding` writes the exact
+   * conflict tuple into the finding's OWN `finding_evidence_refs` — a `finding`
+   * fact's MES per-kind closure allows NO top-level `candidate_ref` /
+   * `candidate_base_ref` / `commit_sha` / `changed_files`. The rebuild therefore
+   * reads the evidence carrier FIRST; a top-level value (a legacy / test-only
+   * shape) is accepted only as the SAME value, never as a second source. A
+   * mismatch is a self-inconsistent tuple and authorizes nothing.
+   */
+  const sameConflictValue = (field: string, recorded: string | undefined, topLevel: unknown): string | undefined => {
+    const top = typeof topLevel === 'string' && topLevel.length > 0 ? topLevel : undefined;
+    if (recorded !== undefined && top !== undefined && recorded !== top) {
+      stateFail(
+        'RESULT_BINDING_MISMATCH',
+        `finding ${JSON.stringify(finding.fact_id)} records ${field} ${JSON.stringify(
+          recorded,
+        )} in its evidence but ${JSON.stringify(top)} on the fact — the conflict tuple is not self-consistent, no-write`,
+      );
+    }
+    return recorded ?? top;
+  };
+  const candidateRef = sameConflictValue('candidate_ref', evidenceValueOf(evidence, 'candidate_ref'), finding.candidate_ref);
+  const candidateBaseRef = sameConflictValue(
+    'candidate_base_ref',
+    evidenceValueOf(evidence, 'candidate_base_ref'),
+    finding.candidate_base_ref,
+  );
+  const candidateSha = sameConflictValue('commit_sha', evidenceValueOf(evidence, 'commit_sha'), finding.commit_sha);
+  if (candidateRef === undefined || candidateBaseRef === undefined || candidateSha === undefined || !COMMIT_SHA_RE.test(candidateSha)) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `finding ${JSON.stringify(
+        finding.fact_id,
+      )} does not carry the immutable candidate ref / base ref / candidate commit of that conflict (evidence candidate_ref / candidate_base_ref / commit_sha) — no-write`,
+    );
+  }
+  const recordedFiles = evidence
+    .filter((entry) => entry.startsWith('changed_file:'))
+    .map((entry) => entry.slice('changed_file:'.length));
+  if (new Set(recordedFiles).size !== recordedFiles.length) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `finding ${JSON.stringify(finding.fact_id)} records a duplicated changed_file entry — the conflict path set is not a set, no-write`,
+    );
+  }
+  const topLevelFiles = Array.isArray(finding.changed_files) ? finding.changed_files.map(String) : undefined;
+  if (
+    recordedFiles.length > 0 &&
+    topLevelFiles !== undefined &&
+    canonicalStringify([...recordedFiles].sort()) !== canonicalStringify([...topLevelFiles].sort())
+  ) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `finding ${JSON.stringify(
+        finding.fact_id,
+      )} records changed_file entries that differ from the fact's changed_files — the conflict tuple is not self-consistent, no-write`,
+    );
+  }
+  const changedFiles = [...(recordedFiles.length > 0 ? recordedFiles : topLevelFiles ?? [])].sort();
+  return {
+    finding_fact_id: finding.fact_id,
+    work_id: workId,
+    conflict_head: conflictHead,
+    base_sha: baseSha,
+    candidate_ref: candidateRef,
+    candidate_base_ref: candidateBaseRef,
+    candidate_sha: candidateSha,
+    changed_files: changedFiles,
+  };
+}
 /** Durable finding form of a cleanup anomaly; it does not change INTEGRATED state. */
 export function buildCleanupFailureFinding(value: unknown): MesFactEnvelope {
   const input = isObject(value) ? value : undefined;

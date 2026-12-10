@@ -4,7 +4,7 @@
  * The controlled Flow Evidence mechanical entry — the ONLY public entry that
  * can select the controlled `evidence-publish` purpose; public `boundary
  * close` can never choose that purpose or a destination
- * (.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner).
+ * (.agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner).
  *
  * The request is a closed shape (PO-S11-A-15):
  *   - `evidence publish` — family + closed stage/delivery subject + exact
@@ -27,18 +27,31 @@
  * S11-B-T09/T10 wiring: `evidence publish` forwards the process/Host flow
  * admission context (S11-B-T07 canonical root + S11-B-T13 session delivery
  * transcript locators, env-class addressing only) to the publisher, whose
- * MANDATORY admission stays authoritative — absence of context or intake
- * fails closed typed (ROOT_UNSAFE / INTAKE_REJECTED) and is never skipped.
+ * admission stays authoritative — absence of the canonical root locator fails
+ * closed typed (ROOT_UNSAFE) and is never skipped. S68-B-T01 (§9.1 U16/O-S5):
+ * a publish that carries its REAL Role Result (`role_result`) is admitted
+ * without any source witness, so an absent/unreadable Host transcript is no
+ * longer INTAKE_REJECTED for it; without that carrier the existing
+ * parent-session cross-check still applies (INTAKE_REJECTED when unaddressable).
  */
 import {
   errorEnvelope,
+  evidenceRequestFailureCode,
   okEnvelope,
+  publishRequestFromCli,
   type CliCommand,
   type CliEnvelope,
   type CliRequestInput,
 } from './proofloop-common';
-import { publishEvidenceUnit, EvidencePublishError, type EvidencePublishContext, type EvidencePublishRequest } from '../evidence/flow-evidence-publish';
+import {
+  publishEvidenceUnit,
+  EvidencePublishError,
+  type EvidencePublishContext,
+  type EvidencePublishRequest,
+} from '../evidence/flow-evidence-publish';
+
 import { EvidenceError } from '../evidence/flow-evidence';
+import { deriveResultTimeGuidance, withResultTimeGuidance } from '../mes/work-item-result-guidance';
 import { readEvidenceUnit } from '../evidence/flow-evidence-read';
 import { SourceAdmissionError, assertLegalTargetRoot } from '../evidence/source-admission';
 import { SOURCE_INTAKE_TRANSCRIPT_ENV, type SourceIntakeEnv } from '../evidence/source-intake';
@@ -64,6 +77,19 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * The ONE dispatch token this publish closes (its event payload's own
+ * `action_token`), used to scope the source-intake unreadable-presentation guard
+ * to THIS call's Result carrier. An absent/unreadable value is forwarded as
+ * absent (the whole-branch rule stays in force) — never guessed from history.
+ */
+function publishFocusToken(request: CliRequestInput): string | undefined {
+  const payload = (request as { payload?: unknown }).payload;
+  if (payload === null || typeof payload !== 'object') return undefined;
+  const token = (payload as Record<string, unknown>).action_token;
+  return typeof token === 'string' && token.length > 0 ? token : undefined;
+}
+
+/**
  * Resolve the flow/Host admission context for one evidence publish from the
  * process/Host context (addressing only — never authority): the S11-B-T07
  * canonical engineering root locator and the S41-A-T01 on-demand session source.
@@ -84,8 +110,10 @@ function errorMessage(error: unknown): string {
  *    nothing.
  *
  * Absent locator values are passed through as an absent context part so the
- * ACCEPTED publisher admission fails closed typed (ROOT_UNSAFE /
- * INTAKE_REJECTED) — never a skip, never a restored bypass branch. A preparation
+ * ACCEPTED publisher admission fails closed typed (ROOT_UNSAFE for the canonical
+ * root; INTAKE_REJECTED only for a publish that carries no real Role Result
+ * carrier either, S68-B-T01 §9.1 U16/O-S5) — never a skip, never a restored
+ * bypass branch. A preparation
  * failure is never silently dropped: the caller keeps it so the public failure
  * reason still names the inner typed code and cause.
  */
@@ -94,8 +122,12 @@ interface EvidencePublishPreparation {
   readonly intake: SourceIntakePreparation;
 }
 
-function resolveEvidencePublishContext(root: string, env: SourceIntakeEnv): EvidencePublishPreparation {
-  const canonicalRoot = env[EVIDENCE_CANONICAL_ROOT_ENV];
+function resolveEvidencePublishContext(
+  root: string,
+  env: SourceIntakeEnv,
+  canonicalRoot: string | undefined,
+  focusToken: string | undefined,
+): EvidencePublishPreparation {
   const transcript = env[SOURCE_INTAKE_TRANSCRIPT_ENV];
   const sessionRoot = env[EVIDENCE_SESSION_ROOT_ENV];
   const sessionIdentity = env[EVIDENCE_SESSION_IDENTITY_ENV];
@@ -103,14 +135,30 @@ function resolveEvidencePublishContext(root: string, env: SourceIntakeEnv): Evid
     transcript !== undefined && sessionRoot !== undefined && sessionIdentity !== undefined
       ? { transcript, session_root: sessionRoot, session_identity: sessionIdentity }
       : undefined;
-  const intake = prepareSourceIntakeContext(root, env, explicit);
+  const intake = prepareSourceIntakeContext(root, env, explicit, focusToken);
   return {
     context: {
-      canonicalRoot: canonicalRoot ?? '',
+      // S53-A-T01 / PO-S53-A-01: the locator's ABSENT state stays absent — the
+      // context part is OMITTED (never collapsed into an empty string value),
+      // which is the pre-existing missing-admission-input shape the publisher's
+      // `canonicalRoot === undefined` branch judges. A PRESENT locator is passed
+      // through unchanged (an empty string is a present-but-illegal VALUE).
+      ...(canonicalRoot === undefined ? {} : { canonicalRoot }),
       ...(intake.ok ? { intake: intake.intake } : {}),
-    },
+    } as EvidencePublishContext,
     intake,
   };
+}
+
+/** S53-A-T01 / PO-S53-A-01 — MISSING-class attribution. A publish that carried
+ * NO canonical root locator fails closed ROOT_UNSAFE in the library (a missing
+ * admission input, never a skipped guard). The locator is ADDRESSED by the
+ * process env `PROOFLOOP_EVIDENCE_CANONICAL_ROOT` (never by `--project-root`), so
+ * the public reason names that source and states it was not provided instead of
+ * leaving a missing locator readable as a target-root identity failure. Message
+ * layer only: no new code, field, env key or fallback path. */
+function missingCanonicalRootNote(): string {
+  return ` — this call supplied no canonical root locator: the canonical root is addressed by the process env ${EVIDENCE_CANONICAL_ROOT_ENV} (never by \`--project-root\`), and that env locator was not provided (missing admission input, not a target root identity failure)`;
 }
 
 /**
@@ -160,15 +208,6 @@ function intakeDiagnosis(preparation: SourceIntakePreparation, message: string, 
   if (preparation.ok) return `${message}${note}`;
   return `source intake preparation rejected this call's parent-session source before any intake read (${preparation.code}: ${preparation.reason}); ${message}${note}`;
 }
-/** Canonical typed failure code for one evidence failure code. Evidence-layer
- * codes may already carry the `EVIDENCE.` prefix (the reader throws
- * `EVIDENCE.DIGEST_MISMATCH` …) while publish codes are bare ('CANONICAL_ROOT');
- * the mapping is idempotent so the public envelope never doubles the prefix. */
-function failureCode(code: string): string {
-  const base = code.startsWith('EVIDENCE.') ? code.slice('EVIDENCE.'.length) : code;
-  return `EVIDENCE.${base.toUpperCase().replace(/-/g, '_')}`;
-}
-
 /** Run one closed `evidence` operation and return the canonical CLI envelope. */
 export function runEvidenceDomain(root: string, command: CliCommand, request: CliRequestInput): CliEnvelope {
   if (command.operation !== 'publish' && command.operation !== 'read') {
@@ -186,30 +225,29 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
     // parent Pi session's own events (+ the existing minimal capture entries)
     // into a call-scoped, session-isolated view. `process.env` is only READ;
     // nothing derived is ever exported back to it.
-    const prepared = resolveEvidencePublishContext(root, process.env);
+    // S53-A-T01 / PO-S53-A-01: the raw locator value is read ONCE here so the
+    // absent state can be forwarded as absent AND named (env source) on the
+    // public refusal without a second judgment.
+    const canonicalLocator = process.env[EVIDENCE_CANONICAL_ROOT_ENV];
+    const prepared = resolveEvidencePublishContext(root, process.env, canonicalLocator, publishFocusToken(request));
     try {
-      const publishRequest: EvidencePublishRequest = {
-        family: request.family as EvidencePublishRequest['family'],
-        subject: request.subject as EvidencePublishRequest['subject'],
-        basis: request.basis as EvidencePublishRequest['basis'],
-        event: {
-          event_kind: request.event_kind,
-          payload: request.payload ?? {},
-          binding: (request.binding ?? {}) as EvidencePublishRequest['event']['binding'],
-        },
-        expected_git_basis: (request.expected_git_basis ?? {}) as unknown as EvidencePublishRequest['expected_git_basis'],
-      };
+      const publishRequest = publishRequestFromCli(request);
       const result = publishEvidenceUnit(root, publishRequest, prepared.context);
       if (result.no_write === true) {
         return errorEnvelope(command, 'EVIDENCE.NO_WRITE', result.no_write_reason ?? 'evidence publish refused (typed no-write)');
       }
-      return okEnvelope(command, result);
+      // (S88-B-T01 / PO-S88-06 / E2E-93) The EXISTING publish admission + unit
+      // validation has already accepted this result. The result-time guidance is
+      // added AFTER it as a read-only, non-durable pointer; an idempotent replay
+      // records no new arrival and therefore adds none.
+      const guidance = result.idempotent === true ? undefined : deriveResultTimeGuidance(request.payload);
+      return withResultTimeGuidance(okEnvelope(command, result), guidance);
     } catch (error) {
       if (error instanceof EvidencePublishError) {
         // claim-3 (public failure state): the library's ACTUAL
         // head/index/worktree/published report is carried onto the public
         // typed persistence outcome — never dropped at the CLI boundary.
-        const code = failureCode(error.code);
+        const code = evidenceRequestFailureCode(error.code);
         // S41-A-T01 / PO-S41-A-03: when this call's own on-demand preparation
         // already failed typed, the public reason keeps that distinguishable
         // inner code + cause (a parse failure is never presented as a merely
@@ -221,7 +259,13 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
         const message =
           code === 'EVIDENCE.INTAKE_REJECTED'
             ? intakeDiagnosis(prepared.intake, error.message, dispatchToken)
-            : error.message;
+            : // S53-A-T01 / PO-S53-A-01: a ROOT_UNSAFE refusal of a publish that
+              // carried NO locator keeps its missing-class attribution (the env
+              // locator source), never a target-root identity framing. A PRESENT
+              // locator's refusal already carries its own value attribution.
+              canonicalLocator === undefined && code === 'EVIDENCE.ROOT_UNSAFE'
+              ? `${error.message}${missingCanonicalRootNote()}`
+              : error.message;
         return errorEnvelope(command, code, message, error.report);
       }
       return errorEnvelope(command, 'EVIDENCE.RUNTIME_FAILURE', errorMessage(error));
@@ -240,8 +284,15 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
   // admission obligation. The canonical-root locator comes from the
   // process/Host context (addressing only); absent → typed no-write
   // (ROOT_UNSAFE), never a skipped guard.
+  // S53-A-T01 / PO-S53-A-01: the locator keeps its ABSENT state. An unset env
+  // locator is a MISSING admission input — named as such (the env source that
+  // addresses the canonical root, never `--project-root`), never collapsed into
+  // an empty string value that would be judged as a broken target root.
+  const canonicalRoot = process.env[EVIDENCE_CANONICAL_ROOT_ENV];
+  if (canonicalRoot === undefined) {
+    return errorEnvelope(command, 'EVIDENCE.ROOT_UNSAFE', `evidence read was given no canonical root locator: the canonical root is addressed by the process env ${EVIDENCE_CANONICAL_ROOT_ENV} (never by \`--project-root\`), and that env locator was not provided (missing admission input, not a target root identity failure), so the S11-B-T07 legal target root judgment on ${JSON.stringify(root)} cannot run — typed no-write before any read (PO-S11-B-14a)`);
+  }
   try {
-    const canonicalRoot = process.env[EVIDENCE_CANONICAL_ROOT_ENV] ?? '';
     assertLegalTargetRoot(root, canonicalRoot);
   } catch (error) {
     if (error instanceof SourceAdmissionError) {
@@ -250,6 +301,13 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
       }
       if (error.code === 'ADMISSION.ROOT_UNINITIALIZED') {
         return errorEnvelope(command, 'EVIDENCE.ROOT_UNINITIALIZED', `target root ${JSON.stringify(root)} does not satisfy the mechanism initialization/safe-write precondition (S11-B-T07 legal target root admission ${error.code}: ${error.message}) — typed no-write before any read (PO-S11-B-14a)`);
+      }
+      if (error.code === 'ADMISSION.REQUEST_INVALID') {
+        // S53-A-T01 / PO-S53-A-01: the judgment refused the locator VALUE itself
+        // (empty / not an exact Git toplevel / an unresolvable path) — the public
+        // reason is attributed to the canonical root locator value, never to the
+        // target root's identity.
+        return errorEnvelope(command, 'EVIDENCE.ROOT_UNSAFE', `the canonical root locator ${EVIDENCE_CANONICAL_ROOT_ENV} value ${JSON.stringify(canonicalRoot)} is not a legal canonical root (S11-B-T07 legal target root admission ${error.code}: ${error.message}) — the refusal is attributed to the canonical root locator's VALUE, not to the target root's identity, typed no-write before any read (PO-S11-B-14a)`);
       }
       return errorEnvelope(command, 'EVIDENCE.ROOT_UNSAFE', `target root ${JSON.stringify(root)} cannot establish a legal safe-write identity (S11-B-T07 admission ${error.code}: ${error.message}) — typed no-write before any read (PO-S11-B-14a)`);
     }
@@ -267,7 +325,7 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
     return okEnvelope(command, unit);
   } catch (error) {
     if (error instanceof EvidenceError) {
-      return errorEnvelope(command, failureCode(error.code), error.message);
+      return errorEnvelope(command, evidenceRequestFailureCode(error.code), error.message);
     }
     return errorEnvelope(command, 'EVIDENCE.RUNTIME_FAILURE', errorMessage(error));
   }

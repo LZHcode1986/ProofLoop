@@ -1,6 +1,6 @@
 /**
  * Deterministic Git Integration transaction for the public `proofloop
- * integration apply` command (.agents/contracts/brain/integration.md is the
+ * integration apply` command (.agents/contracts/brain/automation/integration.md is the
  * semantic source for the closed request schema, the mechanical validation
  * order and the canonical commit message).
  *
@@ -27,9 +27,12 @@
  *  5. diff check: `git diff --check` on the candidate patch;
  *  6. conflict precheck: a three-way application of the candidate patch onto
  *     the current HEAD tree must be conflict-free (`git merge-tree
- *     --write-tree --merge-base=<base> <HEAD> <candidate>`); any genuine
- *     conflict fails with INTEGRATION.CONFLICT before any HEAD/index/worktree
- *     write;
+ *     --write-tree --merge-base=<base> <HEAD> <candidate>`). Only Git's own
+ *     CONFLICT exit (1) produces `INTEGRATION.CONFLICT` before any
+ *     HEAD/index/worktree write — and that refusal carries the structured
+ *     handback (`IntegrationConflictEvidence`: the verified Stage HEAD,
+ *     candidate ref/SHA and base SHA of this very call); any other non-zero
+ *     exit is a Git read failure, never a conflict;
  *  7. apply & commit: deterministic single staged apply (`git apply --3way
  *     --index`), re-verify the staged set equals the declared paths and
  *     `diff --check` passes, then commit with the canonical message
@@ -50,6 +53,54 @@ import * as path from 'node:path';
 import { canonicalPathWithinRoot } from './path-guard';
 import { readGitHead, resolveGitRoot } from './git-source';
 import { MaintenanceSeamError, readBranchIdentity, rootRelativeWorktreeIdentity, verifyMaintenanceBindingTuple, verifyMaintenanceQuarantine } from './mes/maintenance-seam';
+
+/**
+ * (S100-F-T01 / PO-S100-F-01; STATIC-40 / Integration contract D.1) The closed
+ * execution modes of one Integration transaction.
+ */
+export type IntegrationExecutionMode = 'NORMAL' | 'MES_MAINTENANCE';
+
+/**
+ * The `expected_worktree` TARGET of each execution mode — this module is the
+ * Git request owner of `integration apply`, so the declaration of "which
+ * worktree does the transaction run in" lives here. The record is TOTAL over
+ * the closed mode set; `diagnostic_label` is the ownership phrase a wrong-side
+ * refusal names (never re-typed at the refusal) and `expected_worktree` is the
+ * operator-facing meaning the stage-sequence catalog's owner-declaration step
+ * carries for Brain.
+ */
+export interface IntegrationExpectedWorktreeTarget {
+  readonly ownership: 'primary-worktree' | 'maintenance-evidence-worktree';
+  /** Ownership phrase a wrong-side refusal names. */
+  readonly diagnostic_label: string;
+  /** Operator-facing meaning of `expected_worktree` for this execution mode. */
+  readonly expected_worktree: string;
+}
+
+/**
+ * Held by reference (never a copy, never frozen): the Integration request-shape
+ * collector reads THIS declaration at call time, so a re-bound declaration
+ * moves the refusal message with it. The stage-sequence catalog's
+ * owner-declaration step (integration apply) carries the same two branches as a
+ * pointer note; the machine semantics — the mode/target refusal — stay here.
+ */
+export const INTEGRATION_EXPECTED_WORKTREE_TARGETS: Readonly<
+  Record<IntegrationExecutionMode, IntegrationExpectedWorktreeTarget>
+> = {
+  NORMAL: {
+    ownership: 'primary-worktree',
+    diagnostic_label: 'the canonical Project Root (主仓)',
+    expected_worktree:
+      '主仓（canonical Project Root）：NORMAL integration 的机械事务在主仓执行；expected_worktree 可省略或必须为 "."，任何其它目标在写前 typed 拒绝',
+  },
+  MES_MAINTENANCE: {
+    ownership: 'maintenance-evidence-worktree',
+    diagnostic_label: 'the authorized isolated maintenance evidence worktree',
+    expected_worktree:
+      '已授权维护例外：MES_MAINTENANCE integration 只在中立的 isolated maintenance evidence worktree（非 "."）执行——维护绑定精确元组与 physical quarantine 先校验，主仓与受保护工作树在写前 typed 拒绝',
+  },
+};
+
 export interface IntegrationRequest {
   readonly expected_head: string;
   readonly expected_branch: string;
@@ -63,7 +114,7 @@ export interface IntegrationRequest {
    * Defaults to NORMAL for direct seam callers; the public CLI enforces the
    * closed required schema.
    */
-  readonly execution_mode?: 'NORMAL' | 'MES_MAINTENANCE';
+  readonly execution_mode?: IntegrationExecutionMode;
   /** Root-relative mode-specific target worktree ('.' for NORMAL). */
   readonly expected_worktree?: string;
   /**
@@ -76,7 +127,7 @@ export interface IntegrationRequest {
 
 export interface IntegrationResult {
   /** Integration Contract (D.1) handoff: the executed mode + target. */
-  readonly execution_mode: 'NORMAL' | 'MES_MAINTENANCE';
+  readonly execution_mode: IntegrationExecutionMode;
   readonly expected_worktree: string;
   readonly pre_integration_head: string;
   readonly commit_sha: string;
@@ -85,6 +136,38 @@ export interface IntegrationResult {
   readonly candidate_ref: string;
   readonly candidate_base_ref: string;
   readonly dirty_after: readonly string[];
+}
+
+/**
+ * (S95-B-T01 / PO-S95-B-02; `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`
+ * 「冲突授权」) The structured, re-readable evidence of ONE real three-way
+ * conflict — the `INTEGRATION.CONFLICT` handback this transaction actually
+ * verified, not a caller-supplied value.
+ *
+ * `expected_head` is the Stage HEAD the three-way precheck ran against (the
+ * same reading the `expected_head` precheck proved), `candidate_ref` /
+ * `candidate_sha` are the resolved candidate identity, and `base_sha` is the
+ * resolved `candidate_base_ref` — the merge base of the failed application.
+ * Protected-lane recovery consumes exactly this tuple; every other typed
+ * failure (drift, non-ancestor, Git read error) carries no tuple, so it can
+ * never be mistaken for an authorization.
+ */
+export interface IntegrationConflictEvidence {
+  readonly stage: string;
+  readonly slice: string;
+  readonly execution_mode: IntegrationExecutionMode;
+  /** Root-relative target worktree identity the call named ('.' for NORMAL). */
+  readonly expected_worktree: string;
+  /** The Stage HEAD verified at the conflict check (== the request's expected_head). */
+  readonly expected_head: string;
+  readonly candidate_ref: string;
+  /** The commit `candidate_ref` resolved to in this transaction. */
+  readonly candidate_sha: string;
+  readonly candidate_base_ref: string;
+  /** The commit `candidate_base_ref` resolved to (the three-way merge base). */
+  readonly base_sha: string;
+  /** The candidate patch's exact changed-path set, sorted. */
+  readonly changed_files: readonly string[];
 }
 
 export type IntegrationErrorCode =
@@ -102,15 +185,24 @@ export type IntegrationErrorCode =
   | 'INTEGRATION.CONFLICT'
   | 'INTEGRATION.QUARANTINE_VIOLATED'
   | 'INTEGRATION.COMMIT_FAILED'
-  | 'INTEGRATION.POST_COMMIT_INVALID';
+  | 'INTEGRATION.POST_COMMIT_INVALID'
+  | 'INTEGRATION.PRECONDITION_UNPROVEN';
 
 export class IntegrationError extends Error {
   public readonly code: IntegrationErrorCode;
+  /**
+   * (S95-B-T01 / PO-S95-B-02) Present EXACTLY on a real three-way
+   * `INTEGRATION.CONFLICT`, carrying the tuple this transaction verified. No
+   * other refusal path sets it: a drift / non-ancestor / Git read failure can
+   * never be replayed as a conflict authorization.
+   */
+  public readonly conflict?: IntegrationConflictEvidence;
 
-  constructor(code: IntegrationErrorCode, message: string) {
+  constructor(code: IntegrationErrorCode, message: string, conflict?: IntegrationConflictEvidence) {
     super(message);
     this.name = 'IntegrationError';
     this.code = code;
+    if (conflict !== undefined) this.conflict = conflict;
   }
 }
 
@@ -134,13 +226,36 @@ const MAINTENANCE_PROTECTED_WORKTREES = new Set([
   '.proofloop/worktrees/S06-S06-C',
   '.proofloop/worktrees/S06-S06-D',
 ]);
-function fail(code: IntegrationErrorCode, message: string): never {
-  throw new IntegrationError(code, message);
+function fail(code: IntegrationErrorCode, message: string, conflict?: IntegrationConflictEvidence): never {
+  throw new IntegrationError(code, message, conflict);
 }
 
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+/**
+ * The explicit stdout/stderr ceiling of every `git` child this module runs.
+ *
+ * The child-process runner otherwise inherits Node's 1 MiB default, so a
+ * candidate patch of a few megabytes — or its `--binary` form — overflows the
+ * buffer and fails as a bare spawn ENOBUFS before the transaction can read it.
+ * This is the same 64 MiB ceiling the other runtime git readers already declare.
+ */
+const GIT_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * A maxBuffer overflow surfaces as a bare spawn failure whose only text is
+ * `ENOBUFS`, which names neither the ceiling nor why the command was run. Map
+ * it to a readable integration failure; every other git failure keeps the
+ * previous text exactly.
+ */
+function gitFailureText(args: readonly string[], error: unknown): string {
+  const overflow = (error as { code?: unknown }).code === 'ENOBUFS';
+  return overflow
+    ? `git ${args.join(' ')} failed: the git output overflowed the ${GIT_OUTPUT_MAX_BYTES}-byte buffer ceiling; ENOBUFS means the patch is larger than the integration transaction can hold`
+    : `git ${args.join(' ')} failed: ${errorText(error)}`;
 }
 
 function runGit(root: string, args: readonly string[], code: IntegrationErrorCode): string {
@@ -149,9 +264,10 @@ function runGit(root: string, args: readonly string[], code: IntegrationErrorCod
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
     });
   } catch (error) {
-    fail(code, `git ${args.join(' ')} failed: ${errorText(error)}`);
+    fail(code, gitFailureText(args, error));
   }
 }
 
@@ -163,9 +279,10 @@ function runGitInput(root: string, args: readonly string[], input: string, code:
       encoding: 'utf8',
       input,
       stdio: ['pipe', 'pipe', 'pipe'],
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
     });
   } catch (error) {
-    fail(code, `git ${args.join(' ')} failed: ${errorText(error)}`);
+    fail(code, gitFailureText(args, error));
   }
 }
 
@@ -176,11 +293,52 @@ function gitExit(root: string, args: readonly string[]): number {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
     });
     return 0;
   } catch (error) {
     const status = (error as { status?: number }).status;
     return typeof status === 'number' ? status : 1;
+  }
+}
+
+/**
+ * (S95-B-T01 / PO-S95-B-02; CV CE-1 bounded repair) Run one read-only git child
+ * and report its OWN exit status WITH the failure text instead of collapsing
+ * every failure into "failed". The conflict precheck needs exactly this:
+ * `git merge-tree --write-tree` exits 1 on a GENUINE conflict, 0 on a clean
+ * merge, and any OTHER outcome is a READ failure (e.g. 128 "unable to read
+ * tree"). A child that NEVER exited itself — killed by a signal, or a spawn
+ * failure such as ENOENT / ENOBUFS — has no numeric status at all (`status`
+ * null, `signal` set), so it must NOT be folded into "exit 1": that would let a
+ * dead child authorize the conflict branch. `status: undefined` therefore means
+ * "the Git read could not decide anything", never a conflict.
+ */
+interface GitOutcome {
+  /** The child's own numeric exit status; `undefined` when it never exited (signal / spawn failure). */
+  readonly status: number | undefined;
+  /** The POSIX signal that killed the child, when any. */
+  readonly signal?: string;
+  readonly stderr: string;
+}
+function runGitOutcome(root: string, args: readonly string[]): GitOutcome {
+  try {
+    execFileSync('git', [...args], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    });
+    return { status: 0, stderr: '' };
+  } catch (error) {
+    const status = (error as { status?: unknown }).status;
+    const signal = (error as { signal?: unknown }).signal;
+    const stderr = (error as { stderr?: unknown }).stderr;
+    return {
+      status: typeof status === 'number' ? status : undefined,
+      ...(typeof signal === 'string' && signal.length > 0 ? { signal } : {}),
+      stderr: typeof stderr === 'string' && stderr.trim().length > 0 ? stderr.trim() : errorText(error),
+    };
   }
 }
 
@@ -190,10 +348,16 @@ function isProtectedPath(relative: string): boolean {
     relative.startsWith('.git/') ||
     relative === '.proofloop' ||
     relative.startsWith('.proofloop/') ||
-    // Read-only archive root (PO-S32-D-03): only the controlled artifact-archive
-    // transaction may write delivery/archive — integration never can.
+    // Read-only archive roots: only the controlled artifact-archive transaction
+    // may write delivery/archive (PO-S32-D-03) — the same root carries the
+    // current Map archive face, writable only by the controlled map-archive
+    // pure-rename transaction (commit-boundary.md) — and the legacy Map
+    // generation-directory root is read-only for every writer. Integration
+    // never can write either.
     relative === 'delivery/archive' ||
-    relative.startsWith('delivery/archive/')
+    relative.startsWith('delivery/archive/') ||
+    relative === 'delivery/stage-map-archive' ||
+    relative.startsWith('delivery/stage-map-archive/')
   );
 }
 
@@ -318,6 +482,108 @@ function assertExactSet(actual: readonly string[], expected: readonly string[], 
   }
 }
 
+/** One independently judgeable shape finding of the Integration request. */
+export interface IntegrationRequestShapeFinding {
+  readonly code: IntegrationErrorCode;
+  readonly message: string;
+}
+
+/**
+ * (S94-E-T01 / PO-S94-E-01, round-3 CV) `skipFields`: the request fields the
+ * CALLER's request-root layer already refused. A skipped field has exactly ONE
+ * owner (that layer), so this collector does not judge it again — its value is
+ * not the caller's value any more. Omitted by `applyIntegration` (the
+ * transaction's own first-fail projection is unchanged).
+ */
+export interface IntegrationRequestShapeOptions {
+  readonly skipFields?: ReadonlySet<string>;
+}
+
+/**
+ * (S94-E-T01 / PO-S94-E-01; contracts §1.1「同一对象报全」) The Integration
+ * request's OWN pre-read shape, COLLECT-ALL, in the pre-patch judgement order:
+ * the closed static fields, the declared paths (the same owner normalization the
+ * transaction uses) and the mode / target consistency rules. Every judgement
+ * that needs the real repository (branch / head / candidate resolution, the
+ * maintenance tuple and its physical quarantine) keeps its own position inside
+ * `applyIntegration` — those can only be decided under the transaction.
+ */
+export function collectIntegrationRequestShapeFindings(
+  root: string,
+  request: IntegrationRequest,
+  options: IntegrationRequestShapeOptions = {},
+): readonly IntegrationRequestShapeFinding[] {
+  const findings: IntegrationRequestShapeFinding[] = [];
+  const push = (message: string): void => {
+    findings.push({ code: 'INTEGRATION.REQUEST_INVALID', message });
+  };
+  // (S94-E-T01 / PO-S94-E-01, round-3 CV) ONE owner per request field: a field
+  // the CALLER's request-root layer already refused (its own type / enum /
+  // requiredness finding) is not judged here again — the value is not the
+  // caller's value any more, so the owner's rules cannot be applied to it.
+  // `applyIntegration` passes no options (the transaction keeps its own
+  // first-fail projection byte for byte).
+  const skip = options.skipFields ?? new Set<string>();
+  if (!skip.has('stage') && !STAGE_RE.test(request.stage)) push(`stage must match /^S\\d+$/, received "${request.stage}"`);
+  if (!skip.has('slice') && !SLICE_RE.test(request.slice)) push(`slice must be a canonical identifier, received "${request.slice}"`);
+  if (!skip.has('expected_head') && !SHA_RE.test(request.expected_head)) push('expected_head must be a full lowercase Git SHA');
+  if (!skip.has('expected_branch') && (request.expected_branch === undefined || request.expected_branch.length === 0)) {
+    push('expected_branch must be a non-empty branch name');
+  }
+  if (!skip.has('candidate_ref') && (request.candidate_ref === undefined || request.candidate_ref.length === 0)) {
+    push('candidate_ref must be a non-empty Git ref');
+  }
+  if (
+    !skip.has('candidate_base_ref') &&
+    (request.candidate_base_ref === undefined || request.candidate_base_ref.length === 0)
+  ) {
+    push('candidate_base_ref must be a non-empty Git ref');
+  }
+  // The declared-path layer is the SAME owner normalization (`requirePaths`)
+  // the transaction runs; its first refusal is one finding (it has no second
+  // rule of its own).
+  if (!skip.has('paths')) {
+    try {
+      requirePaths(root, request.paths);
+    } catch (error) {
+      if (!(error instanceof IntegrationError)) throw error;
+      findings.push({ code: error.code, message: error.message });
+    }
+  }
+  // The mode and everything derived from it: without a legal `execution_mode`
+  // (or when the root layer refused it) neither the consistency rules nor the
+  // requiredness of a mode-specific field are judgeable — never guessed.
+  const mode = request.execution_mode ?? 'NORMAL';
+  if (!skip.has('execution_mode')) {
+    if (mode !== 'NORMAL' && mode !== 'MES_MAINTENANCE') {
+      push(`execution_mode must be one of NORMAL | MES_MAINTENANCE, received ${JSON.stringify(mode)}`);
+    } else {
+      const expectedWorktree = request.expected_worktree ?? '.';
+      // maintenance_binding is MES_MAINTENANCE-only: present under NORMAL is a
+      // closed-schema violation (zero-write).
+      if (mode !== 'MES_MAINTENANCE' && request.maintenance_binding !== undefined && !skip.has('maintenance_binding')) {
+        push('maintenance_binding is only valid under execution_mode MES_MAINTENANCE');
+      }
+      if (!skip.has('expected_worktree')) {
+        if (mode === 'NORMAL') {
+          if (expectedWorktree !== '.') {
+            push(
+              `expected_worktree belongs to ${INTEGRATION_EXPECTED_WORKTREE_TARGETS.NORMAL.diagnostic_label} under NORMAL integration and must be "." — received ${JSON.stringify(expectedWorktree)}`,
+            );
+          }
+        } else if (expectedWorktree === '.') {
+          push(
+            `expected_worktree belongs to ${INTEGRATION_EXPECTED_WORKTREE_TARGETS.MES_MAINTENANCE.diagnostic_label} under ${mode} integration and must not be "." — received ${JSON.stringify(expectedWorktree)}`,
+          );
+        }
+      }
+      if (mode === 'MES_MAINTENANCE' && request.maintenance_binding === undefined && !skip.has('maintenance_binding')) {
+        push('MES_MAINTENANCE integration requires a maintenance_binding (frozen/forensic/audit exact tuple)');
+      }
+    }
+  }
+  return findings;
+}
 /**
  * Apply one deterministic Integration transaction. The caller (Brain/Host)
  * owns the ready judgment (CV `PASS` + durable candidate ref); this function
@@ -325,52 +591,23 @@ function assertExactSet(actual: readonly string[], expected: readonly string[], 
  * facts. It never deletes the candidate ref.
  */
 export function applyIntegration(root: string, request: IntegrationRequest): IntegrationResult {
-  // ---- Closed static request validation (no Git access, fail fast) ----
-  if (!STAGE_RE.test(request.stage)) {
-    fail('INTEGRATION.REQUEST_INVALID', `stage must match /^S\\d+$/, received "${request.stage}"`);
-  }
-  if (!SLICE_RE.test(request.slice)) {
-    fail('INTEGRATION.REQUEST_INVALID', `slice must be a canonical identifier, received "${request.slice}"`);
-  }
-  if (!SHA_RE.test(request.expected_head)) {
-    fail('INTEGRATION.REQUEST_INVALID', 'expected_head must be a full lowercase Git SHA');
-  }
-  if (request.expected_branch === undefined || request.expected_branch.length === 0) {
-    fail('INTEGRATION.REQUEST_INVALID', 'expected_branch must be a non-empty branch name');
-  }
-  if (request.candidate_ref === undefined || request.candidate_ref.length === 0) {
-    fail('INTEGRATION.REQUEST_INVALID', 'candidate_ref must be a non-empty Git ref');
-  }
-  if (request.candidate_base_ref === undefined || request.candidate_base_ref.length === 0) {
-    fail('INTEGRATION.REQUEST_INVALID', 'candidate_base_ref must be a non-empty Git ref');
-  }
+  // (S94-E-T01 / PO-S94-E-01) The request's OWN static shape and its
+  // mode / target consistency come from the ONE collector below — the same
+  // source the common rejection assembly reads. Its first finding is the
+  // pre-patch refusal (byte for byte); every judgement that needs the real
+  // repository keeps its position after this point.
+  const shapeFindings = collectIntegrationRequestShapeFindings(root, request);
+  if (shapeFindings.length > 0) fail(shapeFindings[0].code, shapeFindings[0].message);
   const declared = requirePaths(root, request.paths);
 
   // ---- 1. Mode / target resolution + canonical Git facts / prechecks
   //         (zero-write; any failure before the staged apply leaves
   //         HEAD/index/worktree byte-identical) ----
   const mode = request.execution_mode ?? 'NORMAL';
-  if (mode !== 'NORMAL' && mode !== 'MES_MAINTENANCE') {
-    fail('INTEGRATION.REQUEST_INVALID', `execution_mode must be one of NORMAL | MES_MAINTENANCE, received ${JSON.stringify(mode)}`);
-  }
   const expectedWorktree = request.expected_worktree ?? '.';
-  // maintenance_binding is MES_MAINTENANCE-only: present under NORMAL is a
-  // closed-schema violation (zero-write).
-  if (mode !== 'MES_MAINTENANCE' && request.maintenance_binding !== undefined) {
-    fail('INTEGRATION.REQUEST_INVALID', 'maintenance_binding is only valid under execution_mode MES_MAINTENANCE');
-  }
-  if (mode === 'NORMAL') {
-    if (expectedWorktree !== '.') {
-      fail('INTEGRATION.REQUEST_INVALID', 'NORMAL integration targets the current Stage worktree — expected_worktree must be "."');
-    }
-  } else {
-    if (expectedWorktree === '.') {
-      fail('INTEGRATION.REQUEST_INVALID', `${mode} integration must target an isolated evidence worktree — expected_worktree must not be "."`);
-    }
-    if (mode === 'MES_MAINTENANCE') {
-      if (request.maintenance_binding === undefined) {
-        fail('INTEGRATION.REQUEST_INVALID', 'MES_MAINTENANCE integration requires a maintenance_binding (frozen/forensic/audit exact tuple)');
-      }
+  // maintenance_binding / target consistency are part of the collector above:
+  // only the judgements that need the real repository remain here.
+  if (mode === 'MES_MAINTENANCE') {
       try {
         verifyMaintenanceBindingTuple(root, request.maintenance_binding);
       } catch (error) {
@@ -391,7 +628,6 @@ export function applyIntegration(root: string, request: IntegrationRequest): Int
         }
         throw error;
       }
-    }
   }
 
   const gitRoot = (() => {
@@ -511,13 +747,53 @@ export function applyIntegration(root: string, request: IntegrationRequest): Int
   runGit(target, ['diff', '--check', candidateBaseSha, candidateSha], 'INTEGRATION.DIFF_INVALID');
 
   // ---- 6. Conflict precheck: three-way application onto the current HEAD
-  // tree. `git merge-tree --write-tree` computes the merge (exit 1 on
-  // genuine conflict) WITHOUT touching HEAD/index/worktree; the current
-  // Stage worktree stays byte-identical on failure. ----
-  if (gitExit(target, ['merge-tree', '--quiet', '--write-tree', '--merge-base', candidateBaseSha, preIntegrationHead, candidateSha]) !== 0) {
+  // tree. `git merge-tree --write-tree` computes the merge (exit 1 on a
+  // GENUINE conflict) WITHOUT touching HEAD/index/worktree; the current Stage
+  // worktree stays byte-identical on failure. Only Git's OWN numeric conflict
+  // exit (1) authorizes the conflict branch: a read failure (exit 128 etc.) AND
+  // a child that never exited itself (signal death / spawn ENOENT / ENOBUFS,
+  // `status: undefined`) are typed Git read failures, so neither can ever be
+  // replayed as a real conflict. ----
+  const conflictCheck = runGitOutcome(target, [
+    'merge-tree',
+    '--quiet',
+    '--write-tree',
+    '--merge-base',
+    candidateBaseSha,
+    preIntegrationHead,
+    candidateSha,
+  ]);
+  if (conflictCheck.status === 1) {
     fail(
       'INTEGRATION.CONFLICT',
       'candidate patch conflicts with the current Stage HEAD (three-way precheck failed); no Git write was performed',
+      {
+        stage: request.stage,
+        slice: request.slice,
+        execution_mode: mode,
+        expected_worktree: expectedWorktree,
+        expected_head: preIntegrationHead,
+        candidate_ref: request.candidate_ref,
+        candidate_sha: candidateSha,
+        candidate_base_ref: request.candidate_base_ref,
+        base_sha: candidateBaseSha,
+        changed_files: [...patchCanonical].sort(),
+      },
+    );
+  }
+  if (conflictCheck.status !== 0) {
+    // (CV CE-1 bounded repair) A child that never exited (signal death / spawn
+    // failure) has NO numeric status — it is a Git read failure, never a
+    // conflict. Folding it into "exit 1" let a dead child authorize recovery.
+    const cause =
+      conflictCheck.status === undefined
+        ? `the git child did not exit itself${
+            conflictCheck.signal !== undefined ? ` (killed by signal ${conflictCheck.signal})` : ''
+          }${conflictCheck.stderr.length > 0 ? `: ${conflictCheck.stderr}` : ''}`
+        : `exit status ${conflictCheck.status} (${conflictCheck.stderr})`;
+    fail(
+      'INTEGRATION.GIT_UNAVAILABLE',
+      `git merge-tree could not decide the three-way application — ${cause}; a Git read/spawn failure is never a conflict, no Git write was performed`,
     );
   }
 
@@ -638,11 +914,12 @@ export function recomputeAppliedTree(
         cwd: root,
         encoding: 'utf8',
         stdio: ['pipe', 'pipe', 'pipe'],
+        maxBuffer: GIT_OUTPUT_MAX_BYTES,
         env,
         ...(input === undefined ? {} : { input }),
       });
     } catch (error) {
-      fail(code, `git ${args.join(' ')} failed: ${errorText(error)}`);
+      fail(code, gitFailureText(args, error));
     }
   };
   try {
@@ -655,25 +932,62 @@ export function recomputeAppliedTree(
 }
 
 /**
+ * The mechanical presence of a root-relative lane worktree, as THREE states.
+ *
+ * FR-006 / `tech-spec/contracts.md#/entities/cleanup-worktree-readability-gate-contract`
+ * (§4.5): the cleanup gate must tell "definitely absent" apart from "cannot be
+ * determined". `unreadable` carries the FAILING INPUT and the REASON so the
+ * consuming gate can report both in its typed no-write; it is never folded into
+ * `absent`.
+ */
+export type GitWorktreePresence =
+  | { readonly state: 'present' }
+  | { readonly state: 'absent' }
+  | { readonly state: 'unreadable'; readonly input: string; readonly reason: string };
+
+/**
  * Whether a root-relative path is currently a registered Git worktree.
  *
  * Read-only: it asks Git for the worktree list. A removed / closed lane
- * worktree therefore reports `false`, which is what the cleanup gate requires.
+ * worktree therefore reports `absent`, which is what the cleanup gate requires.
+ * A path that cannot be resolved inside the project root, a failing
+ * `git worktree list`, and an output that carries no readable `worktree`
+ * record are all `unreadable` (never `absent`).
  */
-export function isGitWorktreePresent(root: string, worktreeRef: string): boolean {
+export function readGitWorktreePresence(root: string, worktreeRef: string): GitWorktreePresence {
+  const input = `canonical root-relative worktree path ${JSON.stringify(worktreeRef)} under ${JSON.stringify(root)}`;
   const target = canonicalPathWithinRoot(root, worktreeRef);
-  if (target === null) return false;
+  if (target === null) {
+    return {
+      state: 'unreadable',
+      input,
+      reason: 'path resolution failed (the path escapes the project root trust boundary, or a component is unreadable)',
+    };
+  }
+  const listInput = `git worktree list --porcelain in ${JSON.stringify(root)}`;
   let list: string;
   try {
     list = runGit(root, ['worktree', 'list', '--porcelain'], 'INTEGRATION.GIT_UNAVAILABLE');
-  } catch {
-    return false;
+  } catch (error) {
+    const reason = error instanceof IntegrationError ? `${error.code}: ${error.message}` : errorText(error);
+    return { state: 'unreadable', input: listInput, reason };
   }
   const normalized = path.resolve(target);
+  const entries: string[] = [];
   for (const line of list.split('\n')) {
     if (!line.startsWith('worktree ')) continue;
-    const entry = path.resolve(line.slice('worktree '.length).trim());
-    if (entry === normalized) return true;
+    const entry = line.slice('worktree '.length).trim();
+    if (entry.length === 0) {
+      return { state: 'unreadable', input: listInput, reason: `the output carries an empty "worktree" record (${JSON.stringify(line)})` };
+    }
+    entries.push(path.resolve(entry));
   }
-  return false;
+  if (entries.length === 0) {
+    return {
+      state: 'unreadable',
+      input: listInput,
+      reason: `the output carries no readable "worktree" record (${JSON.stringify(list.slice(0, 200))})`,
+    };
+  }
+  return entries.includes(normalized) ? { state: 'present' } : { state: 'absent' };
 }

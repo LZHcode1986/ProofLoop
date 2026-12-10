@@ -3,8 +3,8 @@
  * acceptance.
  *
  * ONE high-level semantic event `execute.task_result.accept` (R3-A / G6,
- * ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity / §4.3 /
- * §5.1, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
+ * ADR-026 / E2E-33 / STATIC-41, .agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity / §4.3 /
+ * §5.1, .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary).
  *
  * Brain owns whether a fresh Worker Task Result is accepted and whether the
  * lane continues or pauses; Runtime only verifies that the requested
@@ -21,7 +21,7 @@
  *     completion, so it is not a materializable acceptance);
  *   - the current Slice-lane action token (`lane_action_token`, Brain-held
  *     opaque token; the submitted result's token must equal it — the token is
- *     NOT durable, .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier).
+ *     NOT durable, .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier).
  *
  * Runtime derives (never caller-supplied):
  *   - the current open delivery cycle and the current accepted Plan
@@ -44,12 +44,12 @@
  *     TASK_COMPLETE projection write was lost, the equivalent ACK is still
  *     re-emitted and the projection is safely re-derived from that Result bound
  *     to the exact current attempt/task — never inferred from a bare fact
- *     (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier, E2E-36);
+ *     (.agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier, E2E-36);
  *   - the real submission Task fact, minted ONLY as the successor of a
  *     durably recorded IN_PROGRESS start; a record-gap Task (durable PLANNED
  *     or no durable process fact) completes directly without fabricating the
  *     missing PLANNED / IN_PROGRESS / TASK_RESULT_SUBMITTED history
- *     (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier / .agents/contracts/framework/execution.md#/entities/stage-readiness);
+ *     (.agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier / .agents/contracts/brain/automation/execution.md#/entities/stage-readiness);
  *   - the closed TASK_RESULT_ACK envelope via the existing ACK builder over
  *     the durable facts — Brain never supplies raw `durableFacts`.
  *
@@ -62,7 +62,7 @@
  *     obligation classification is IMPLEMENTATION_MISSING (an EXISTING_SEAM
  *     seam Task is already satisfied and never re-completed through a new
  *     implementation Result — mixed Slice authorizes only its missing Tasks,
- *     .agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier);
+ *     .agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read / .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier);
  *   - the Task is already TASK_COMPLETE (cannot re-accept);
  *   - the lane token is stale (submitted token != current lane token);
  *   - replay with a different payload under the same durable identity is a
@@ -78,8 +78,10 @@ import { canonicalStringify } from '../canonical';
 import {
   resolveCurrentAcceptedGeneration,
   resolveCurrentWorkTip,
+  withResolvedRequestVersionMembers,
 } from './binding';
 import {
+  openCycleDurabilityOfContext,
   resolveCurrentOpenCycle,
 } from './cycle';
 import { verifyProjectReadySupportError } from './terminal';
@@ -91,6 +93,9 @@ import {
   TaskResultValidationError,
 } from '../execute/task-result';
 import { buildTaskFact } from '../execute/lane';
+// (S85-A-T01 / PO-S85-A-02..05) The ONE durable repair carry relation —
+// writer side of the very same module the read side consumes.
+import { validateRepairAcceptance } from '../execute/repair-disposition-carry';
 import { resolveCurrentTaskStatus } from './task-status';
 import {
   isLaneBasisWorktreeReality,
@@ -105,12 +110,71 @@ import type {
 } from './semantic-event';
 import type { MesFactEnvelope, MesGitBasis, MesPlanBinding } from './types';
 import { sourceIdentityDigest, payloadString, isNonEmptyString } from './semantic-event-common';
+import type {
+  EnvelopeFieldDeclaration,
+  EnvelopePresenceCondition,
+} from '../envelope/mechanism';
+import {
+  compareWorkerResultToFrozenOriginal,
+  resolveWorkerResultProvenance,
+  type SourceIntakeWorkerResultProvenance,
+} from '../evidence/source-intake-session';
 
 /** The one Task-Result-acceptance event kind. */
 export const TASK_RESULT_ACCEPT_EVENT_KIND = 'execute.task_result.accept';
 
+/**
+ * (S112-B-T01 / PO-S112-B-01 / PO-S112-B-02) The ONE closed acceptance-control
+ * value declaration of the Task-Result-acceptance payload. The handler below
+ * consumes these SAME constants (never a second hand-written string list) and
+ * the catalog entry links the SAME declaration object to the shape query.
+ */
+const TASK_RESULT_ACCEPT_RESULT_DISPOSITIONS = ['ACCEPTED'] as const;
+const TASK_RESULT_ACCEPT_CONTINUATION_DISPOSITIONS = ['CONTINUE', 'PAUSE'] as const;
+
+/**
+ * `disposition_ref` presence is decided by the durable Task / repair state —
+ * the first acceptance forbids it and only a bounded repair re-acceptance of an
+ * already TASK_COMPLETE Task must carry it — so no payload value can decide it.
+ * The declaration therefore states no static verdict of its own: the shape
+ * query renders a non-literal presence as `conditional`, and the handler's
+ * durable-state gates below stay the acceptance authority.
+ */
+const TASK_RESULT_ACCEPT_DISPOSITION_REF_PRESENCE: EnvelopePresenceCondition = () => 'optional';
+
+const TASK_RESULT_ACCEPT_PAYLOAD_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
+  {
+    name: 'result_disposition',
+    presence: 'required',
+    kind: { kind: 'enum', values: TASK_RESULT_ACCEPT_RESULT_DISPOSITIONS },
+  },
+  {
+    name: 'continuation_disposition',
+    presence: 'required',
+    kind: { kind: 'enum', values: TASK_RESULT_ACCEPT_CONTINUATION_DISPOSITIONS },
+  },
+  {
+    name: 'disposition_ref',
+    presence: TASK_RESULT_ACCEPT_DISPOSITION_REF_PRESENCE,
+    kind: { kind: 'string' },
+  },
+];
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+type TaskResultAcceptResultDisposition = (typeof TASK_RESULT_ACCEPT_RESULT_DISPOSITIONS)[number];
+type TaskResultAcceptContinuationDisposition = (typeof TASK_RESULT_ACCEPT_CONTINUATION_DISPOSITIONS)[number];
+
+/** The value-domain guard the handler and the shape declaration share. */
+function isTaskResultAcceptResultDisposition(value: unknown): value is TaskResultAcceptResultDisposition {
+  return typeof value === 'string' && (TASK_RESULT_ACCEPT_RESULT_DISPOSITIONS as readonly string[]).includes(value);
+}
+
+/** The value-domain guard the handler and the shape declaration share. */
+function isTaskResultAcceptContinuationDisposition(value: unknown): value is TaskResultAcceptContinuationDisposition {
+  return typeof value === 'string' && (TASK_RESULT_ACCEPT_CONTINUATION_DISPOSITIONS as readonly string[]).includes(value);
 }
 
 
@@ -168,14 +232,31 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
   const resultDisposition = event.payload.result_disposition;
   const continuationDisposition = event.payload.continuation_disposition;
 
-  if (resultDisposition !== 'ACCEPTED') {
+  // (S85-A-T01 / PO-S85-A-02 / ADR-056 / execution.md:90) The bounded-repair
+  // carry binding is caller-owned: a repair re-acceptance names the durable
+  // carried disposition it is bound to. It is omitted on every ordinary
+  // acceptance, and a FIRST acceptance may never carry one (see the closure
+  // below). The value is an existing envelope field — no Worker Result field is
+  // added and no result-side supersede edge is introduced.
+  const submittedDispositionRef = event.payload.disposition_ref;
+  if (
+    submittedDispositionRef !== undefined &&
+    (typeof submittedDispositionRef !== 'string' || submittedDispositionRef.length === 0)
+  ) {
+    materializeFail(
+      'invalid-field',
+      `semantic event ${eventKind} requires disposition_ref, when present, to be a non-empty durable disposition ref — no-write`,
+      eventKind,
+    );
+  }
+  if (!isTaskResultAcceptResultDisposition(resultDisposition)) {
     materializeFail(
       'invalid-field',
       `semantic event ${eventKind} requires result_disposition ACCEPTED to materialize an acceptance (REJECTED never writes MES; got ${JSON.stringify(resultDisposition)}) — no-write`,
       eventKind,
     );
   }
-  if (continuationDisposition !== 'CONTINUE' && continuationDisposition !== 'PAUSE') {
+  if (!isTaskResultAcceptContinuationDisposition(continuationDisposition)) {
     materializeFail(
       'invalid-field',
       `semantic event ${eventKind} requires continuation_disposition CONTINUE or PAUSE (control input) — no-write`,
@@ -253,11 +334,47 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
     );
   }
 
+  // (contracts §9.1 `worker-result-provenance-interlock` / E2E-107 / ADR-077)
+  // TRANSMISSION INTEGRITY, before any durable write: the object Brain accepts
+  // must BE the object Brain itself received. The frozen original is resolved
+  // ONLY from this call's own parent-session branch (never a caller self-report,
+  // never a "latest session", never the submitted envelope's own claim). A
+  // branch that carries no inbound Worker Result over Link is not this interlock's
+  // case at all (`no_link_context`): the library seam / pure fixture path keeps
+  // its exact durable output (E2E-33 / STATIC-41 adapter↔library equivalence).
+  const provenance: SourceIntakeWorkerResultProvenance = isNonEmptyString(context.root)
+    ? resolveWorkerResultProvenance(
+        context.root,
+        // The round THIS call closes: its submitted resultId plus the current
+        // Slice-lane actionToken. Another round's delivery names neither, so it
+        // stays an observation of that superseded round.
+        { resultId: validated.resultId, actionToken: laneActionToken },
+        process.env,
+      )
+    : { state: 'no_link_context', reason: 'this write pass carries no canonical project root to address a parent session' };
+  if (provenance.state === 'unresolved') {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} cannot resolve the frozen Worker Result original for resultId ${JSON.stringify(validated.resultId)} (${provenance.code}): ${provenance.reason} — no-write`,
+      eventKind,
+    );
+  }
+  if (provenance.state === 'resolved') {
+    const divergence = compareWorkerResultToFrozenOriginal(provenance.original, rawResult, validated);
+    if (divergence !== undefined) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} submitted Worker Result is not the delivered original (${divergence.member}): ${divergence.detail} (frozen Link delivery ${JSON.stringify(provenance.original.native_key)}) — durable write refused, no-write`,
+        eventKind,
+      );
+    }
+  }
+
   const stageId = validated.stageId;
   const sliceId = validated.sliceId;
   const taskId = validated.taskId;
 
-  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, TASK_RESULT_TEXTS);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, openCycleDurabilityOfContext(context), TASK_RESULT_TEXTS);
   const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle, TASK_RESULT_TEXTS);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
@@ -357,10 +474,15 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
   }
   const workBasis = workTip.git_basis;
   const eventBasis = event.binding.git_basis;
-  if (workBasis === undefined || eventBasis === undefined || typeof eventBasis !== 'object' || eventBasis === null) {
+  if (workBasis === undefined || (eventBasis !== undefined && (typeof eventBasis !== 'object' || eventBasis === null))) {
     materializeFail('binding-mismatch', `semantic event ${eventKind} requires a full execution Git basis on submitted Result, event binding and current Work — no-write（§5.3）`, eventKind);
   }
-  const eventBasisRec = eventBasis as unknown as Record<string, unknown>;
+  // (contracts.md §2.1.3 / E2E-97) the request-level version object may omit the
+  // whole object or a resolvable member: those are resolved FROM the current
+  // Work's durable basis, while every submitted member is passed through
+  // untouched so the exact comparison below still refuses a wrong explicit value.
+  // The RESULT side (`submitted Result.gitBasis`) is never relaxed by this.
+  const eventBasisRec = withResolvedRequestVersionMembers(eventBasis, workBasis);
   if (
     validated.gitBasis.head !== workBasis.head ||
     validated.gitBasis.branch !== workBasis.branch ||
@@ -400,6 +522,18 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
       materializeFail(
         'conflict',
         `semantic event ${eventKind} durable result ${JSON.stringify(resultFactId)} already exists with a different payload digest (${JSON.stringify(existingResult.result_payload_digest)} vs ${JSON.stringify(validated.resultPayloadDigest)}) — same acceptance identity, different payload, no-write`,
+        eventKind,
+      );
+    }
+    // (S85-A-T01 / PO-S85-A-06) A replay names the SAME acceptance identity: the
+    // durable repair binding cannot be swapped under it. The submitted
+    // disposition_ref must equal the one recorded on the durable Result.
+    const durableDispositionRef =
+      typeof existingResult.disposition_ref === 'string' ? existingResult.disposition_ref : undefined;
+    if (durableDispositionRef !== submittedDispositionRef) {
+      materializeFail(
+        'conflict',
+        `semantic event ${eventKind} durable result ${JSON.stringify(resultFactId)} already exists bound to disposition_ref ${JSON.stringify(durableDispositionRef)} (submitted ${JSON.stringify(submittedDispositionRef)}) — same acceptance identity, different repair binding, no-write`,
         eventKind,
       );
     }
@@ -498,12 +632,51 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
   // TASK_RESULT_SUBMITTED is never duplicated, and the missing PLANNED /
   // IN_PROGRESS / TASK_RESULT_SUBMITTED states are never fabricated.
   const currentTask = resolveCurrentTaskStatus(context.current, taskId, workTip.work_id as string);
-  if (currentTask?.task_status === 'TASK_COMPLETE') {
+  const taskAlreadyComplete = currentTask?.task_status === 'TASK_COMPLETE';
+  // (S85-A-T01 / PO-S85-A-01, PO-S85-A-02 / ADR-056 / execution.md:90) A
+  // TASK_COMPLETE Task stays a REFUSAL by default — the refusal text below is
+  // byte-identical to the pre-repair behaviour, and an acceptance without a
+  // repair binding never materializes a second Result. The single exception is
+  // a bounded repair delivery carrying a `disposition_ref` that resolves to ONE
+  // durable ACCEPTED carried disposition of this Task's scope / accepted
+  // generation, whose carry edge names the current effective Result it
+  // supersedes (`validateRepairAcceptance`, the same module the read side uses).
+  // A FIRST acceptance may never carry a disposition_ref.
+  if (taskAlreadyComplete && submittedDispositionRef === undefined) {
     materializeFail(
       'binding-mismatch',
       `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is already TASK_COMPLETE in the current attempt — cannot re-accept, no-write`,
       eventKind,
     );
+  }
+  if (!taskAlreadyComplete && submittedDispositionRef !== undefined) {
+    materializeFail(
+      'invalid-field',
+      `semantic event ${eventKind} Task ${JSON.stringify(taskId)} is completing for the FIRST time and must not carry disposition_ref ${JSON.stringify(submittedDispositionRef)} — a repair re-acceptance binds an already accepted Task to a durable carried disposition, no-write`,
+      eventKind,
+    );
+  }
+  if (submittedDispositionRef !== undefined) {
+    const repairCarry = validateRepairAcceptance({
+      facts: context.current,
+      dispositionRef: submittedDispositionRef,
+      submittedTaskId: taskId,
+      expectation: {
+        taskId,
+        stageId,
+        sliceId,
+        planRef: acceptedBinding.accepted_plan_ref,
+        planDigest,
+        workId,
+      },
+    });
+    if (!repairCarry.ok) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} bounded repair binding is not materializable (${repairCarry.failure.code}): ${repairCarry.failure.detail} — no-write`,
+        eventKind,
+      );
+    }
   }
   const shouldRecordSubmission = currentTask?.task_status === 'IN_PROGRESS';
   // Dependency / blocked provenance: the durable Task edge set when the Task
@@ -554,6 +727,10 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
     git_basis: gitBasis,
     result_id: validated.resultId,
     result_payload_digest: validated.resultPayloadDigest,
+    // (S85-A-T01 / PO-S85-A-02 / ADR-056) The bounded-repair carry binding of
+    // this accepted Result — the EXISTING envelope field, permitted on the
+    // `result` kind only. Omitted on every ordinary (first) acceptance.
+    ...(submittedDispositionRef === undefined ? {} : { disposition_ref: submittedDispositionRef as string }),
     // The producer's ACTUAL output record (Framework Maintenance C2): the
     // canonical produced paths a consumer execution basis must contain. A
     // legal zero-file acceptance is recorded EXPLICITLY (a PRESENT empty
@@ -677,7 +854,19 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
  */
 export const TASK_RESULT_ACCEPT_ENTRY: MesSemanticEventCatalogEntry = {
   event_kind: TASK_RESULT_ACCEPT_EVENT_KIND,
-  caller_fields: ['result', 'lane_action_token', 'result_disposition', 'continuation_disposition', 'reason_code'],
+  // (S85-A-T01 / PO-S85-A-02 / ADR-056) `disposition_ref` is an OPTIONAL caller
+  // field: it is present exactly on a bounded repair re-acceptance (a second
+  // Result of an already TASK_COMPLETE Task bound to a durable carried
+  // disposition) and omitted on every ordinary acceptance. Every Worker Result
+  // field set / ACK closed set is unchanged.
+  caller_fields: [
+    'result',
+    'lane_action_token',
+    'result_disposition',
+    'continuation_disposition',
+    'reason_code',
+    'disposition_ref',
+  ],
   required_caller_fields: ['result', 'lane_action_token', 'result_disposition', 'continuation_disposition'],
   runtime_derived_fields: [
     'fact_id',
@@ -734,10 +923,15 @@ export const TASK_RESULT_ACCEPT_ENTRY: MesSemanticEventCatalogEntry = {
     'result_payload_digest from the S03-A-T01 oracle over the validated Worker Task Result',
     'accepted binding + Git basis verified against the current accepted generation; Work tip = current lineage tip',
     'TASK_COMPLETE only via the lane builder gate (ACCEPTED + durable Result bound to exact Task)',
+    'bounded repair re-acceptance (S85-A-T01 / ADR-056): a TASK_COMPLETE Task stays a refusal unless the event carries an optional `disposition_ref` that uniquely resolves to ONE durable ACCEPTED/disposition-carried `finding_disposition` of the same scope+accepted generation, not already bound by another durable Result of the same Task, whose `basis_refs` name exactly the same (generation, attempt, Task) Result that is CURRENT at this moment (the durable disposition carry relation is the only ordering — never head equality / array order / newest-wins); only then is a second `result` fact (own resultId, carrying the EXISTING `disposition_ref` envelope field on the `result` kind) plus its own TASK_COMPLETE projection materialized, Task status stays TASK_COMPLETE, and the first acceptance never carries the field',
     'record-gap completion: a Task durable at PLANNED / with no durable process fact still completes from a reliable accepted submission; the missing PLANNED / IN_PROGRESS / TASK_RESULT_SUBMITTED states are never fabricated (TASK_RESULT_SUBMITTED is minted only as the real successor of a durable IN_PROGRESS start)',
     'obligation closure: only an accepted-Plan IMPLEMENTATION_MISSING Task may complete through this event; an EXISTING_SEAM seam Task is already satisfied by its machine seam and a submitted Result for it is an atomic no-write (mixed Slice authorizes only missing Tasks, contracts §4.1.1 / §4.3)',
     'lost non-critical projection: a durable accepted Result whose TASK_COMPLETE Task fact was not persisted still re-emits the equivalent ACK and safely re-derives the projection from that Result bound to the exact current attempt/task — never from a bare fact (E2E-36)',
     'TASK_RESULT_ACK built by the existing ACK oracle over durable facts (never caller-supplied durableFacts)',
     'explicitly recorded (empty) output set (Finding 1): an accepted Result with an empty changedFiles persists changed_files: [] + changed_file_digests: [] (existing schema fields; data about the accepted output, not a license) — the accepted zero-file outcome satisfies a same-lane OR cross-lane dependency on the reliable acceptance itself AFTER the real lane-basis / actual-HEAD proof (a cross-lane consumer needs no published Slice output); an absent changed_files stays unprovable and never proves a zero-file outcome',
   ],
+  // (S112-B-T01 / PO-S112-B-01) The single payload declaration link: the
+  // shape query renders the two owner value domains and the conditional
+  // `disposition_ref` presence from this SAME object the handler validates.
+  payload_field_declarations: [{ attributes: TASK_RESULT_ACCEPT_PAYLOAD_DECLARATIONS }],
 };

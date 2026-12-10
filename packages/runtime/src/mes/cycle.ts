@@ -32,7 +32,7 @@
  */
 import { CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
 import { projectReadyClosedGitBasisError } from './git-basis';
-import { classifyInvalidHistory } from './history-oracle';
+import { classifyInvalidHistory, type MesInvalidHistoryClassification } from './history-oracle';
 import { materializeFail } from './materialization-error';
 import type { MesFactEnvelope } from './types';
 
@@ -51,10 +51,179 @@ export const MES_OPEN_CYCLE_TEXTS: MesOpenCycleTexts = {
 };
 
 /**
+ * (S51-B-T04) Closed Execute-family durable carrier kinds — Work / Task /
+ * Result (CV detail included) / Git candidate/integration/cleanup facts. This
+ * is the SAME closed set the legal idle observation uses
+ * (`status.ts#hasStageScopedExecuteCarrier`), kept in ONE place so the rotation
+ * exemption boundary and the idle working-set predicate can never diverge.
+ */
+export const WORKING_SET_EXECUTE_CARRIER_KINDS = ['work', 'task', 'result', 'git'] as const;
+
+/**
+ * (S56-C-T01 / E2E-64 + E2E-63 legacy-terminal supplement ③) The ONE legacy
+ * acceptance cycle, as the legacy-terminal branch of the retained-terminal
+ * support exemption reads it.
+ *
+ * The single owner of this value is `LEGACY_ACCEPTANCE_CYCLE`
+ * (`stage-operation-authorization.ts`); this leaf module cannot import it —
+ * that module already imports THIS one (`isDurableAcceptedStageSupport`), so a
+ * value import would re-create the runtime `require` ring the module header
+ * forbids. The value is fixed by the bound Technical Authority (E2E-63
+ * legacy-terminal supplement names `legacy-bootstrap` verbatim), not by an
+ * implementation choice.
+ */
+const LEGACY_BOOTSTRAP_ACCEPTANCE_CYCLE = 'legacy-bootstrap';
+
+/**
+ * (S51-B-T04 / PO-S51-B-05) The DURABLE-side scope of ONE support-closure
+ * validation pass.
+ *
+ * Two independent things travel in one object:
+ *
+ *  1. the retained-terminal exemption inputs of the rotation entity
+ *     (`.agents/contracts/brain/automation/rotation.md#/entities/mes-working-set-rotation`):
+ *     the pass's durable fact-id set (a terminal that is NOT a durable member —
+ *     e.g. an Evidence-only carrier — is never exempt) and the ids THIS write
+ *     materialized (a NEW/CHANGED terminal is never exempt). Both are
+ *     mechanically carried by the caller; the predicate never reads
+ *     Evidence/Git and never needs per-fact provenance;
+ *  2. an internal, per-pass memo of the ONE canonical classification
+ *     (`history-oracle.ts#classifyInvalidHistory`) plus the cycles already
+ *     PROVEN closed over the same fact array (R2). Callers compute nothing: a
+ *     pass that validates one view pays ONE full classification instead of one
+ *     per terminal / per cycle. The memo never outlives the pass and is never
+ *     keyed by anything but the fact array identity it was computed over.
+ *
+ * A call site that carries NO scope (the two-argument direct-test surface and
+ * the flow-evidence closure oracle) keeps the original, fully strict
+ * behaviour: no exemption and no memo.
+ */
+export interface MesSupportClosureScope {
+  /** The durable fact ids of this pass (absent ⇒ durable membership is unprovable ⇒ never exempt). */
+  readonly durableFactIds?: ReadonlySet<string>;
+  /** The fact ids materialized (new or changed) by THIS write. */
+  readonly materializedIds?: ReadonlySet<string>;
+  /** @internal R2 memo — the canonical classification of `classificationFacts`. */
+  classification?: MesInvalidHistoryClassification;
+  /** @internal R2 memo — the fact array `classification` was computed over. */
+  classificationFacts?: readonly MesFactEnvelope[];
+  /** @internal R2 memo — cycles already PROVEN closed over `classificationFacts`. */
+  closedCycles?: Set<string>;
+}
+
+/** The durable-side scope of one pass (exemption inputs); the memo fills itself. */
+export function createSupportClosureScope(
+  input: { readonly durableFactIds?: ReadonlySet<string>; readonly materializedIds?: ReadonlySet<string> } = {},
+): MesSupportClosureScope {
+  return {
+    ...(input.durableFactIds === undefined ? {} : { durableFactIds: input.durableFactIds }),
+    ...(input.materializedIds === undefined ? {} : { materializedIds: input.materializedIds }),
+  };
+}
+
+/**
+ * The durable-side scope a semantic-event handler derives from its materialization
+ * context: the materializer supplies the store's durable fact ids next to the
+ * (durable ∪ carrier) `current` array it hands the handler. Absent ⇒ no
+ * exemption (fail closed), exactly like a caller that carries no scope at all.
+ */
+export function supportScopeOfContext(context: {
+  readonly current: readonly MesFactEnvelope[];
+  readonly durableFactIds?: ReadonlySet<string>;
+}): MesSupportClosureScope {
+  return createSupportClosureScope(
+    context.durableFactIds === undefined ? {} : { durableFactIds: context.durableFactIds },
+  );
+}
+
+/** The pass's canonical classification: computed ONCE per fact array (R2). */
+function classificationForScope(
+  scope: MesSupportClosureScope | undefined,
+  facts: readonly MesFactEnvelope[],
+): MesInvalidHistoryClassification {
+  if (scope === undefined) return classifyInvalidHistory(facts);
+  if (scope.classificationFacts !== facts || scope.classification === undefined) {
+    scope.classificationFacts = facts;
+    scope.classification = classifyInvalidHistory(facts);
+    scope.closedCycles = new Set<string>();
+  }
+  return scope.classification;
+}
+
+/**
+ * (S51-B-T04 / PO-S51-B-05) The rotation entity's retained-terminal support
+ * exemption, for ONE planned Stage of ONE terminal:
+ *
+ *   - the terminal must be a DURABLE member of this pass and NOT materialized
+ *     (new or changed) by this write — an Evidence-only carrier terminal and a
+ *     freshly submitted terminal are never exempt;
+ *   - the terminal must be cycle-bearing, OR carry the legacy shape of the
+ *     E2E-63 legacy-terminal supplement (BOTH current-generation keys absent:
+ *     no `delivery_cycle_id` AND no `supersedes_project_ready_ref`). A legacy
+ *     no-cycle terminal has no working set of its own, but its retained support
+ *     relation is exactly the S56 retirement case (§2.6 legacy-terminal 豁免) —
+ *     see below;
+ *   - the planned Stage must carry NO accepted-stage support at all (any cycle:
+ *     a support present in ANOTHER cycle is the cross-cycle relation-damage
+ *     signal and keeps the original fail-closed verdict). The legacy branch is
+ *     the ONE narrow exception: there, a support of the LEGACY lineage — the
+ *     `legacy-bootstrap` acceptance cycle or no cycle — is the exempt side,
+ *     while any current-generation support keeps the obligation;
+ *   - the planned Stage must carry NO stage-scoped Execute carrier in the
+ *     terminal's OWN cycle (a still-present Execute working set keeps the
+ *     original closure obligation — the S45(b) / S42-R5-01 refusal face).
+ *
+ * Purely durable-fact based: zero Evidence/Git reads, no retirement history, no
+ * previous snapshot, no deletion-set record.
+ */
+function retainedTerminalSupportExempt(
+  terminal: MesFactEnvelope,
+  stageId: string,
+  facts: readonly MesFactEnvelope[],
+  scope: MesSupportClosureScope | undefined,
+): boolean {
+  const durable = scope?.durableFactIds;
+  if (durable === undefined) return false;
+  if (!durable.has(terminal.fact_id)) return false;
+  if (scope?.materializedIds?.has(terminal.fact_id) === true) return false;
+  const cycle = terminal.delivery_cycle_id;
+  const cycleBearing = typeof cycle === 'string' && cycle.length > 0;
+  // (S56-C-T01 / E2E-64 + E2E-63 legacy-terminal supplement ①②) The LEGACY
+  // LIMITED branch: a terminal that carries NEITHER current-generation key is
+  // the pre-`delivery_cycle_id` / pre-succession shape. Both keys come from the
+  // same closed write path, so no current-generation terminal can satisfy it
+  // (the branch is not openable) and the succession model is untouched.
+  const legacyShape = !cycleBearing && terminal.supersedes_project_ready_ref === undefined;
+  if (!cycleBearing && !legacyShape) return false;
+  for (const fact of facts) {
+    if (!isDurableAcceptedStageSupport(fact)) continue;
+    if (fact.scope?.stage_id !== stageId) continue;
+    // Cycle-bearing terminal: a support present in ANY cycle is the cross-cycle
+    // relation-damage signal (unchanged S51-B-T04 semantics).
+    if (cycleBearing) return false;
+    // Legacy terminal (supplement ③): only a CURRENT-generation support keeps
+    // the obligation. `legacy-bootstrap` is the ONE legacy acceptance cycle
+    // (`LEGACY_ACCEPTANCE_CYCLE` in `stage-operation-authorization.ts`, the
+    // single owner; this leaf module must not import upward — that module
+    // imports THIS one), a missing cycle is a legacy no-cycle support.
+    const supportCycle = fact.plan_binding?.delivery_cycle_id;
+    if (typeof supportCycle === 'string' && supportCycle.length > 0 && supportCycle !== LEGACY_BOOTSTRAP_ACCEPTANCE_CYCLE) {
+      return false;
+    }
+  }
+  for (const fact of facts) {
+    if (fact.scope?.stage_id !== stageId) continue;
+    if (!(WORKING_SET_EXECUTE_CARRIER_KINDS as readonly string[]).includes(fact.fact_kind)) continue;
+    if (fact.plan_binding?.delivery_cycle_id !== cycle) continue;
+    return false;
+  }
+  return true;
+}
+/**
  * Machine-closed durable accepted-stage support predicate (S04-B-T01).
  *
  * A `stage` fact is a durable accepted-stage support exactly when it carries
- * the complete accepted shape (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / acceptance E2E-06,
+ * the complete accepted shape (.agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary / acceptance E2E-06,
  * S04-A-T01 shape closure on top of which the per-fact git_basis must be
  * the COMPLETE closed set — presence alone is not a closed shape):
  *
@@ -109,8 +278,29 @@ export function isDurableAcceptedStageSupport(fact: MesFactEnvelope): boolean {
 export function duplicateAcceptedStageSupportError(
   facts: readonly MesFactEnvelope[],
   cycle: string | undefined,
+  scope?: MesSupportClosureScope,
 ): string | undefined {
-  const superseded = new Set<string>(classifyInvalidHistory(facts).supersededFactIds);
+  return duplicateAcceptedStageSupportErrorWithSuperseded(
+    facts,
+    cycle,
+    new Set<string>(classificationForScope(scope, facts).supersededFactIds),
+  );
+}
+
+/**
+ * (S50-B-T01 / PO-S50-B-02) The SAME cohort rule over a set whose canonical
+ * classification the caller has ALREADY computed over exactly these facts: the
+ * full support closure (`verifyProjectReadySupportError`) classifies once and
+ * hands its `supersededFactIds` in, so one closure proof never pays for a
+ * second, whole-set canonical-relation classification. The decision, the
+ * superseded exclusion and the fail-closed message are byte-identical to the
+ * exported entry; this is the same single rule, not a second one.
+ */
+function duplicateAcceptedStageSupportErrorWithSuperseded(
+  facts: readonly MesFactEnvelope[],
+  cycle: string | undefined,
+  superseded: ReadonlySet<string>,
+): string | undefined {
   const seen = new Set<string>();
   for (const fact of facts) {
     if (!isDurableAcceptedStageSupport(fact)) continue;
@@ -129,18 +319,64 @@ export function duplicateAcceptedStageSupportError(
 }
 
 /**
+ * (terminal post-exit read repair; contracts §2.6.3
+ * `durable-identity-post-exit-terminal-contract`) The `planned_stage_ids`
+ * SHAPE leg of the terminal relation, on its own.
+ *
+ * A terminal's OWN structural closure is exactly this leg: the declared planned
+ * set is a non-empty, duplicate-free, ascending canonical Stage-ID array. It is
+ * SEPARATE from the support closure (does every planned Stage carry a durable
+ * accepted-stage support in the terminal's own cycle) because the two legs have
+ * different owners on the READ face: a legally retired cycle's Evidence-only
+ * terminal keeps this shape obligation while its support obligation is
+ * answered by the retirement rule of the status read projection
+ * (`packages/runtime/src/mes/status.ts`, the post-exit explicit address).
+ *
+ * The support oracle below runs this leg FIRST, so a malformed planned set can
+ * never be read as "support missing" and the write face keeps the identical
+ * verdict and byte-identical message it always had.
+ *
+ * @returns `undefined` when the terminal's own planned set is well formed.
+ */
+export function verifyProjectReadyPlanShapeError(projectReady: MesFactEnvelope): string | undefined {
+  const planned = projectReady.planned_stage_ids;
+  if (!Array.isArray(planned) || planned.length === 0) {
+    return 'project_ready requires a non-empty planned_stage_ids array';
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < planned.length; i++) {
+    const id = planned[i];
+    if (typeof id !== 'string' || !CANONICAL_STAGE_ID_RE.test(id)) {
+      return `planned_stage_ids[${i}] is not a canonical Stage ID (expected /^S\\d+$/)`;
+    }
+    if (seen.has(id)) {
+      return `planned_stage_ids contains a duplicate Stage ID ${JSON.stringify(id)}`;
+    }
+    seen.add(id);
+    if (i > 0 && planned[i] <= planned[i - 1]) {
+      return 'planned_stage_ids must be in ascending canonical order without duplicates';
+    }
+  }
+  return undefined;
+}
+
+/**
  * Relational closure for a durable `project_ready` terminal fact
- * (S04-B-T01 / PO-S04-B-01, .agents/contracts/framework/execution.md#/entities/stage-readiness / acceptance E2E-06 / §7;
- * S05-D-T01 / PO-S05-D-01 cycle equality, .agents/contracts/framework/execution.md#/entities/stage-readiness /
+ * (S04-B-T01 / PO-S04-B-01, .agents/contracts/brain/automation/execution.md#/entities/stage-readiness / acceptance E2E-06 / §7;
+ * S05-D-T01 / PO-S05-D-01 cycle equality, .agents/contracts/brain/automation/execution.md#/entities/stage-readiness /
  * architecture delivery-cycle-semantics / STATIC-30 / E2E-23).
  *
- * The closed `planned_stage_ids` set must EXACTLY equal the set of durable
- * accepted-stage supports present in the SAME persisted result set
- * (`resultingFacts` = submitted ∪ retained facts): every planned Stage ID
- * has a durable accepted-stage support and the support set has no
- * missing / duplicate / extra / unsorted Stage ID. Per-fact git_basis
- * values are never compared — the terminal relation binds by planned-set
- * equality only.
+ * Every Stage of the closed `planned_stage_ids` set must be COVERED by a
+ * durable accepted-stage support visible in the SAME persisted result set
+ * (`resultingFacts` = submitted ∪ retained facts): a planned Stage without
+ * one, and a duplicate Stage-ID support in the terminal's own cycle-scoped
+ * cohort, both fail closed. (S49-B-T01 / PO-S49-B-02) The
+ * support set is a SUPERSET obligation, not an equality: a durable support
+ * that is not part of the planned set is no longer a closure failure, so extra
+ * same-cycle supports can never produce a false read-side rejection. Missing
+ * and duplicate remain fail-closed, byte for byte. Per-fact git_basis values
+ * are never compared — the terminal relation binds by the planned-set support
+ * obligation only.
  *
  * (S05-D repair / CV S05-D-cv-1) Each PROJECT_READY terminal resolves its
  * OWN accepted-stage support relation, scoped by cycle identity (E2E-23 /
@@ -154,9 +390,9 @@ export function duplicateAcceptedStageSupportError(
  * rehydrate independently in one persisted result set — a support
  * belonging to another cycle's relation never counts (and never fails)
  * this terminal. Missing / empty / non-string / mismatched support cycles
- * never join a current terminal's relation (no-write fail closed);
- * planned-set exact equality is enforced over the terminal's own
- * cycle-scoped support set (STATIC-30 / E2E-23).
+ * never join a current terminal's relation (no-write fail closed); the
+ * planned Stage set must be COVERED by the terminal's own cycle-scoped
+ * support set (STATIC-30 / E2E-23).
  *
  * (S06 post-recovery Authority update) Generation currentness is authoritative
  * for this closure exactly as it is for the read projections: a durable
@@ -178,25 +414,13 @@ export function duplicateAcceptedStageSupportError(
 export function verifyProjectReadySupportError(
   projectReady: MesFactEnvelope,
   resultingFacts: readonly MesFactEnvelope[],
+  scope?: MesSupportClosureScope,
 ): string | undefined {
-  const planned = projectReady.planned_stage_ids;
-  if (!Array.isArray(planned) || planned.length === 0) {
-    return 'project_ready requires a non-empty planned_stage_ids array';
-  }
-  const seen = new Set<string>();
-  for (let i = 0; i < planned.length; i++) {
-    const id = planned[i];
-    if (typeof id !== 'string' || !CANONICAL_STAGE_ID_RE.test(id)) {
-      return `planned_stage_ids[${i}] is not a canonical Stage ID (expected /^S\\d+$/)`;
-    }
-    if (seen.has(id)) {
-      return `planned_stage_ids contains a duplicate Stage ID ${JSON.stringify(id)}`;
-    }
-    seen.add(id);
-    if (i > 0 && planned[i] <= planned[i - 1]) {
-      return 'planned_stage_ids must be in ascending canonical order without duplicates';
-    }
-  }
+  // The terminal's OWN structural leg first (the same rule this oracle always
+  // ran inline), then the support closure over the SAME fact set.
+  const shapeError = verifyProjectReadyPlanShapeError(projectReady);
+  if (shapeError !== undefined) return shapeError;
+  const planned = projectReady.planned_stage_ids as readonly string[];
 
   // (S05-D repair / CV S05-D-cv-1) Each PROJECT_READY terminal resolves its
   // OWN accepted-stage support relation, scoped by cycle identity (E2E-23 /
@@ -229,7 +453,7 @@ export function verifyProjectReadySupportError(
   //     duplicate. A misbound support is NOT provably superseded and stays an
   //     ambiguity member (a genuine duplicate pair that both binds the CURRENT
   //     generation still fails closed).
-  const oracle = classifyInvalidHistory(resultingFacts);
+  const oracle = classificationForScope(scope, resultingFacts);
   const nonAuthorizing = new Set<string>(oracle.invalidFactIds);
   const cycleMatched = resultingFacts.filter(
     (fact) =>
@@ -240,31 +464,64 @@ export function verifyProjectReadySupportError(
   const supportIds = supports.map((fact) => fact.scope!.stage_id);
   const supportSeen = new Set<string>();
   for (const id of supportIds) supportSeen.add(id);
-  const duplicateSupportError = duplicateAcceptedStageSupportError(resultingFacts, terminalCycle);
+  // (S50-B-T01 / PO-S50-B-02) The ambiguity cohort reuses THIS closure's already
+  // computed classification instead of classifying the whole set a second time;
+  // the superseded exclusion and the fail-closed message stay the SAME rule.
+  const duplicateSupportError = duplicateAcceptedStageSupportErrorWithSuperseded(
+    resultingFacts,
+    terminalCycle,
+    new Set<string>(oracle.supersededFactIds),
+  );
   if (duplicateSupportError !== undefined) return duplicateSupportError;
 
+  // (S49-B-T01 / PO-S49-B-02) ONLY the missing closure remains: the cycle-wide
+  // extra-support rejection is retired (the support set is a superset
+  // obligation). The missing sentence stays byte-identical.
   const missing = planned.filter((id) => !supportSeen.has(id));
-  const extra = supportIds.filter((id) => !seen.has(id));
-  if (missing.length > 0 || extra.length > 0) {
-    const parts: string[] = [];
-    if (missing.length > 0) {
-      parts.push(`planned Stage ${missing.map((id) => JSON.stringify(id)).join(', ')} has no durable accepted-stage support in the persisted result set`);
-    }
-    if (extra.length > 0) {
-      parts.push(`durable accepted-stage support ${extra.map((id) => JSON.stringify(id)).join(', ')} is not part of the planned set`);
-    }
-    return parts.join('; ');
+  // (S51-B-T04 / PO-S51-B-05) The rotation entity's retained-terminal support
+  // exemption: for a DURABLE, already-retained, cycle-bearing terminal, a
+  // planned Stage whose accepted-stage support left the active surface with the
+  // Stage's own Execute working set no longer carries a support obligation —
+  // the support fact "is not in the retention set: it exits the active surface
+  // with the Stage's execution working set". A planned Stage that still has an
+  // Execute carrier in the SAME cycle keeps the original closure (S42-R5-01 /
+  // S45(b)), a support present in ANY other cycle keeps the cross-cycle
+  // relation-damage verdict, an Evidence-only / newly submitted terminal is
+  // never exempt, and a caller that carries no durable scope keeps the fully
+  // strict verdict (the missing sentence stays byte-identical).
+  const unexemptedMissing = missing.filter(
+    (id) => !retainedTerminalSupportExempt(projectReady, id, resultingFacts, scope),
+  );
+  if (unexemptedMissing.length > 0) {
+    return `planned Stage ${unexemptedMissing.map((id) => JSON.stringify(id)).join(', ')} has no durable accepted-stage support in the persisted result set`;
   }
   // Cycle equality is enforced BY the scoped selection above: every
   // support in this terminal's relation carries exactly the terminal's
   // top-level delivery_cycle_id (or both carry none, for legacy history).
   return undefined;
 }
-
-/** Cycle anchor: ANY cycle-bearing PVR/PA planning fact (same set as store). */
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return typeof fact.plan_binding?.delivery_cycle_id === 'string' && (fact.plan_binding.delivery_cycle_id as string).length > 0;
+/**
+ * (S86-A-T01 / ADR-059 / ADR-060 / contracts §2.6.2) The ONE cycle-identity
+ * extraction predicate of this open-cycle resolver: the cycle a durable fact
+ * names, through its closed per-kind position —
+ *
+ *   - a `cycle_anchor` fact names its cycle at the envelope TOP LEVEL (the
+ *     minimal anchor that survives a Stage-level rotation);
+ *   - a cycle-bearing PVR/PA planning fact names it INSIDE `plan_binding` (the
+ *     same set the store's `planningBindingCycles` derives).
+ *
+ * Nothing else names a cycle here: an Execute-family fact's own cycle is not
+ * an open-cycle INPUT (it is admitted only with an existing planning binding),
+ * and no directory / Evidence / status read ever contributes a key.
+ */
+function cycleIdentityOf(fact: MesFactEnvelope): string | undefined {
+  if (fact.fact_kind === 'cycle_anchor') {
+    const anchored = fact.delivery_cycle_id;
+    return typeof anchored === 'string' && anchored.length > 0 ? anchored : undefined;
+  }
+  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return undefined;
+  const cycle = fact.plan_binding?.delivery_cycle_id;
+  return typeof cycle === 'string' && cycle.length > 0 ? cycle : undefined;
 }
 
 /**
@@ -283,13 +540,33 @@ function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
  * be read as OPEN by `binding` and CLOSED by those handlers (the DEV-01
  * OPEN/CLOSED fork). Every consumer now asks THIS function.
  */
-export function isCycleClosed(context: readonly MesFactEnvelope[], cycle: string): boolean {
-  return context.some(
+/**
+ * (S51-B-T04) `scope` carries the durable-side exemption inputs and the R2
+ * memo of THIS pass: the same fact array is classified ONCE and a cycle proven
+ * closed is not re-proven. Called WITHOUT a scope (the two-argument direct-test
+ * surface, the flow-evidence closure oracle) the function keeps its original
+ * strict behaviour byte for byte.
+ */
+export function isCycleClosed(
+  context: readonly MesFactEnvelope[],
+  cycle: string,
+  scope?: MesSupportClosureScope,
+): boolean {
+  if (scope !== undefined && scope.classificationFacts === context && scope.closedCycles?.has(cycle) === true) {
+    return true;
+  }
+  const closed = context.some(
     (fact) =>
       fact.fact_kind === 'project_ready' &&
       fact.delivery_cycle_id === cycle &&
-      verifyProjectReadySupportError(fact, context) === undefined,
+      verifyProjectReadySupportError(fact, context, scope) === undefined,
   );
+  // Memoize ONLY a proof over exactly this pass's fact array: a scope rebound to
+  // another view has already reset its memo (`classificationForScope`).
+  if (closed && scope !== undefined && scope.classificationFacts === context) {
+    (scope.closedCycles ??= new Set<string>()).add(cycle);
+  }
+  return closed;
 }
 
 /**
@@ -319,8 +596,9 @@ function cyclesCarriedWithoutPlanningCarrier(
 ): string[] {
   const planningCarrierCycles = new Set<string>();
   for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    planningCarrierCycles.add(fact.plan_binding!.delivery_cycle_id as string);
+    const cycle = cycleIdentityOf(fact);
+    if (cycle === undefined) continue;
+    planningCarrierCycles.add(cycle);
   }
   const proven = new Set<string>();
   for (const fact of current) {
@@ -353,6 +631,31 @@ function cyclesCarriedWithoutPlanningCarrier(
  */
 export interface MesOpenCycleRequestScope {
   readonly requestStageId: string;
+  /** (S51-B-T04) The pass's durable identities; absent/undefined ⇒ no exemption (strict). */
+  readonly durableFactIds?: ReadonlySet<string>;
+}
+
+/**
+ * (S51-B-T04) The DURABLE-side scope a handler hands the ONE open-cycle owner.
+ *
+ * The materializer already reads the durable snapshot of the pass (one store
+ * read) and supplies its fact ids next to the (durable ∪ carrier) array it
+ * hands the handler. Passing those identities here keeps the rotation entity's
+ * exemption reachable at the resolver family — the closedness answer must agree
+ * with the write side on the SAME corpus. The key is ALWAYS declared: an
+ * explicit `undefined` is "this caller proves no durable membership" (strict,
+ * exactly like the historical bare 2-arg call).
+ */
+export interface MesOpenCycleDurabilityScope {
+  readonly durableFactIds: ReadonlySet<string> | undefined;
+}
+
+/** The carrier a handler builds from its materialization context (never self-derived). */
+export function openCycleDurabilityOfContext(context: {
+  readonly current: readonly MesFactEnvelope[];
+  readonly durableFactIds?: ReadonlySet<string>;
+}): MesOpenCycleDurabilityScope {
+  return { durableFactIds: context.durableFactIds };
 }
 
 /**
@@ -361,7 +664,11 @@ export interface MesOpenCycleRequestScope {
  * Two legal call shapes: the historical `<eventKind, current [, texts]>` (the
  * default is the task-start wording) and `<eventKind, current, scope, texts>`
  * for a handler that owns its own wording AND its derived request Stage. The
- * wording stays the LAST argument so every family keeps passing its own
+ * third position may also carry the DURABLE-side scope alone
+ * (`MesOpenCycleDurabilityScope`) for a handler whose family wording is the
+ * default — the durable faces are otherwise indistinguishable from the strict
+ * ones, so the exemption would be unreachable exactly where production asks.
+ * The wording stays the LAST argument so every family keeps passing its own
  * constant to the shared owner.
  */
 export function resolveCurrentOpenCycle(
@@ -383,17 +690,62 @@ export function resolveCurrentOpenCycle(
 export function resolveCurrentOpenCycle(
   eventKind: string,
   current: readonly MesFactEnvelope[],
-  textsOrScope: MesOpenCycleTexts | MesOpenCycleRequestScope = MES_OPEN_CYCLE_TEXTS,
+  durabilityScope: MesOpenCycleDurabilityScope,
+): string;
+export function resolveCurrentOpenCycle(
+  eventKind: string,
+  current: readonly MesFactEnvelope[],
+  durabilityScope: MesOpenCycleDurabilityScope,
+  texts: MesOpenCycleTexts,
+): string;
+export function resolveCurrentOpenCycle(
+  eventKind: string,
+  current: readonly MesFactEnvelope[],
+  textsOrScope:
+    | MesOpenCycleTexts
+    | MesOpenCycleRequestScope
+    | MesOpenCycleDurabilityScope = MES_OPEN_CYCLE_TEXTS,
   texts: MesOpenCycleTexts = MES_OPEN_CYCLE_TEXTS,
 ): string {
+  // A scope argument declares at least one of the two closed keys; anything else
+  // is the historical wording argument.
+  const scopeArgument =
+    'requestStageId' in textsOrScope || 'durableFactIds' in textsOrScope ? textsOrScope : undefined;
   const requestStageId =
-    'requestStageId' in textsOrScope ? textsOrScope.requestStageId : undefined;
-  const wording = 'requestStageId' in textsOrScope ? texts : textsOrScope;
-  const openCycles = new Set<string>();
+    scopeArgument !== undefined && 'requestStageId' in scopeArgument ? scopeArgument.requestStageId : undefined;
+  const durableFactIds =
+    scopeArgument !== undefined && 'durableFactIds' in scopeArgument ? scopeArgument.durableFactIds : undefined;
+  const wording: MesOpenCycleTexts =
+    scopeArgument === undefined ? (textsOrScope as MesOpenCycleTexts) : texts;
+  // (S50-B-T01 / PO-S50-B-02) Closedness is a property of a DELIVERY CYCLE, not
+  // of each of its Planning members: the SAME cycle is asked exactly ONCE, no
+  // matter how many PVR/PA facts accumulated for it over the batch history. Both
+  // halves below re-read the same input and stay linear; nothing is assumed
+  // closed — every distinct cycle still goes through the ONE closure owner
+  // (`isCycleClosed`), so a broken / missing / mismatched historical proof keeps
+  // its cycle OPEN exactly as before. Only the redundant per-member repetition
+  // (each member re-verifying the same already-proven cohort) is removed.
+  const planningCycles = new Set<string>();
   for (const fact of current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (typeof cycle === 'string' && cycle.length > 0 && !isCycleClosed(current, cycle)) openCycles.add(cycle);
+    const cycle = cycleIdentityOf(fact);
+    if (cycle !== undefined) planningCycles.add(cycle);
+  }
+  const openCycles = new Set<string>();
+  // (S51-B-T04 / R2) Closedness is asked of the ONE owner per distinct cycle, but
+  // the canonical classification the owner needs is a property of the VIEW, not of
+  // the cycle: one scope memoizes it for this resolution (the per-member
+  // repetition removed by S50-B and the per-CYCLE repetition here are the same
+  // class of redundant work). No cycle to ask about ⇒ no classification at all.
+  // (S51-B-T04) The DURABLE-side scope travels with the scope argument: a caller
+  // that declares the pass's durable identities gets the rotation entity's
+  // retained-terminal exemption (identical to the write side / status face); a
+  // caller that declares nothing stays on the strict historical path.
+  const scope =
+    planningCycles.size === 0
+      ? undefined
+      : createSupportClosureScope(durableFactIds === undefined ? {} : { durableFactIds });
+  for (const cycle of planningCycles) {
+    if (!isCycleClosed(current, cycle, scope)) openCycles.add(cycle);
   }
   if (openCycles.size > 1) {
     materializeFail(

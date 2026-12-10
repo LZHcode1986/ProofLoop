@@ -12,8 +12,8 @@
  * root-relative Git paths — traversal (`..`), absolute and backslash forms
  * are rejected (mirrors the fact-kind binding validator).
  *
- * Binding rules follow the Framework MES contract (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity /
- * .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary): execution-bound facts (work/result/git) must
+ * Binding rules follow the Framework MES contract (.agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity /
+ * .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary): execution-bound facts (work/result/git) must
  * carry an `accepted` Plan binding and a Git basis; `work`/`result` also
  * carry a MES work identity, `result` a durable `result_ref`; `candidate` is
  * pre-accept planning verification with `accepted_plan_ref: null`; an
@@ -22,6 +22,7 @@
 import {
   SchemaValidationError,
   isSha256Hex,
+  isCanonicalStageId,
   CANONICAL_STAGE_ID_RE,
 } from '@proofloop/kernel';
 import {
@@ -31,10 +32,12 @@ import {
   acceptedStageSupportShapeError,
   projectReadyClosedGitBasisError,
 } from './binding';
+import { PLANNING_GIT_BASIS_FACT_KINDS, planningGitBasisShapeError } from './git-basis';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import {
   MES_SCHEMA_VERSION,
   MES_FACT_KINDS,
+  MES_FINDING_DISPOSITION_CARRYING_BINDINGS,
   MES_PLAN_BINDING_STAGES,
   MES_PLAN_VERDICTS,
   MES_CREATED_BY,
@@ -48,6 +51,8 @@ import {
   MES_RESUME_TARGETS,
   MES_GIT_SUBKINDS,
   MES_RESOLUTION_KINDS,
+  CV_PO_REFUTATION_STATUSES,
+  MES_GIT_BASIS_FIELDS,
 } from './types';
 import type {
   MesFactEnvelope,
@@ -73,7 +78,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
  * True when `value` contains any C0 control character (U+0000–U+001F), DEL
  * (U+007F), or Unicode line/paragraph separators (U+2028/U+2029). The
  * fail-closed guard prevents newline/control injection into durable fact
- * content (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules typed outcome, no-write).
+ * content (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules typed outcome, no-write).
  */
 function hasControlCharacter(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -197,6 +202,9 @@ const ENVELOPE_KNOWN_FIELDS = new Set([
   // Slice-level CV `result` facts only; per-kind closure + value/position rules
   // in validateKindBinding).
   'basis_diff_digest',
+  // S62-E: the per-PO refutation record of a NEW NORMAL Slice-level CV `result`
+  // fact (per-kind closure + value/position rules in validateKindBinding).
+  'po_refutations',
   'git_subkind',
   'candidate_ref',
   'candidate_base_ref',
@@ -213,6 +221,13 @@ const ENVELOPE_KNOWN_FIELDS = new Set([
   'basis_refs',
   'reason',
   'resume_target',
+  // S73-A-T01 / PO-S73-A-04 (B3): the carrying binding of a non-blocking
+  // finding disposition (STATIC-28 supplement) is part of the SAME fact.
+  'carrying_binding',
+  'carrying_target_ref',
+  'carrying_owner',
+  'carrying_stage',
+  'carrying_reason',
   // S04-A-T01 terminal payload: closed planned Stage-ID set.
   'planned_stage_ids',
   // Disaster re-baseline payload (recovery_baseline kind).
@@ -245,7 +260,7 @@ const ENVELOPE_KNOWN_FIELDS = new Set([
 
 const SCOPE_KNOWN_FIELDS = new Set(['stage_id', 'slice_id', 'task_id']);
 
-const GIT_BASIS_KNOWN_FIELDS = new Set(['head', 'branch', 'worktree']);
+const GIT_BASIS_KNOWN_FIELDS = new Set<string>(MES_GIT_BASIS_FIELDS);
 
 const PLAN_BINDING_KNOWN_FIELDS = new Set([
   'binding_stage',
@@ -314,13 +329,33 @@ function validateScopeInto(
   return obj as unknown as MesScope;
 }
 
+/**
+ * Validate an optional git_basis object. The closed shape is FACT-KIND
+ * appropriate: the NORMAL Planning kinds (`planning_verification_result` /
+ * `plan_acceptance`) carry the head-only Planning durable shape (a retained
+ * legacy complete triple stays readable), every other kind keeps the complete
+ * closed `{head, branch, worktree}` shape — the Planning narrowing is never
+ * widened to a non-Planning kind. ONE shared leaf predicate
+ * (`planningGitBasisShapeError`) with the fact-binding entrance.
+ */
 function validateGitBasisInto(
   value: unknown,
   path: string,
   errors: FieldError[],
+  kind?: MesFactKind,
 ): MesGitBasis | undefined {
   const obj = expectObject(value, path, errors);
   if (!obj) return undefined;
+  if (kind !== undefined && PLANNING_GIT_BASIS_FACT_KINDS.includes(kind)) {
+    const planningError = planningGitBasisShapeError(obj, path);
+    if (planningError !== undefined) {
+      errors.push({ path, message: planningError });
+      return undefined;
+    }
+    // The leaf predicate has closed the head-only durable shape; the shared
+    // envelope view stays `MesGitBasis` (non-Planning consumers unchanged).
+    return obj as unknown as MesGitBasis;
+  }
   checkUnknownFields(obj, GIT_BASIS_KNOWN_FIELDS, path, errors);
   expectNonEmptyString(obj.head, `${path}.head`, errors);
   expectNonEmptyString(obj.branch, `${path}.branch`, errors);
@@ -460,7 +495,21 @@ function validatePlanBindingInto(
  */
 export const MES_PER_KIND_PAYLOAD_FIELDS: Readonly<Record<string, readonly string[]>> = {
   task: ['task_status', 'depends_on_task_ids', 'blocked_by_task_id'],
-  result: ['result_id', 'result_payload_digest', 'changed_files', 'changed_file_digests', 'basis_diff_digest'],
+  result: [
+    'result_id',
+    'result_payload_digest',
+    'changed_files',
+    'changed_file_digests',
+    'basis_diff_digest',
+    'po_refutations',
+    // (S85-A-T01 / PO-S85-A-02 / ADR-056) The bounded-repair carry binding is
+    // an EXISTING envelope field (`disposition_ref`, already owned by
+    // `finding_disposition`) whose RESULT position is permitted here: the
+    // repair re-acceptance records which durable carried disposition it binds.
+    // It is not a supersede edge, adds no result-side identity and never moves
+    // to another kind (per-kind closure keeps it off every other fact kind).
+    'disposition_ref',
+  ],
   git: ['git_subkind', 'candidate_ref', 'candidate_base_ref', 'commit_sha', 'changed_files'],
   finding: ['verifier_verdict', 'finding_evidence_refs', 'claimed_route_code'],
   finding_disposition: [
@@ -472,6 +521,11 @@ export const MES_PER_KIND_PAYLOAD_FIELDS: Readonly<Record<string, readonly strin
     'basis_refs',
     'reason',
     'resume_target',
+    'carrying_binding',
+    'carrying_target_ref',
+    'carrying_owner',
+    'carrying_stage',
+    'carrying_reason',
   ],
   human_required_resolution: [
     'source_finding_ref',
@@ -482,6 +536,11 @@ export const MES_PER_KIND_PAYLOAD_FIELDS: Readonly<Record<string, readonly strin
     'reason',
   ],
   project_ready: ['planned_stage_ids'],
+  // (S86-A-T01 / ADR-059 / contracts §2.6 例外二) The minimal cycle identity
+  // anchor permits NO per-kind payload field at all: it carries only the
+  // envelope-level `delivery_cycle_id`. The explicit empty closure keeps the
+  // permission visible (an absent entry would read as "not yet declared").
+  cycle_anchor: [],
   recovery_baseline: [
     'recovery_id',
     'preimage_status',
@@ -534,19 +593,22 @@ function validateKindBinding(
   // is closed"): the opaque NORMAL delivery-cycle identity is plan-bound
   // for every plan-bound kind (PVR/PA and execute kinds work/task/result/
   // finding/git plus accepted `stage` carry it INSIDE plan_binding), while
-  // EXACTLY the `project_ready` terminal fact carries the cycle at the
-  // envelope TOP LEVEL. A top-level `delivery_cycle_id` on any non-terminal
-  // kind is a position violation and fails closed (STATIC-08/STATIC-10);
+  // EXACTLY the `project_ready` terminal fact and the `cycle_anchor` cycle
+  // identity fact carry the cycle at the envelope TOP LEVEL (S86-A-T01 /
+  // ADR-059 / contracts §2.6 例外二: the anchor is the ONE kind besides the
+  // terminal that names a cycle without a Plan binding). A top-level
+  // `delivery_cycle_id` on any other kind is a position violation and fails
+  // closed (STATIC-08/STATIC-10);
   // legacy retained facts omit the field entirely and keep rehydrating
   // byte-equivalently as history-only without backfill.
-  if (kind !== 'project_ready' && envelope.delivery_cycle_id !== undefined) {
+  if (kind !== 'project_ready' && kind !== 'cycle_anchor' && envelope.delivery_cycle_id !== undefined) {
     errors.push({
       path: 'mes_fact.delivery_cycle_id',
-      message: `delivery_cycle_id is plan-bound for ${kind} facts (carry it inside plan_binding); only the project_ready terminal fact carries a top-level delivery_cycle_id`,
+      message: `delivery_cycle_id is plan-bound for ${kind} facts (carry it inside plan_binding); only the project_ready terminal fact and the cycle_anchor identity fact carry a top-level delivery_cycle_id`,
     });
   }
   // (S06-D-T01) Per-kind `supersedes_project_ready_ref` position rule
-  // (.agents/contracts/framework/execution.md#/entities/stage-readiness / .agents/contracts/framework/runtime.md#/entities/current-terminal-currentness-oracle /
+  // (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / .agents/contracts/brain/automation/runtime.md#/entities/current-terminal-currentness-oracle /
   // delivery-cycle-semantics + STATIC-30/STATIC-31): the terminal successor
   // edge is a `project_ready` TERMINAL-ONLY top-level field — non-null refs
   // chain cycle-bearing terminals within one delivery cycle lineage, while
@@ -561,7 +623,7 @@ function validateKindBinding(
   }
   // (S06 post-recovery Authority update) Per-kind
   // `supersedes_plan_acceptance_ref` position rule (contracts §2.2.2 /
-  // .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession): the accepted-Plan
+  // .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession): the accepted-Plan
   // generation successor edge is `plan_acceptance`-ONLY at the envelope top
   // level. Any other fact kind carrying it is a position violation /
   // cross-kind payload and fails closed.
@@ -571,7 +633,7 @@ function validateKindBinding(
       message: `supersedes_plan_acceptance_ref is plan_acceptance-only; only a cycle-bearing accepted generation carries the top-level predecessor edge (${kind} facts must not carry it)`,
     });
   }
-  // (Change C) Per-kind `supersedes_work_ref` position rule (.agents/contracts/framework/execution.md#/entities/work-attempt-currentness /
+  // (Change C) Per-kind `supersedes_work_ref` position rule (.agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness /
   // architecture planning-acceptance-succession Work-attempt currentness,
   // STATIC-36): the Work-attempt successor edge is `work`-ONLY at the envelope
   // top level. Any other fact kind carrying it is a position violation /
@@ -590,7 +652,7 @@ function validateKindBinding(
     if (scope === undefined || !isObject(scope) || typeof scope.stage_id !== 'string') {
       errors.push({ path: 'scope.stage_id', message: 'stage fact requires a canonical stage scope' });
     }
-    // Accepted `stage` support shape is ALL-OR-NOTHING (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary
+    // Accepted `stage` support shape is ALL-OR-NOTHING (.agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary
     // / §2.2, S04-A-T01): a stage fact carrying any accepted relation field
     // without the complete accepted shape fails closed no-write. The single
     // shared validator is owned by binding.ts; the store write boundary
@@ -601,7 +663,7 @@ function validateKindBinding(
     }
   }
   if (kind === 'project_ready') {
-    // Closed terminal payload (.agents/contracts/framework/execution.md#/entities/stage-readiness / acceptance E2E-06):
+    // Closed terminal payload (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / acceptance E2E-06):
     // planned_stage_ids is a canonical `^S\d+$` Stage-ID set — non-empty,
     // de-duplicated, ascending stable order (the Brain obtains the planned
     // set from the active Project Stage Map; MES never reads the Map).
@@ -737,6 +799,33 @@ function validateKindBinding(
       }
     }
   }
+  if (kind === 'cycle_anchor') {
+    // (S86-A-T01 / ADR-059 / ADR-060 / contracts §2.6 例外二) The minimal cycle
+    // anchor's closed shape: the envelope-level cycle identity is the ONLY
+    // payload, its durable identity is deterministic (one anchor per cycle),
+    // and it is never an Execute carrier / Plan binding / Stage detail record.
+    const cycle = expectNonEmptyString(envelope.delivery_cycle_id, 'mes_fact.delivery_cycle_id', errors);
+    if (cycle !== undefined && hasControlCharacter(cycle)) {
+      errors.push({
+        path: 'mes_fact.delivery_cycle_id',
+        message: 'cycle_anchor delivery_cycle_id must be a non-empty opaque string without control characters',
+      });
+    }
+    if (cycle !== undefined && envelope.fact_id !== `mes:fact:cycle_anchor:${cycle}`) {
+      errors.push({
+        path: 'mes_fact.fact_id',
+        message: 'cycle_anchor fact_id must equal mes:fact:cycle_anchor:<delivery_cycle_id>',
+      });
+    }
+    for (const field of ['scope', 'work_id', 'result_ref', 'plan_binding', 'git_basis', 'verifier_role', 'action_token'] as const) {
+      if (envelope[field] !== undefined) {
+        errors.push({
+          path: `mes_fact.${field}`,
+          message: `cycle_anchor carries ONLY the delivery cycle identity (top-level delivery_cycle_id); it must not carry ${field} (no Stage/Work/Result/Plan binding, no Git basis, no Stage/Slice/Task detail)`,
+        });
+      }
+    }
+  }
   if (kind === 'recovery_baseline') {
     const recoveryId = expectNonEmptyString(envelope.recovery_id, 'mes_fact.recovery_id', errors);
     if (recoveryId !== undefined && envelope.fact_id !== `mes:fact:recovery_baseline:${recoveryId}`) {
@@ -798,11 +887,11 @@ function validateKindBinding(
             'planning_verification_result fact must bind a candidate Plan (binding_stage: "candidate", accepted_plan_ref: null)',
         });
       }
-      // YAML machinery (.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession): verifier role, SPV dispatch
+      // YAML machinery (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession): verifier role, SPV dispatch
       // token, planning work identity and the MES-generated durable ref are
       // all required on the pre-accept fact.
       // verifier_role is a CLOSED value: only 'stage-plan-verifier' is
-      // legal (mes.md / .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession).
+      // legal (mes.md / .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession).
       const verifierRole = envelope.verifier_role;
       if (verifierRole === undefined) {
         errors.push({
@@ -912,7 +1001,7 @@ function validateKindBinding(
     });
   }
   if (kind === 'task') {
-    // Closed payload (.agents/contracts/framework/execution.md#/entities/stage-readiness / S03-A-T01): task_status is
+    // Closed payload (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / S03-A-T01): task_status is
     // validated, never derived; depends_on_task_ids is a canonical task-id
     // set without duplicates; blocked_by_task_id is a canonical single
     // value written by Brain only on a real block. The dependency / blocked
@@ -985,7 +1074,7 @@ function validateKindBinding(
     return;
   }
   if (kind === 'finding') {
-    // Verifier closed verdict + claim (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract / E2E-20 side).
+    // Verifier closed verdict + claim (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract / E2E-20 side).
     const verdict = envelope.verifier_verdict;
     if (
       typeof verdict !== 'string' ||
@@ -1031,7 +1120,7 @@ function validateKindBinding(
     return;
   }
   if (kind === 'finding_disposition') {
-    // Brain-owned arbitration per .agents/contracts/framework/runtime.md#/entities/finding-disposition-contract YAML (closed fields);
+    // Brain-owned arbitration per .agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract YAML (closed fields);
     // VERIFIER_OVERREACH forces accepted_route_code null and no automatic
     // repair / Replan / HUMAN_REQUIRED.
     expectNonEmptyString(envelope.disposition_ref, 'mes_fact.disposition_ref', errors);
@@ -1096,10 +1185,61 @@ function validateKindBinding(
     if (envelope.git_basis === undefined) {
       errors.push({ path: 'git_basis', message: 'finding_disposition fact requires a git_basis' });
     }
+    // (S73-A-T01 / PO-S73-A-04) B3 carrying binding: the SHAPE of the carrying
+    // fields is closed here when they are present. Their requiredness belongs to
+    // the writer seams (`validateFindingDisposition` / `buildFindingDisposition` /
+    // the `finding.disposition` handler) so that historical dispositions without
+    // the fields stay readable under their original compatibility rules.
+    const carryingBinding = envelope.carrying_binding;
+    if (carryingBinding !== undefined) {
+      if (
+        typeof carryingBinding !== 'string' ||
+        !(MES_FINDING_DISPOSITION_CARRYING_BINDINGS as readonly string[]).includes(carryingBinding)
+      ) {
+        errors.push({
+          path: 'mes_fact.carrying_binding',
+          message: `Expected one of: ${MES_FINDING_DISPOSITION_CARRYING_BINDINGS.map((b) => JSON.stringify(b)).join(', ')}`,
+        });
+      } else if (disposition === 'VERIFIER_OVERREACH') {
+        errors.push({
+          path: 'mes_fact.carrying_binding',
+          message: 'a VERIFIER_OVERREACH disposition carries nothing (carrying_* fields are forbidden)',
+        });
+      } else if (carryingBinding === 'not_carried') {
+        if (envelope.carrying_target_ref !== undefined) {
+          errors.push({
+            path: 'mes_fact.carrying_target_ref',
+            message: 'a not_carried disposition omits its target and states carrying_reason instead',
+          });
+        }
+        if (typeof envelope.carrying_reason !== 'string' || envelope.carrying_reason.length === 0) {
+          errors.push({ path: 'mes_fact.carrying_reason', message: 'a not_carried disposition requires a non-empty carrying_reason' });
+        }
+      } else {
+        if (typeof envelope.carrying_target_ref !== 'string' || envelope.carrying_target_ref.length === 0) {
+          errors.push({ path: 'mes_fact.carrying_target_ref', message: 'a carried obligation requires a carrying_target_ref' });
+        }
+        if (envelope.carrying_reason !== undefined) {
+          errors.push({ path: 'mes_fact.carrying_reason', message: 'carrying_reason belongs to a not_carried disposition only' });
+        }
+      }
+      if (typeof envelope.carrying_owner !== 'string' || envelope.carrying_owner.length === 0) {
+        errors.push({ path: 'mes_fact.carrying_owner', message: 'the carrying binding requires a non-empty carrying_owner' });
+      }
+      if (typeof envelope.carrying_stage !== 'string' || !isCanonicalStageId(envelope.carrying_stage)) {
+        errors.push({ path: 'mes_fact.carrying_stage', message: 'the carrying binding requires a canonical carrying Stage ID (^S\\d+$)' });
+      }
+    } else if (disposition === 'VERIFIER_OVERREACH') {
+      for (const field of ['carrying_target_ref', 'carrying_owner', 'carrying_stage', 'carrying_reason'] as const) {
+        if (envelope[field] !== undefined) {
+          errors.push({ path: `mes_fact.${field}`, message: 'a VERIFIER_OVERREACH disposition carries nothing (carrying_* fields are forbidden)' });
+        }
+      }
+    }
     return;
   }
   if (kind === 'human_required_resolution') {
-    // A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition: Brain-owned Finding-level HUMAN_REQUIRED
+    // A4 / .agents/contracts/brain/automation/runtime.md#/entities/human-required-condition: Brain-owned Finding-level HUMAN_REQUIRED
     // condition closure. REPLAN requires an exact fresh PA target; RESUME
     // forbids any Plan target (the resolution record itself is the closure
     // evidence). Reference resolution (source_disposition_ref → qualifying
@@ -1182,7 +1322,7 @@ function validateKindBinding(
     if (kind === 'result' && envelope.result_ref === undefined) {
       errors.push({ path: 'result_ref', message: 'result fact requires a durable result_ref' });
     }
-    // (Change C) Work-attempt successor edge value shape (.agents/contracts/framework/execution.md#/entities/work-attempt-currentness):
+    // (Change C) Work-attempt successor edge value shape (.agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness):
     // null = lineage root; string = exact durable fact_id (non-empty, no
     // control characters). Chain resolution / cross-fact validity is the
     // store-boundary machine closure (no-write on a broken lineage invariant).
@@ -1229,6 +1369,33 @@ function validateKindBinding(
           message: 'Expected 64-char lowercase hex SHA-256 digest',
         });
       }
+      // (S85-A-T01 / PO-S85-A-02 / ADR-056) `disposition_ref` position
+      // permission on a `result` fact: it is an EXISTING envelope field (the
+      // `finding_disposition` owner already writes it) and the repair
+      // re-acceptance records it here instead of inventing a second result-side
+      // supersede schema. Only a Task-scoped accepted Result can carry it — a
+      // Slice-level CV/Review result is never a bounded repair delivery.
+      if (envelope.disposition_ref !== undefined) {
+        const dispositionRef = envelope.disposition_ref;
+        if (
+          typeof dispositionRef !== 'string' ||
+          dispositionRef.length === 0 ||
+          hasControlCharacter(dispositionRef)
+        ) {
+          errors.push({
+            path: 'mes_fact.disposition_ref',
+            message: 'disposition_ref must be a non-empty opaque ref without control characters',
+          });
+        }
+        const dispositionScope = envelope.scope as Record<string, unknown> | undefined;
+        if (!isObject(dispositionScope) || typeof dispositionScope.task_id !== 'string') {
+          errors.push({
+            path: 'mes_fact.disposition_ref',
+            message:
+              'disposition_ref is a bounded-repair carry binding of a per-Task accepted Result (Task scope required); a Slice-level CV/Review result never carries it',
+          });
+        }
+      }
       // (S21-D-T01 / REQ-5) `basis_diff_digest` is the ONE schema field the
       // Contracts §2.6 exception allows: the canonical SHA-256 of the ACTUAL
       // controlled CV change snapshot ({head, worktree tree}) for a NEW NORMAL
@@ -1252,6 +1419,67 @@ function validateKindBinding(
           errors.push({
             path: 'mes_fact.basis_diff_digest',
             message: 'basis_diff_digest is only valid on a NORMAL Slice-level CV result fact (Slice scope, no task_id)',
+          });
+        }
+      }
+      // (S62-E) `po_refutations` is the per-PO refutation record of a NEW NORMAL
+      // Slice-level CV `result` fact: ONE closed `VERIFIED | FAILED` record per PO
+      // bound by the Slice dispatch, keyed by the canonical accepted-Plan PO
+      // identity, never repeated. It is Runtime-derived (a caller value is never
+      // adopted: the materializer re-derives the record and rejects a submission
+      // that does not cover every bound PO), optional (historical / legacy facts
+      // lack it and stay readable), and closed to every other kind — the per-kind
+      // closure above already rejects it elsewhere; here the record shape and the
+      // CV-result position (Slice-scoped, never Task-scoped) are enforced.
+      if (envelope.po_refutations !== undefined) {
+        const refutations = envelope.po_refutations;
+        if (!Array.isArray(refutations) || refutations.length === 0) {
+          errors.push({
+            path: 'mes_fact.po_refutations',
+            message: 'po_refutations must be the non-empty array of the Slice dispatch per-PO refutation records',
+          });
+        } else {
+          const seenPoIds = new Set<string>();
+          refutations.forEach((entry, index) => {
+            const path = `mes_fact.po_refutations[${index}]`;
+            if (!isObject(entry)) {
+              errors.push({ path, message: 'Expected a closed {po_id, status} per-PO refutation record' });
+              return;
+            }
+            const keys = Object.keys(entry).sort();
+            if (keys.length !== 2 || keys[0] !== 'po_id' || keys[1] !== 'status') {
+              errors.push({
+                path,
+                message: `per-PO refutation record carries an unknown / incomplete field set (${keys.join(
+                  ', ',
+                )}); the closed set is po_id, status`,
+              });
+              return;
+            }
+            if (typeof entry.po_id !== 'string' || !/^PO-[A-Z0-9-]+$/.test(entry.po_id)) {
+              errors.push({ path, message: 'po_id must be a canonical accepted-Plan PO identity (PO-[A-Z0-9-]+)' });
+            } else if (seenPoIds.has(entry.po_id)) {
+              errors.push({ path, message: `po_refutations records PO ${entry.po_id} more than once` });
+            } else {
+              seenPoIds.add(entry.po_id);
+            }
+            if (
+              typeof entry.status !== 'string' ||
+              !(CV_PO_REFUTATION_STATUSES as readonly string[]).includes(entry.status)
+            ) {
+              errors.push({ path, message: `status must be one of ${CV_PO_REFUTATION_STATUSES.join(' | ')}` });
+            }
+          });
+        }
+        const refutationScope = envelope.scope as Record<string, unknown> | undefined;
+        const refutationSliceScoped =
+          isObject(refutationScope) &&
+          typeof refutationScope.slice_id === 'string' &&
+          refutationScope.task_id === undefined;
+        if (!refutationSliceScoped) {
+          errors.push({
+            path: 'mes_fact.po_refutations',
+            message: 'po_refutations is only valid on a NORMAL Slice-level CV result fact (Slice scope, no task_id)',
           });
         }
       }
@@ -1415,7 +1643,12 @@ export function validateMesFactEnvelope(value: unknown): MesFactEnvelope {
       validatePlanBindingInto(obj.plan_binding, 'mes_fact.plan_binding', errors);
     }
     if (obj.git_basis !== undefined) {
-      validateGitBasisInto(obj.git_basis, 'mes_fact.git_basis', errors);
+      validateGitBasisInto(
+        obj.git_basis,
+        'mes_fact.git_basis',
+        errors,
+        typeof kind === 'string' && (MES_FACT_KINDS as readonly string[]).includes(kind) ? (kind as MesFactKind) : undefined,
+      );
     }
 
     if (typeof kind === 'string' && (MES_FACT_KINDS as readonly string[]).includes(kind)) {

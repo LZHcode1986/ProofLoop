@@ -1,7 +1,7 @@
-/** Public `proofloop integration apply` adapter (.agents/contracts/brain/integration.md). */
+/** Public `proofloop integration apply` adapter (.agents/contracts/brain/automation/integration.md). */
 /**
  * Public `proofloop integration apply` adapter (Integration contract,
- * .agents/contracts/brain/integration.md): maps the closed CLI request into
+ * .agents/contracts/brain/automation/integration.md): maps the closed CLI request into
  * the mechanical Integration transaction and emits the canonical envelope.
  * Integration is a dedicated mechanical transaction, deliberately NOT a
  * `boundary close` boundary type — no boundary_type is consumed here and
@@ -10,16 +10,23 @@
 
 import {
   applyIntegration,
+  collectIntegrationRequestShapeFindings,
   IntegrationError,
   type IntegrationRequest,
 } from '../git-integration';
 import {
   errorEnvelope,
   okEnvelope,
+  outcomeEnvelope,
   type CliCommand,
   type CliEnvelope,
+  type CliFinding,
   type CliRequestInput,
 } from './proofloop-common';
+// (S95-B-T01 / PO-S95-B-01) The NORMAL pre-write durable precondition: the SAME
+// Work / candidate / CV criterion `execute.git_integration` re-judges after the
+// write, read from the durable MES relation before the transaction may write.
+import { assertNormalIntegrationPrecondition } from '../mes/semantic-event-git';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -53,12 +60,62 @@ export function runIntegrationDomain(
       `unknown integration operation "${String(command.operation)}"`,
     );
   }
+  const mapped = requestFromCli(request);
   try {
-    return okEnvelope(command, applyIntegration(root, requestFromCli(request)));
+    // (S95-B-T01 / PO-S95-B-01; contracts §4.7「机械强制」) NORMAL integration
+    // consumes the durable current Work / candidate / CV criterion BEFORE the
+    // mechanical transaction may create the integration commit — never only
+    // after the Git facts already changed. A lane with no durable Work
+    // (historical Slice lane / pure-Git fixture) keeps the original behavior;
+    // `MES_MAINTENANCE` keeps its own isolated binding/quarantine preconditions
+    // and is not a durable-lane candidate apply.
+    if ((mapped.execution_mode ?? 'NORMAL') === 'NORMAL') {
+      assertNormalIntegrationPrecondition({
+        project_root: root,
+        stage: mapped.stage,
+        slice: mapped.slice,
+        candidate_ref: mapped.candidate_ref,
+        candidate_base_ref: mapped.candidate_base_ref,
+      });
+    }
+    return okEnvelope(command, applyIntegration(root, mapped));
   } catch (error) {
     if (error instanceof IntegrationError) {
+      // (S95-B-T01 / PO-S95-B-02) A REAL three-way conflict hands back the tuple
+      // this transaction verified through the typed outcome face
+      // (`ok:false` + a faithful result) so the Stage/Slice, the conflict-time
+      // HEAD, the candidate ref/SHA and the base SHA stay re-readable from the
+      // operation output; every other typed failure keeps the bare error face.
+      if (error.conflict !== undefined) {
+        return outcomeEnvelope(command, { integration_conflict: error.conflict }, error.code, error.message);
+      }
       return errorEnvelope(command, error.code, error.message);
     }
     return errorEnvelope(command, 'INTEGRATION.COMMIT_FAILED', errorMessage(error));
   }
+}
+
+/**
+ * (S94-E-T01 / PO-S94-E-01; contracts §1.1「同一对象报全」) The `integration`
+ * entry's OWN pre-read shape layer for the common rejection assembly: the SAME
+ * owner collector `applyIntegration` consumes, over the SAME mapped request
+ * object, with the owner's typed codes preserved. Every judgement that needs the
+ * repository (branch / head / candidate resolution, maintenance tuple and its
+ * quarantine) stays inside the transaction.
+ */
+export function collectIntegrationEntryShapeFindings(
+  root: string,
+  command: CliCommand,
+  request: CliRequestInput,
+  rootRejectedFields: ReadonlySet<string> = new Set(),
+): readonly CliFinding[] {
+  if (command.operation !== 'apply') return [];
+  return collectIntegrationRequestShapeFindings(root, requestFromCli(request), {
+    // The request-root layer already refused these fields (its own type / enum /
+    // requiredness finding): the owner's collector must not judge them again.
+    skipFields: rootRejectedFields,
+  }).map((finding) => ({
+    code: finding.code,
+    message: finding.message,
+  }));
 }

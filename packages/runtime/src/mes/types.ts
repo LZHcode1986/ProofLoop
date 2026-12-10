@@ -8,13 +8,31 @@
  * plus the NORMAL planning durable facts (S02-B-T01):
  * planning_verification_result / plan_acceptance.
  *
- * Schema semantics are owned by the MES Contract (.agents/contracts/brain/
- * mes.md) and the Framework MES binding owner (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity);
+ * Schema semantics are owned by the MES Contract
+ * (.agents/contracts/brain/automation/mes.md) and the Framework MES binding owner (.agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity);
  * this module only defines the machine shape — it does not copy Authority
  * prose, does not create a second state machine, and carries no
  * Receipt/Manifest/Gate semantics (STATIC-05/13/14).
  */
 import type { VNextSchemaVersion } from '@proofloop/kernel';
+
+/**
+ * Closed per-PO refutation statuses of a NORMAL Slice-level CV `result` fact
+ * (S62-E; code-verifier template §逐 PO 反驳). DECLARED ONCE HERE — the durable
+ * envelope is what carries the record, so the durable schema owner holds the
+ * closed set, and the CV-side same-source entry
+ * (`envelope/worker-cv-family.ts` `CV_PO_REFUTATION_STATUSES` /
+ * `CV_PO_REFUTATION_SCHEMA`) re-exports this SAME tuple instead of declaring a
+ * second copy.
+ */
+export const CV_PO_REFUTATION_STATUSES = ['VERIFIED', 'FAILED'] as const;
+export type CvPoRefutationStatus = (typeof CV_PO_REFUTATION_STATUSES)[number];
+
+/** One per-PO refutation record of a CV `result` fact (one per bound PO). */
+export interface CvPoRefutation {
+  readonly po_id: string;
+  readonly status: CvPoRefutationStatus;
+}
 
 /** Versioned MES fact envelope schema version (vNext, `2`). */
 export const MES_SCHEMA_VERSION: VNextSchemaVersion = 2;
@@ -23,7 +41,7 @@ export const MES_SCHEMA_VERSION: VNextSchemaVersion = 2;
  * Closed set of MES fact kinds covered by the persistence seam.
  * Matches the fact categories the MES Contract exposes; any other kind is
  * unknown and fails closed. S02 adds the two NORMAL planning durable kinds
- * (.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession): the pre-accept SPV verdict fact and the promoted
+ * (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession): the pre-accept SPV verdict fact and the promoted
  * acceptance fact.
  */
 export const MES_FACT_KINDS = [
@@ -41,13 +59,20 @@ export const MES_FACT_KINDS = [
   // Brain-owned disaster recovery baseline (tech-spec recovery contract).
   'recovery_baseline',
   // S04-A-T01 terminal fact: all planned Stages accepted → PROJECT_READY
-  // (.agents/contracts/framework/execution.md#/entities/stage-readiness / acceptance E2E-06).
+  // (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / acceptance E2E-06).
   'project_ready',
   // A4: Brain-owned Finding-level HUMAN_REQUIRED condition resolution
-  // (.agents/contracts/framework/runtime.md#/entities/human-required-condition; the ONLY durable close for a HUMAN_REQUIRED
+  // (.agents/contracts/brain/automation/runtime.md#/entities/human-required-condition; the ONLY durable close for a HUMAN_REQUIRED
   // condition). Immutable durable kind; REPLAN target fresh PA must be
   // materialized in the same semantic transaction (atomic causal rule).
   'human_required_resolution',
+  // (S86-A-T01 / ADR-059 / contracts §2.6「零新增」例外二) The ONE minimal
+  // delivery-cycle identity anchor: no scope, no plan_binding, only the
+  // envelope-level `delivery_cycle_id` (deterministic fact_id, one per cycle).
+  // It is cycle-level bookkeeping written by Runtime after the cycle's first
+  // planning Evidence publish commit — NOT an Execute carrier, NOT a
+  // per-Stage tuple, NOT a second currentness resolver.
+  'cycle_anchor',
 ] as const;
 export type MesFactKind = (typeof MES_FACT_KINDS)[number];
 /** Closed plan-binding stages: pre-accept candidate vs promoted accepted. */
@@ -73,7 +98,7 @@ export const MES_TASK_ID_RE = /^S\d+-[A-Z]+-T\d+$/;
 
 
 /**
- * Closed per-task execution statuses (.agents/contracts/framework/execution.md#/entities/stage-readiness). The projection
+ * Closed per-task execution statuses (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness). The projection
  * only VALIDATES these values, never derives or migrates them (HP-001).
  */
 export const MES_TASK_STATUSES = [
@@ -84,15 +109,26 @@ export const MES_TASK_STATUSES = [
 ] as const;
 export type MesTaskStatus = (typeof MES_TASK_STATUSES)[number];
 
-/** Closed verifier verdicts a finding fact can carry (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract). */
+/** Closed verifier verdicts a finding fact can carry (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract). */
 export const MES_VERIFIER_VERDICTS = ['PASS', 'FINDINGS', 'BLOCKED'] as const;
 export type MesVerifierVerdict = (typeof MES_VERIFIER_VERDICTS)[number];
 
-/** Closed Brain finding dispositions (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract). */
+/** Closed Brain finding dispositions (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract). */
 export const MES_FINDING_DISPOSITIONS = ['ACCEPTED', 'VERIFIER_OVERREACH'] as const;
 export type MesFindingDisposition = (typeof MES_FINDING_DISPOSITIONS)[number];
 
-/** Closed route codes (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract: IMPLEMENTATION_DEFECT | PLAN_GAP | AUTHORITY_GAP | TECHNICAL_UNKNOWN | RUNTIME_BLOCKER | USER_DECISION_REQUIRED | EVIDENCE_GAP). */
+/**
+ * Closed carrying-binding set of a non-blocking finding disposition
+ * (S112-A-T01 / PO-S112-A-02; B3 / STATIC-28 supplement,
+ * `tech-spec/acceptance.md#/entities/E2E-20`): the disposition either binds a
+ * re-readable carrying obligation, or explicitly does not carry (with its
+ * reason). A retired `backlog` value is not a carrying binding — a later-Stage
+ * note carries no obligation, so it closes neither the disposition nor a repair.
+ */
+export const MES_FINDING_DISPOSITION_CARRYING_BINDINGS = ['obligation', 'not_carried'] as const;
+export type FindingDispositionCarryingBinding = (typeof MES_FINDING_DISPOSITION_CARRYING_BINDINGS)[number];
+
+/** Closed route codes (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract: IMPLEMENTATION_DEFECT | PLAN_GAP | AUTHORITY_GAP | TECHNICAL_UNKNOWN | RUNTIME_BLOCKER | USER_DECISION_REQUIRED | EVIDENCE_GAP). */
 export const MES_ROUTE_CODES = [
   'IMPLEMENTATION_DEFECT',
   'PLAN_GAP',
@@ -104,7 +140,7 @@ export const MES_ROUTE_CODES = [
 ] as const;
 export type MesRouteCode = (typeof MES_ROUTE_CODES)[number];
 
-/** Closed resume targets (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract). */
+/** Closed resume targets (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract). */
 export const MES_RESUME_TARGETS = [
   'producer',
   'planner',
@@ -115,7 +151,7 @@ export const MES_RESUME_TARGETS = [
 ] as const;
 export type MesResumeTarget = (typeof MES_RESUME_TARGETS)[number];
 
-/** Closed HUMAN_REQUIRED condition resolution kinds (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition). */
+/** Closed HUMAN_REQUIRED condition resolution kinds (A4 / .agents/contracts/brain/automation/runtime.md#/entities/human-required-condition). */
 export const MES_RESOLUTION_KINDS = ['REPLAN', 'RESUME'] as const;
 export type MesResolutionKind = (typeof MES_RESOLUTION_KINDS)[number];
 
@@ -144,7 +180,40 @@ export interface MesGitBasis {
 }
 
 /**
- * Fact-kind-appropriate Plan binding (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity binding
+ * Closed fields a `git_basis` object may carry (S84-A-T01 / PO-S84-A-04;
+ * contracts §1.1 owner table `mes-materialize` row). ONE declaration consumed
+ * by all three enforcement points — the durable fact schema (`validate.ts`),
+ * the bootstrap seed/read shape (`bootstrap.ts`) and the successor-barrier lane
+ * binding (`execute/successor-barrier.ts`) — plus the shape query's nested
+ * renderer. The order is the validation order (head / branch / worktree), so
+ * every enforcement point keeps its exact existing error text.
+ */
+export const MES_GIT_BASIS_FIELDS = ['head', 'branch', 'worktree'] as const;
+
+/**
+ * Closed fields an `authorized_execution_basis` object may carry (same owner
+ * row; `head` + the cited `dependency_output_refs`, optionally the RAW replan
+ * impact facts). `semantic-event-lane.ts`'s lane-family validation consumes
+ * this declaration as its closed key set.
+ */
+export const AUTHORIZED_EXECUTION_BASIS_FIELDS = ['head', 'dependency_output_refs', 'replan_impact'] as const;
+
+/**
+ * Git basis of a NORMAL Planning durable fact (`planning_verification_result`
+ * / `plan_acceptance`). The durable Planning shape is HEAD-ONLY
+ * (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-
+ * succession): the only durable carrier (the Evidence unit) has no branch /
+ * worktree, so a rebuild must never inject placeholder values. `head` is the
+ * verified candidate commit/ref. A retained legacy complete triple stays
+ * readable through the validator; new writes carry the head only.
+ */
+export interface MesPlanningGitBasis {
+  readonly head: string;
+}
+
+
+/**
+ * Fact-kind-appropriate Plan binding (.agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity binding
  * `accepted_plan_ref` MUST be present and `null`. `accepted` is the promoted
  * Plan: `accepted_plan_ref` non-null, `source_candidate_plan_ref` MUST equal
  * the promoted ref, and a `verification_result_ref` is required.
@@ -200,15 +269,22 @@ export interface MesFactEnvelope {
   readonly work_id?: string;
   readonly result_ref?: string;
   readonly plan_binding?: MesPlanBinding;
+  /**
+   * Fact-kind-appropriate Git basis. The shared view stays the complete
+   * `MesGitBasis` so every non-Planning consumer is unchanged; a NORMAL
+   * Planning fact (`planning_verification_result` / `plan_acceptance`) carries
+   * the head-only `MesPlanningGitBasis` VALUE, produced only through
+   * `planningDurableGitBasis` and enforced by `planningGitBasisShapeError`.
+   */
   readonly git_basis?: MesGitBasis;
   /**
-   * Verifier role of the pre-accept SPV reply (.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession YAML
+   * Verifier role of the pre-accept SPV reply (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession YAML
    * `verifier_role`). Exactly the `planning_verification_result` fact kind
    * carries it; every other kind fails closed on it.
    */
   readonly verifier_role?: string;
   /**
-   * SPV dispatch token of the pre-accept reply (.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession YAML
+   * SPV dispatch token of the pre-accept reply (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession YAML
    * `action_token`). Exactly the `planning_verification_result` fact kind
    * carries it; every other kind fails closed on it.
    */
@@ -221,7 +297,7 @@ export interface MesFactEnvelope {
    * next_task_id / next_action / route / reasoning) fail closed.
    */
 
-  // `task` kind (.agents/contracts/framework/execution.md#/entities/stage-readiness): closed task status + canonical task-id
+  // `task` kind (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness): closed task status + canonical task-id
   // dependency/blocked set. depends_on_task_ids must exactly equal the
   // accepted-Plan dependency edge set (validated against the brand-bound
   // accepted_plan_task_graph at the store boundary).
@@ -256,6 +332,20 @@ export interface MesFactEnvelope {
    * Slice-scoped CV `result` fact may carry it.
    */
   readonly basis_diff_digest?: string;
+  /**
+   * (S62-E per-PO refutation closure) The per-PO refutation record of a NEW
+   * NORMAL Slice-level CV `result` fact: ONE closed `VERIFIED | FAILED` entry
+   * per PO bound by the dispatch, in dispatch order (same-source declaration:
+   * `envelope/worker-cv-family.ts` `CV_PO_REFUTATION_SCHEMA` /
+   * `deriveCvPoRefutations`). The materializer re-derives the record from the
+   * accepted Plan's bound PO pointers plus the result's obligation-level lists;
+   * a submission that does not cover every bound PO is a typed no-write.
+   *
+   * Optional: historical / legacy-generation CV facts lack it and stay readable
+   * byte-identically (their replay never back-fills the field), and a dispatch
+   * that binds no PO pointer writes exactly the pre-patch fact.
+   */
+  readonly po_refutations?: readonly CvPoRefutation[];
 
   // `changed_files` (Framework Maintenance C2): the producer's ACTUAL output
   // record — the canonical root-relative paths the Worker produced. Carried by
@@ -284,12 +374,12 @@ export interface MesFactEnvelope {
   readonly candidate_base_ref?: string;
   readonly commit_sha?: string;
 
-  // `finding` kind (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract): verifier closed verdict + claim.
+  // `finding` kind (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract): verifier closed verdict + claim.
   readonly verifier_verdict?: MesVerifierVerdict;
   readonly finding_evidence_refs?: string[];
   readonly claimed_route_code?: MesRouteCode;
 
-  // `finding_disposition` kind (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract YAML, Brain-owned).
+  // `finding_disposition` kind (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract YAML, Brain-owned).
   readonly disposition_ref?: string;
   readonly finding_ref?: string;
   readonly finding_disposition?: MesFindingDisposition;
@@ -297,8 +387,23 @@ export interface MesFactEnvelope {
   readonly basis_refs?: string[];
   readonly reason?: string;
   readonly resume_target?: MesResumeTarget;
+  /**
+   * B3 carrying binding of a non-blocking finding disposition
+   * (`tech-spec/contracts.md` §2.2.3 increment / STATIC-28 supplement): the
+   * concrete obligation the finding is carried by, or an
+   * explicit `not_carried` with its reason — written in the SAME disposition
+   * transaction. Optional at the fact layer so historical dispositions stay
+   * readable under their original compatibility rules; the writer seams
+   * (`validateFindingDisposition` / `buildFindingDisposition` /
+   * `finding.disposition`) require it for every ACCEPTED disposition.
+   */
+  readonly carrying_binding?: FindingDispositionCarryingBinding;
+  readonly carrying_target_ref?: string;
+  readonly carrying_owner?: string;
+  readonly carrying_stage?: string;
+  readonly carrying_reason?: string;
 
-  // `human_required_resolution` kind (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition): Brain-owned
+  // `human_required_resolution` kind (A4 / .agents/contracts/brain/automation/runtime.md#/entities/human-required-condition): Brain-owned
   // Finding-level HUMAN_REQUIRED condition closure. REPLAN requires an exact
   // fresh PA target materialized in the same semantic transaction; RESUME
   // forbids any Plan target (the resolution record itself is the closure
@@ -309,7 +414,7 @@ export interface MesFactEnvelope {
   readonly resolution_plan_acceptance_ref?: string;
 
   /**
-   * `project_ready` kind (S04-A-T01 / .agents/contracts/framework/execution.md#/entities/stage-readiness, acceptance
+   * `project_ready` kind (S04-A-T01 / .agents/contracts/brain/automation/execution.md#/entities/stage-readiness, acceptance
    * E2E-06): closed terminal payload — the canonical `^S\d+$` planned
    * Stage-ID set (non-empty, de-duplicated, ascending stable). The Brain
    * obtains the planned set from the active Project Stage Map; MES never
@@ -318,7 +423,7 @@ export interface MesFactEnvelope {
   readonly planned_stage_ids?: string[];
   /**
    * (S05-A-T01) Top-level closed opaque NORMAL delivery-cycle identity
-   * (.agents/contracts/framework/execution.md#/entities/stage-readiness / architecture delivery-cycle-semantics "Field
+   * (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / architecture delivery-cycle-semantics "Field
    * placement is closed"): EXACTLY the `project_ready` terminal fact
    * carries it at the envelope TOP LEVEL (the terminal still rejects
    * `scope` / `work_id` / `result_ref` / `plan_binding` inheritance,
@@ -333,7 +438,7 @@ export interface MesFactEnvelope {
   readonly delivery_cycle_id?: string;
   /**
    * (S06-D-T01) Top-level closed NORMAL terminal successor edge
-   * (.agents/contracts/framework/execution.md#/entities/stage-readiness / current-terminal-currentness-oracle / architecture
+   * (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / current-terminal-currentness-oracle / architecture
    * delivery-cycle-semantics, STATIC-30 / E2E-23): EXACTLY the `project_ready`
    * terminal fact carries it at the envelope TOP LEVEL, and only together with
    * a top-level `delivery_cycle_id`. `null` = new chain root (no retained
@@ -364,7 +469,7 @@ export interface MesFactEnvelope {
   readonly supersedes_plan_acceptance_ref?: string | null;
 
   /**
-   * (Change A/Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness, architecture planning-acceptance-
+   * (Change A/Change C / .agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness, architecture planning-acceptance-
    * succession Work-attempt currentness, STATIC-36): closed `work`-only append-only
    * successor edge for Work-attempt currentness. EXACTLY a NORMAL `work` fact
    * carries it at the envelope TOP LEVEL. `null` = first attempt of a Work

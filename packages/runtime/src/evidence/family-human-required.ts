@@ -48,6 +48,7 @@
  * scope / field / fact / relation kind — never only at the validate gate.
  */
 import { MES_SPV_VERIFIER_ROLE, promotePlanReadyToAccepted } from '../mes/binding';
+import { planningDurableGitBasis } from '../mes/git-basis';
 import {
   EvidenceError,
   serializeEvidenceUnit,
@@ -185,6 +186,9 @@ function buildHumanRequiredEnvelopes(unit: EvidenceUnit): readonly MesFactEnvelo
     );
   }
   const planBasis = unit.basis[0];
+  // (S79-A-T01 / PO-S79-A-07) PLANNING durable facts (the fresh REPLAN PVR/PA)
+  // are HEAD-ONLY; the non-Planning resolution keeps its COMPLETE basis.
+  const planningGitBasis = planningDurableGitBasis(planBasis.ref);
   const gitBasis = { head: planBasis.ref, branch: 'HEAD', worktree: '.' } as const;
   const resolutionFact = unit.facts.find((fact) => fact.fact_kind === 'human_required_resolution')!;
   const sourceFindingRef = unit.relations.find((relation) => relation.kind === 'hr-source-finding')!.target_ref!;
@@ -239,7 +243,7 @@ function buildHumanRequiredEnvelopes(unit: EvidenceUnit): readonly MesFactEnvelo
     result_ref: freshPvrRef,
     verifier_role: MES_SPV_VERIFIER_ROLE,
     plan_binding: candidate,
-    git_basis: gitBasis,
+    git_basis: planningGitBasis,
   } as MesFactEnvelope;
   const freshPaEnvelope: MesFactEnvelope = {
     schema_version: 2,
@@ -250,7 +254,7 @@ function buildHumanRequiredEnvelopes(unit: EvidenceUnit): readonly MesFactEnvelo
     scope: { stage_id: stageId },
     plan_binding: freshPaBinding,
     supersedes_plan_acceptance_ref: successionTarget,
-    git_basis: gitBasis,
+    git_basis: planningGitBasis,
   } as MesFactEnvelope;
   const resolutionEnvelope: MesFactEnvelope = {
     schema_version: 2,

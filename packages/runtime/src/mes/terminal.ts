@@ -13,16 +13,19 @@
  *     worktree canonical root-relative, the trust-root `.` legal) +
  *     non-empty result_ref + created_by: brain. No label / heuristic —
  *     every field is decided by exact machine closure.
- *   - `verifyProjectReadySupportError(projectReady, resultingFacts)` — the
- *     closed `planned_stage_ids` set (ascending canonical form) must EXACTLY
- *     equal the durable accepted-stage support set (ascending canonical
- *     form) in the SAME persisted result set (submitted ∪ retained facts):
- *     missing / duplicate / unsorted / extra / mismatch return a fail-closed
- *     message. Per-fact git_basis values are NEVER compared across facts —
- *     each durable fact carries its own verified basis (different heads are
- *     legal, as the existing S01/S02/S03 accepted stage supports show) and
- *     the terminal relation binds by planned-set equality only (closure
- *     item 1 / item 4, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / §5.1).
+ *   - `verifyProjectReadySupportError(projectReady, resultingFacts)` — every
+ *     Stage of the closed `planned_stage_ids` set (ascending canonical form)
+ *     must be COVERED by a durable accepted-stage support of the SAME cycle in
+ *     the SAME persisted result set (submitted ∪ retained facts), and that
+ *     support cohort must carry no duplicate Stage ID: missing / duplicate /
+ *     unsorted / malformed return a fail-closed message. (S49-B-T01 /
+ *     PO-S49-B-02) An EXTRA same-cycle support is NOT a failure — the support
+ *     set is a superset obligation, never set equality (ruling C2 retires the
+ *     cycle-wide extra-support rejection). Per-fact git_basis values are NEVER
+ *     compared across facts — each durable fact carries its own verified basis
+ *     (different heads are legal, as the existing S01/S02/S03 accepted stage
+ *     supports show) and the terminal relation binds by the planned-set support
+ *     obligation only (closure item 1 / item 4, .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary / §5.1).
  *   - `resolveFindingDispositionRefError(disposition, resultingFacts)` — the
  *     disposition's `finding_ref` must resolve by EXACT fact_id to exactly
  *     one durable `finding` fact in the SAME persisted result set (which
@@ -32,7 +35,7 @@
  *
  * The helpers are pure functions over validated MES fact envelopes: they
  * never read the store, the Project Stage Map, MES status, or any
- * transport/session state (E2E-06 / STATIC-29 / .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary §5.1
+ * transport/session state (E2E-06 / STATIC-29 / .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary §5.1
  * §7). MES never reads or generates the Map — the planned set is expressed
  * through the fact payload by Brain.
  */
@@ -41,6 +44,7 @@ import {
   duplicateAcceptedStageSupportError,
   isDurableAcceptedStageSupport,
   verifyProjectReadySupportError,
+  verifyProjectReadyPlanShapeError,
 } from './cycle';
 import { resolveHumanRequiredResolutionLegalityError } from './human-required-oracle';
 import type { MesFactEnvelope } from './types';
@@ -52,12 +56,12 @@ import type { MesFactEnvelope } from './types';
  * never imports `terminal`). The values are NOT turned into types: `store`,
  * `status` and `evidence` still call them.
  */
-export { duplicateAcceptedStageSupportError, isDurableAcceptedStageSupport, verifyProjectReadySupportError };
+export { duplicateAcceptedStageSupportError, isDurableAcceptedStageSupport, verifyProjectReadyPlanShapeError, verifyProjectReadySupportError };
 
 /**
  * Durable unique resolution for a `finding_disposition.finding_ref`
  * (S04-B-T01 / PO-S04-B-03, STATIC-29 Review→Finding unique mapping,
- * .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / §2.2.3 / §7).
+ * .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary / §2.2.3 / §7).
  *
  * The ref must resolve by EXACT fact_id to exactly one durable `finding`
  * fact in the SAME persisted result set (`resultingFacts` = submitted ∪
@@ -93,7 +97,7 @@ export function resolveFindingDispositionRefError(
 }
 
 /**
- * (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition) Binding-critical resolution validation for a
+ * (A4 / .agents/contracts/brain/automation/runtime.md#/entities/human-required-condition) Binding-critical resolution validation for a
  * `human_required_resolution` fact over the WHOLE resulting set (submitted
  * ∪ retained facts).
  *
@@ -136,7 +140,7 @@ export function resolveHumanRequiredResolutionError(
 
 /**
  * Machine-closed terminal succession graph validation (S06-D-T01 /
- * PO-S06-D-02, .agents/contracts/framework/execution.md#/entities/stage-readiness / current-terminal-currentness-oracle /
+ * PO-S06-D-02, .agents/contracts/brain/automation/execution.md#/entities/stage-readiness / current-terminal-currentness-oracle /
  * delivery-cycle-semantics / STATIC-30 / E2E-06 / E2E-23).
  *
  * Over the WHOLE resulting set (submitted ∪ retained facts) every

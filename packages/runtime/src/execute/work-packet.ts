@@ -11,67 +11,239 @@ import { MES_SLICE_ID_RE, MES_TASK_ID_RE } from '../mes/types';
 import { isCanonicalAuthorityRef, isCanonicalRootRelativeRef } from '../mes/binding';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { MAINTENANCE_LANE_PLAN_REF, MAINTENANCE_LANE_STAGE } from '../mes/maintenance-seam';
+import type {
+  EnvelopeFieldDeclaration,
+  EnvelopePresenceCondition,
+  EnvelopeValueRule,
+} from '../envelope/mechanism';
 
 /** Closed execution branches for Worker packets. */
 export const WORK_PACKET_EXECUTION_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
 export type WorkPacketExecutionMode = (typeof WORK_PACKET_EXECUTION_MODES)[number];
 
 /**
- * Canonical closed field-name sets + list-field non-empty rules of the three
+ * Canonical closed field DECLARATIONS + list-field non-empty rules of the three
  * Work Packet shapes. These validators are the single schema source: each
- * validator consumes its own list as the closed field set / non-empty rule,
- * and the envelope family re-exports the lists (S15-J-T01 / PO-S15-J-01) — no
- * second hand-maintained field list.
+ * validator consumes its own declaration as the closed field set / requiredness
+ * rule, and the envelope registry links the SAME declaration object
+ * (S15-J-T01 / PO-S15-J-01 / S57-A-T01) — no second hand-maintained field list.
  */
 
-/** Closed Slice-level Work Packet field-name set. */
-export const SLICE_PACKET_FIELDS: readonly string[] = [
-  'execution_mode',
-  'target_agent',
-  'caller',
-  'stage_id',
-  'slice_id',
-  'project_root',
-  'thin_plan_ref',
-  'authority_refs',
-  'actionToken',
-  'code_anchors',
-  'maintenance_binding',
-  'git_basis',
-  'scope',
-  'required_skills',
-  'slice_task_ids',
-  'stop_conditions',
-  'expected_result',
+/** Closed `target_agent` enum of the Slice Work Packet shape. */
+export const WORK_PACKET_TARGET_AGENTS = ['worker'] as const;
+
+/** Closed `caller` enum of the Slice Work Packet shape. */
+export const WORK_PACKET_CALLERS = ['brain'] as const;
+
+/** Closed `expected_result` enum of the Slice Work Packet shape. */
+export const SLICE_PACKET_EXPECTED_RESULTS = ['SLICE_CANDIDATE_READY'] as const;
+
+/** Positive-integer value rule (canonical `frozen_fact_count` closure). */
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+const POSITIVE_INTEGER_RULE: EnvelopeValueRule = {
+  kind: 'check',
+  check: (value) => (isPositiveInteger(value) ? null : 'Expected a positive integer'),
+};
+
+/** Closed nested Git basis declaration carried by a Work Packet. */
+const PACKET_GIT_BASIS_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'worktree', presence: 'required', kind: { kind: 'string' } },
+  { name: 'base_ref', presence: 'required', kind: { kind: 'opaque' } },
 ];
 
-/** Closed per-Task JIT Read Set field-name set. */
-export const JIT_READ_SET_FIELDS: readonly string[] = [
-  'execution_mode',
-  'task_id',
-  'task_goal',
-  'plan_ref',
-  'authority_refs',
-  'code_anchors',
-  'maintenance_binding',
-  'allowed_scope',
-  'dependency_outputs',
-  'done_criteria',
-  'stop_conditions',
-  'required_skills',
-  'actionToken',
+/** Closed nested Slice Work Packet scope declaration. */
+const SLICE_SCOPE_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'allowed_paths', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'forbidden_paths', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
 ];
 
-/** Closed bounded Repair Work Packet field-name set (pointer-first; taskless). */
-export const REPAIR_PACKET_FIELDS: readonly string[] = [
-  'finding_ref',
-  'disposition_ref',
-  'current_basis_refs',
-  'allowed_scope',
-  'forbidden_scope',
-  'actionToken',
-  'expected_result',
+/** Closed nested JIT Read Set `allowed_scope` declaration. */
+/** Closed nested JIT Read Set `allowed_scope` declaration: module-level production paths + project forbidden paths. */
+const JIT_SCOPE_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'code_paths', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'forbidden_paths', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
 ];
+
+/**
+ * Closed nested JIT `git_basis` declaration: the start commit + the worktree the
+ * Task is dispatched into. `branch` is deliberately absent — a detached lane has
+ * none, and hand-filled branch values were a repeated source of wrong dispatch.
+ */
+const JIT_GIT_BASIS_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'head', presence: 'required', kind: { kind: 'string' } },
+  { name: 'worktree', presence: 'required', kind: { kind: 'string' } },
+];
+
+/**
+ * Closed Seam basis kinds (`.agents/contracts/brain/automation/planning-owner.md`): an
+ * existing interface / test, or a new-behaviour design basis. There is NO
+ * agreed / pending two-state — a Seam written in the Plan is decided.
+ */
+export const JIT_SEAM_BASIS_KINDS = ['existing', 'new'] as const;
+
+/**
+ * Seam POINTER (dispatch face item 10): the identity plus its basis. The Plan
+ * owns the Seam entity, so the packet carries the three pointer members only —
+ * the member closure is enforced by `seamPointers` (the ONE validator), and this
+ * declaration delegates to it instead of restating the members here.
+ */
+const JIT_SEAM_POINTER_KIND: EnvelopeValueRule = {
+  kind: 'check',
+  check: (value) => {
+    try {
+      seamPointers(value, 'jit_read_set.seams', false);
+      return null;
+    } catch (error) {
+      return error instanceof WorkPacketValidationError ? error.message : 'Invalid Seam pointer list';
+    }
+  },
+};
+
+/**
+ * Closed nested `maintenance_binding` declaration (canonical §4.2 snake_case
+ * tuple). Schema-only — the exact file-digest match is the maintenance entry
+ * seam's machine closure.
+ */
+const MAINTENANCE_BINDING_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'frozen_snapshot_ref', presence: 'required', kind: { kind: 'string' } },
+  { name: 'frozen_snapshot_sha256', presence: 'required', kind: { kind: 'string' } },
+  { name: 'frozen_fact_count', presence: 'required', kind: POSITIVE_INTEGER_RULE },
+  { name: 'forensic_ref', presence: 'required', kind: { kind: 'string' } },
+  { name: 'forensic_sha256', presence: 'required', kind: { kind: 'string' } },
+  { name: 'audit_ref', presence: 'required', kind: { kind: 'string' } },
+  { name: 'audit_sha256', presence: 'required', kind: { kind: 'string' } },
+];
+
+/**
+ * Conditional presence of `maintenance_binding` (required exactly under
+ * MES_MAINTENANCE, forbidden under NORMAL) — the ONE declared rule the three
+ * packet validators and the envelope registry both read.
+ */
+const MAINTENANCE_BINDING_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.execution_mode === 'MES_MAINTENANCE' ? 'required' : 'forbidden';
+
+/** Declared field names whose presence is `required`, in declaration order. */
+function requiredFieldNames(fields: readonly EnvelopeFieldDeclaration[]): readonly string[] {
+  return fields.filter((field) => field.presence === 'required').map((field) => field.name);
+}
+
+/** Declared field names, in declaration order (the closed field set). */
+function declaredNames(fields: readonly EnvelopeFieldDeclaration[]): readonly string[] {
+  return fields.map((field) => field.name);
+}
+
+/** Declarative field set + requiredness of the closed Slice Work Packet shape. */
+export const SLICE_PACKET_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'execution_mode', presence: 'required', kind: { kind: 'enum', values: WORK_PACKET_EXECUTION_MODES } },
+  { name: 'target_agent', presence: 'required', kind: { kind: 'enum', values: WORK_PACKET_TARGET_AGENTS } },
+  { name: 'caller', presence: 'required', kind: { kind: 'enum', values: WORK_PACKET_CALLERS } },
+  { name: 'stage_id', presence: 'required', kind: { kind: 'string' } },
+  { name: 'slice_id', presence: 'required', kind: { kind: 'string' } },
+  { name: 'project_root', presence: 'required', kind: { kind: 'string' } },
+  { name: 'thin_plan_ref', presence: 'required', kind: { kind: 'string' } },
+  { name: 'authority_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
+  { name: 'code_anchors', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  {
+    name: 'maintenance_binding',
+    presence: MAINTENANCE_BINDING_PRESENCE,
+    kind: { kind: 'object', fields: MAINTENANCE_BINDING_DECLARATION },
+  },
+  { name: 'git_basis', presence: 'required', kind: { kind: 'object', fields: PACKET_GIT_BASIS_DECLARATION } },
+  { name: 'scope', presence: 'required', kind: { kind: 'object', fields: SLICE_SCOPE_DECLARATION } },
+  { name: 'required_skills', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'slice_task_ids', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'stop_conditions', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  {
+    name: 'expected_result',
+    presence: 'required',
+    kind: { kind: 'enum', values: SLICE_PACKET_EXPECTED_RESULTS },
+  },
+];
+
+/** Closed Slice-level Work Packet field-name set (derived from the declaration). */
+export const SLICE_PACKET_FIELDS: readonly string[] = declaredNames(SLICE_PACKET_DECLARATIONS);
+
+/** Slice-level Work Packet fields whose presence is `required` (derived). */
+export const SLICE_PACKET_REQUIRED_FIELDS: readonly string[] = requiredFieldNames(SLICE_PACKET_DECLARATIONS);
+
+/** Declarative field set + requiredness of the closed JIT Read Set shape. */
+/**
+ * Declarative field set + requiredness of the closed per-Task dispatch face
+ * (worker-template「per-Task JIT Read Set」/ `.agents/contracts/brain/automation/execution.md#/entities/jit-work-packet`).
+ *
+ * The order follows the 11 items of `tech-spec/contracts.md#4.1` (U12); the
+ * three dispatch-mechanical fields (`execution_mode` / `actionToken` /
+ * `maintenance_binding`) sit outside the 11 and are not information items.
+ */
+export const JIT_READ_SET_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
+  // Dispatch-mechanical discriminant: NORMAL vs the bounded maintenance lane.
+  { name: 'execution_mode', presence: 'required', kind: { kind: 'enum', values: WORK_PACKET_EXECUTION_MODES } },
+  // Item 1: the three identities (never the parent goal body).
+  { name: 'stage_id', presence: 'required', kind: { kind: 'string' } },
+  { name: 'slice_id', presence: 'required', kind: { kind: 'string' } },
+  { name: 'task_id', presence: 'required', kind: { kind: 'string' } },
+  // Item 2: result-style goal ("what the world looks like once done").
+  { name: 'task_goal', presence: 'required', kind: { kind: 'string' } },
+  // Item 11: the normative pointers — the accepted Plan that owns PO / Seam /
+  // Authority text, the bound Authority refs, and the module-level code anchors.
+  { name: 'plan_ref', presence: 'required', kind: { kind: 'string' } },
+  // Item 4: start commit + worktree (no branch).
+  { name: 'git_basis', presence: 'required', kind: { kind: 'object', fields: JIT_GIT_BASIS_DECLARATION } },
+  // Item 5: the skills to load.
+  { name: 'required_skills', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  // Item 6 (module-level production paths) + item 8 (project-level forbidden paths).
+  { name: 'allowed_scope', presence: 'required', kind: { kind: 'object', fields: JIT_SCOPE_DECLARATION } },
+  // Item 9: PO pointers (identities only — the Plan owns the statements).
+  { name: 'po_ids', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  // Item 10: seam pointers (identity + basis).
+  {
+    name: 'seams',
+    presence: 'required',
+    kind: JIT_SEAM_POINTER_KIND,
+  },
+  { name: 'authority_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'code_anchors', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  // Item 3: decidable done criteria + stop conditions (no test file paths).
+  { name: 'done_criteria', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'stop_conditions', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  {
+    name: 'maintenance_binding',
+    presence: MAINTENANCE_BINDING_PRESENCE,
+    kind: { kind: 'object', fields: MAINTENANCE_BINDING_DECLARATION },
+  },
+  // Dispatch-mechanical: the current lane binding token.
+  { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
+];
+
+/** Closed enum of the dispatch face's seam basis kinds (worker-template declaration term). */
+export type JitSeamBasisKind = (typeof JIT_SEAM_BASIS_KINDS)[number];
+
+/** Closed per-Task JIT Read Set field-name set (derived from the declaration). */
+export const JIT_READ_SET_FIELDS: readonly string[] = declaredNames(JIT_READ_SET_DECLARATIONS);
+
+/** JIT Read Set fields whose presence is `required` (derived). */
+export const JIT_READ_SET_REQUIRED_FIELDS: readonly string[] = requiredFieldNames(JIT_READ_SET_DECLARATIONS);
+
+/** Declarative field set + requiredness of the closed bounded Repair packet shape. */
+export const REPAIR_PACKET_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'finding_ref', presence: 'required', kind: { kind: 'string' } },
+  { name: 'disposition_ref', presence: 'required', kind: { kind: 'string' } },
+  { name: 'current_basis_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'allowed_scope', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'forbidden_scope', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
+  { name: 'expected_result', presence: 'required', kind: { kind: 'string' } },
+];
+
+/** Closed bounded Repair Work Packet field-name set (derived from the declaration). */
+export const REPAIR_PACKET_FIELDS: readonly string[] = declaredNames(REPAIR_PACKET_DECLARATIONS);
+
+/** bounded Repair packet fields whose presence is `required` (derived). */
+export const REPAIR_PACKET_REQUIRED_FIELDS: readonly string[] = requiredFieldNames(REPAIR_PACKET_DECLARATIONS);
 
 /** Slice packet list fields that MUST be non-empty (empty array fails closed). */
 export const SLICE_NON_EMPTY_LIST_FIELDS: readonly string[] = [
@@ -89,17 +261,39 @@ export const SLICE_EMPTY_ALLOWED_LIST_FIELDS: readonly string[] = ['scope.forbid
 /** JIT Read Set list fields that MUST be individually non-empty (empty array fails closed). */
 export const JIT_NON_EMPTY_LIST_FIELDS: readonly string[] = ['authority_refs', 'code_anchors', 'done_criteria', 'stop_conditions', 'required_skills'];
 
-/** JIT Read Set list fields that MAY be empty on their own. */
-export const JIT_EMPTY_ALLOWED_LIST_FIELDS: readonly string[] = ['allowed_scope.forbidden_paths', 'dependency_outputs'];
+/**
+ * JIT Read Set list fields that MAY be empty on their own.
+ *
+ * `allowed_scope.code_paths` is empty-allowed because a pure-test Task
+ * (`obligation_state=IMPLEMENTATION_MISSING` with a non-empty Plan `test_paths`,
+ * E2E-77 ④ — the behavior exists, only the verification surface is new work) has
+ * no production scope; its test writes are authorised by the test-write RULE,
+ * not by a projected path list. `EXISTING_SEAM` is NOT this carrier: it means
+ * the obligation is already satisfied, so it opens no lane at all.
+ * `po_ids` / `seams` are empty for an accepted Plan of an older generation that
+ * declares no PO / Seam entity — the Worker then returns to Brain before writing
+ * the first test instead of being refused mechanically.
+ */
+export const JIT_EMPTY_ALLOWED_LIST_FIELDS: readonly string[] = ['allowed_scope.code_paths', 'allowed_scope.forbidden_paths', 'po_ids', 'seams'];
 
 /**
- * JIT Read Set list fields that form the union-non-empty group (S17-A-T01 /
- * PO-S17-A-02). Each member MAY be empty on its own under NORMAL, but the
- * group's MERGED list must hold at least one entry; under MES_MAINTENANCE every
- * member stays individually non-empty, so the group rule never relaxes the
- * maintenance constraint.
+ * JIT Read Set list fields forming a union-non-empty group.
+ *
+ * The dispatch face has NO such group: the historical `code_paths + test_paths`
+ * union was the "at least one declared path" rule, and the test-path list left
+ * the face when test writes became a RULE. The class machinery stays (a shape
+ * declaring a group is still enforced); this group is empty and the empty value
+ * is asserted, so a silently re-introduced `test_paths` membership turns red.
  */
-export const JIT_UNION_NON_EMPTY_LIST_FIELDS: readonly string[] = ['allowed_scope.code_paths', 'allowed_scope.test_paths'];
+export const JIT_UNION_NON_EMPTY_LIST_FIELDS: readonly string[] = [];
+
+/**
+ * JIT Read Set list fields the MES_MAINTENANCE lane keeps individually non-empty
+ * on top of the three NORMAL classes: the recovery lane never dispatches a Task
+ * with no production scope (the historical `code_paths + test_paths` union did
+ * that through NORMAL, which now authorises test writes by RULE instead).
+ */
+export const JIT_MAINTENANCE_NON_EMPTY_LIST_FIELDS: readonly string[] = ['allowed_scope.code_paths'];
 
 /** bounded Repair packet list fields that MUST be non-empty. */
 export const REPAIR_NON_EMPTY_LIST_FIELDS: readonly string[] = ['current_basis_refs', 'allowed_scope'];
@@ -115,9 +309,10 @@ export const REPAIR_EMPTY_ALLOWED_LIST_FIELDS: readonly string[] = ['forbidden_s
  * list field of a shape must be classified in EXACTLY ONE of that shape's
  * NON_EMPTY / EMPTY_ALLOWED / UNION_NON_EMPTY lists, and the validator's
  * empty-array behavior is driven by that classification (S15-K-T01 /
- * S17-A-T01 / PO-S15-K-01). A member of the union-non-empty group is
+ * S17-A-T01 / PO-S15-K-01). A member of a declared union-non-empty group is
  * individually optional; the group's MERGED list must hold at least one entry
- * (`validateJitScope`). Mutating any list changes the validator outcome for at
+ * (`validateJitScope`). The dispatch face declares no such group today, but the
+ * machinery stays generic. Mutating any list changes the validator outcome for at
  * least one list field; a field classified in none of the lists or in more than
  * one fails closed.
  */
@@ -163,7 +358,8 @@ function jitListFieldNonEmpty(field: string, mode: WorkPacketExecutionMode): boo
     JIT_UNION_NON_EMPTY_LIST_FIELDS,
   );
   return individuallyNonEmpty
-    || (mode === 'MES_MAINTENANCE' && JIT_UNION_NON_EMPTY_LIST_FIELDS.includes(field));
+    || (mode === 'MES_MAINTENANCE'
+      && (JIT_UNION_NON_EMPTY_LIST_FIELDS.includes(field) || JIT_MAINTENANCE_NON_EMPTY_LIST_FIELDS.includes(field)));
 }
 
 /**
@@ -280,31 +476,74 @@ export interface SliceWorkPacket {
 }
 
 /** The canonical per-task JIT Read Set projected inside a Slice lane. */
+/**
+ * The canonical per-task dispatch face projected inside a Slice lane: the
+ * 11-item Plan information surface of `tech-spec/contracts.md#4.1` (U12).
+ *
+ * Not part of the face (typed no-write as unknown fields): `dependency_outputs`
+ * (upstream output is an integration / dependency question the Worker does not
+ * consume), the test-path list (test writes are a RULE — the seam's module test
+ * directory), `branch` (head + worktree suffice), and the retired existing-
+ * assertion / affected-verification / environment / escalation tables (behaviour
+ * rules and self-discovered facts belong to the worker skill, not the face).
+ */
 export interface JitReadSet {
   readonly execution_mode: WorkPacketExecutionMode;
+  /** Item 1: the three identities (the parent goal body is never disclosed). */
+  readonly stage_id: string;
+  readonly slice_id: string;
   readonly task_id: string;
+  /** Item 2: result-style goal. */
   readonly task_goal: string;
   /**
-   * Canonical worker-template field name: `plan_ref` in every mode
+   * Item 11: canonical worker-template field name `plan_ref` in every mode
    * (NORMAL = same thin-plan-ref; MES_MAINTENANCE = recovery candidate Thin Plan ref). The
    * non-canonical `accepted_plan_ref` alias is NOT part of the canonical
    * maintenance schema and is rejected as an unknown field.
    */
   readonly plan_ref: string;
-  readonly authority_refs: readonly string[];
-  readonly code_anchors: readonly string[];
-  /** MES_MAINTENANCE only; omitted otherwise. */
-  readonly maintenance_binding?: WorkPacketMaintenanceBinding;
+  /** Item 4: start commit + worktree identity; never a branch. */
+  readonly git_basis: {
+    readonly head: string;
+    readonly worktree: string;
+  };
+  /** Item 5: skills to load. */
+  readonly required_skills: readonly string[];
+  /**
+   * Item 6 + item 8: module-level production paths and the project-level
+   * forbidden paths (the latter may be empty).
+   */
   readonly allowed_scope: {
     readonly code_paths: readonly string[];
-    readonly test_paths: readonly string[];
     readonly forbidden_paths: readonly string[];
   };
-  readonly dependency_outputs: readonly string[];
+  /** Item 9: PO pointers (identities only). */
+  readonly po_ids: readonly string[];
+  /** Item 10: seam pointers (identity + basis). */
+  readonly seams: readonly JitSeamPointer[];
+  /** Item 11: bound normative refs + module-level code anchors. */
+  readonly authority_refs: readonly string[];
+  readonly code_anchors: readonly string[];
+  /** Item 3: decidable done criteria + stop conditions. */
   readonly done_criteria: readonly string[];
   readonly stop_conditions: readonly string[];
-  readonly required_skills: readonly string[];
+  /** MES_MAINTENANCE only; omitted otherwise. */
+  readonly maintenance_binding?: WorkPacketMaintenanceBinding;
+  /** Dispatch-mechanical: current lane binding token. */
   readonly actionToken: string;
+}
+
+/** One Seam pointer of the dispatch face: identity + basis, never the entity body. */
+export interface JitSeamPointer {
+  readonly seam_id: string;
+  readonly basis_kind: JitSeamBasisKind;
+  readonly basis_refs: readonly string[];
+}
+
+/** Closed Git basis of the dispatch face (head + worktree; no branch). */
+export interface JitGitBasis {
+  readonly head: string;
+  readonly worktree: string;
 }
 
 /**
@@ -359,17 +598,36 @@ function objectOrFail(value: unknown, label: string): Record<string, unknown> {
   return value;
 }
 
+/**
+ * Closed-set description of ONE declaration layer, derived from the SAME
+ * declaration the membership check reads (no second field list).
+ */
+function closedSchemaText(fields: readonly EnvelopeFieldDeclaration[]): string {
+  return declaredNames(fields).join(', ');
+}
+
+/**
+ * Unknown keys of one closed layer fail closed and name the concrete problem:
+ * every offending key in ONE refusal plus THIS layer's complete legal closed
+ * set (the layer's own declaration; a nested object prints its own set, never
+ * the top-level one — contracts §3.0 shape layer / PO-S64-A-02).
+ */
 function checkUnknownFields(
   value: Record<string, unknown>,
-  known: ReadonlySet<string>,
+  fields: readonly EnvelopeFieldDeclaration[],
   label: string,
 ): void {
+  const known = new Set(declaredNames(fields));
+  const closedSchema = closedSchemaText(fields);
   const unknown = Object.keys(value).filter((key) => !known.has(key));
   if (unknown.length > 0) {
     fail(
       'RESULT_INVALID',
-      `${label} contains unknown field(s): ${unknown.map((key) => JSON.stringify(key)).join(', ')}`,
-      unknown.map((key) => ({ path: `${label}.${key}`, message: `Unknown field "${key}"` })),
+      `${label} contains unknown field(s): ${unknown.map((key) => JSON.stringify(key)).join(', ')} (closed schema: ${closedSchema})`,
+      unknown.map((key) => ({
+        path: `${label}.${key}`,
+        message: `Unknown field "${key}" (closed schema: ${closedSchema})`,
+      })),
     );
   }
 }
@@ -520,10 +778,14 @@ function assertNoProtectedPath(paths: readonly string[], label: string): void {
       entry.startsWith('.git/') ||
       entry === '.proofloop' ||
       entry.startsWith('.proofloop/') ||
-      // Read-only archive root (PO-S32-D-03): the Work Packet allowed scope
-      // can never include the controlled archive transaction's root.
+      // Read-only archive roots (PO-S32-D-03 / commit-boundary.md): the Work
+      // Packet allowed scope can never include the controlled archive
+      // transaction's root (which also carries the current numbered Map archive
+      // face), nor the legacy Map generation-directory root.
       entry === 'delivery/archive' ||
-      entry.startsWith('delivery/archive/')
+      entry.startsWith('delivery/archive/') ||
+      entry === 'delivery/stage-map-archive' ||
+      entry.startsWith('delivery/stage-map-archive/')
     ) {
       fail('RESULT_INVALID', `${label} must not include a protected path: ${entry}`);
     }
@@ -556,8 +818,8 @@ function validateScope(
   forbiddenPathsNonEmpty: boolean,
 ): WorkPacketScope {
   const scope = objectOrFail(value, label);
-  checkUnknownFields(scope, new Set(['allowed_paths', 'forbidden_paths']), label);
-  requireFields(scope, ['allowed_paths', 'forbidden_paths'], label);
+  checkUnknownFields(scope, SLICE_SCOPE_DECLARATION, label);
+  requireFields(scope, declaredNames(SLICE_SCOPE_DECLARATION), label);
   const allowed = listOfStrings(scope.allowed_paths, `${label}.allowed_paths`, { nonEmpty: allowedPathsNonEmpty, paths: true });
   const forbidden = listOfStrings(scope.forbidden_paths, `${label}.forbidden_paths`, { nonEmpty: forbiddenPathsNonEmpty, paths: true });
   assertNoProtectedPath(allowed, `${label}.allowed_paths`);
@@ -569,15 +831,13 @@ function validateJitScope(
   value: unknown,
   label: string,
   codePathsNonEmpty: boolean,
-  testPathsNonEmpty: boolean,
   forbiddenPathsNonEmpty: boolean,
   unionNonEmptyFields: readonly string[],
 ): JitReadSet['allowed_scope'] {
   const scope = objectOrFail(value, label);
-  checkUnknownFields(scope, new Set(['code_paths', 'test_paths', 'forbidden_paths']), label);
-  requireFields(scope, ['code_paths', 'test_paths', 'forbidden_paths'], label);
+  checkUnknownFields(scope, JIT_SCOPE_DECLARATION, label);
+  requireFields(scope, declaredNames(JIT_SCOPE_DECLARATION), label);
   const codePaths = listOfStrings(scope.code_paths, `${label}.code_paths`, { nonEmpty: codePathsNonEmpty, paths: true });
-  const testPaths = listOfStrings(scope.test_paths, `${label}.test_paths`, { nonEmpty: testPathsNonEmpty, paths: true });
   const forbidden = listOfStrings(scope.forbidden_paths, `${label}.forbidden_paths`, { nonEmpty: forbiddenPathsNonEmpty, paths: true });
   // Declared union-non-empty groups: a group's MERGED list must hold at least
   // one entry. Members are individually optional where the group is declared
@@ -585,7 +845,6 @@ function validateJitScope(
   // individually non-empty, so this check never relaxes the maintenance rule.
   const unionMembers: string[][] = [];
   if (unionNonEmptyFields.includes('code_paths')) unionMembers.push(codePaths);
-  if (unionNonEmptyFields.includes('test_paths')) unionMembers.push(testPaths);
   if (unionNonEmptyFields.includes('forbidden_paths')) unionMembers.push(forbidden);
   if (unionMembers.length > 0 && unionMembers.every((member) => member.length === 0)) {
     fail(
@@ -595,16 +854,14 @@ function validateJitScope(
     );
   }
   assertNoProtectedPath(codePaths, `${label}.code_paths`);
-  assertNoProtectedPath(testPaths, `${label}.test_paths`);
   assertDisjoint(codePaths, forbidden, `${label}.code_paths`, `${label}.forbidden_paths`);
-  assertDisjoint(testPaths, forbidden, `${label}.test_paths`, `${label}.forbidden_paths`);
-  return { code_paths: codePaths, test_paths: testPaths, forbidden_paths: forbidden };
+  return { code_paths: codePaths, forbidden_paths: forbidden };
 }
 
 function validatePacketGitBasis(value: unknown, label: string): WorkPacketGitBasis {
   const basis = objectOrFail(value, label);
-  checkUnknownFields(basis, new Set(['worktree', 'base_ref']), label);
-  requireFields(basis, ['worktree', 'base_ref'], label);
+  checkUnknownFields(basis, PACKET_GIT_BASIS_DECLARATION, label);
+  requireFields(basis, declaredNames(PACKET_GIT_BASIS_DECLARATION), label);
   const worktree = nonEmptyString(basis.worktree, `${label}.worktree`);
   if (!isCanonicalWorktreeIdentity(worktree)) {
     fail('RESULT_INVALID', `${label}.worktree must be a canonical root-relative worktree path`, [
@@ -618,23 +875,88 @@ function validatePacketGitBasis(value: unknown, label: string): WorkPacketGitBas
 }
 
 /**
+ * Closed validation of the dispatch face's `git_basis` (start commit +
+ * worktree). `branch` is not a member: a detached lane has none.
+ */
+function validateJitGitBasis(value: unknown, label: string): JitGitBasis {
+  const basis = objectOrFail(value, label);
+  checkUnknownFields(basis, JIT_GIT_BASIS_DECLARATION, label);
+  requireFields(basis, declaredNames(JIT_GIT_BASIS_DECLARATION), label);
+  const head = nonEmptyString(basis.head, `${label}.head`);
+  if (!/^[0-9a-f]{40}$/.test(head)) {
+    fail('RESULT_INVALID', `${label}.head must be a 40-char lowercase hex commit`, [
+      { path: `${label}.head`, message: 'Expected a 40-char lowercase hex commit' },
+    ]);
+  }
+  const worktree = nonEmptyString(basis.worktree, `${label}.worktree`);
+  if (!isCanonicalWorktreeIdentity(worktree)) {
+    fail('RESULT_INVALID', `${label}.worktree must be a canonical root-relative worktree path`, [
+      { path: `${label}.worktree`, message: 'Not a canonical root-relative worktree path' },
+    ]);
+  }
+  return { head, worktree };
+}
+
+/**
+ * Closed validation of the dispatch face's Seam pointers: identity + basis kind
+ * + basis refs. The Plan owns the Seam entity; a pointer carries no anchor, no
+ * statement and no agreed/pending state.
+ */
+function seamPointers(value: unknown, label: string, nonEmpty: boolean): JitSeamPointer[] {
+  if (!Array.isArray(value)) fail('RESULT_INVALID', `${label} must be an array of Seam pointers`);
+  if (nonEmpty && value.length === 0) fail('RESULT_INVALID', `${label} must be non-empty`);
+  const seen = new Set<string>();
+  const output: JitSeamPointer[] = [];
+  value.forEach((entry, index) => {
+    const entryLabel = `${label}[${index}]`;
+    const pointer = objectOrFail(entry, entryLabel);
+    // Closed member set: identity + basis kind + basis refs. Checked by presence
+    // and total member count, so the closure lives ONLY here (no second list).
+    const members = Object.keys(pointer);
+    if (
+      members.length !== 3 ||
+      !Object.prototype.hasOwnProperty.call(pointer, 'seam_id') ||
+      !Object.prototype.hasOwnProperty.call(pointer, 'basis_kind') ||
+      !Object.prototype.hasOwnProperty.call(pointer, 'basis_refs')
+    ) {
+      const unknown = members.filter(
+        (key) => !(key === 'seam_id' || key === 'basis_kind' || key === 'basis_refs'),
+      );
+      fail(
+        'RESULT_INVALID',
+        unknown.length > 0
+          ? `${entryLabel} contains unknown field(s): ${unknown.map((key) => JSON.stringify(key)).join(', ')}`
+          : `${entryLabel} must carry exactly seam_id / basis_kind / basis_refs`,
+        [{ path: entryLabel, message: 'A Seam pointer is identity + basis kind + basis refs only' }],
+      );
+    }
+    const seamId = nonEmptyString(pointer.seam_id, `${entryLabel}.seam_id`);
+    if (seen.has(seamId)) {
+      fail('RESULT_INVALID', `${label} contains duplicate seam_id ${JSON.stringify(seamId)}`, [
+        { path: `${entryLabel}.seam_id`, message: 'Duplicate Seam pointers are not allowed' },
+      ]);
+    }
+    seen.add(seamId);
+    const basisKind = pointer.basis_kind;
+    if (!(JIT_SEAM_BASIS_KINDS as readonly unknown[]).includes(basisKind)) {
+      fail('RESULT_INVALID', `${entryLabel}.basis_kind must be one of ${JIT_SEAM_BASIS_KINDS.join(', ')}`);
+    }
+    const basisRefs = plainTextList(pointer.basis_refs, `${entryLabel}.basis_refs`, true);
+    output.push({ seam_id: seamId, basis_kind: basisKind as JitSeamBasisKind, basis_refs: basisRefs });
+  });
+  return output;
+}
+
+/**
  * Closed-shape validation of a packet maintenance_binding (canonical §4.2
  * snake_case tuple). Schema-only; unknown fields / bad digests / non-positive
  * counts fail closed.
  */
 function validateMaintenanceBinding(value: unknown, label: string): WorkPacketMaintenanceBinding {
   const binding = objectOrFail(value, label);
-  const KNOWN = new Set([
-    'frozen_snapshot_ref',
-    'frozen_snapshot_sha256',
-    'frozen_fact_count',
-    'forensic_ref',
-    'forensic_sha256',
-    'audit_ref',
-    'audit_sha256',
-  ]);
-  checkUnknownFields(binding, KNOWN, label);
-  requireFields(binding, [...KNOWN], label);
+  const KNOWN = declaredNames(MAINTENANCE_BINDING_DECLARATION);
+  checkUnknownFields(binding, MAINTENANCE_BINDING_DECLARATION, label);
+  requireFields(binding, KNOWN, label);
   for (const refField of ['frozen_snapshot_ref', 'forensic_ref', 'audit_ref'] as const) {
     rootRelativePath(binding[refField], `${label}.${refField}`);
   }
@@ -645,7 +967,7 @@ function validateMaintenanceBinding(value: unknown, label: string): WorkPacketMa
     }
   }
   const count = binding.frozen_fact_count;
-  if (typeof count !== 'number' || !Number.isInteger(count) || count <= 0) {
+  if (!isPositiveInteger(count)) {
     fail('RESULT_INVALID', `${label}.frozen_fact_count must be a positive integer`);
   }
   return {
@@ -666,10 +988,13 @@ function validateMaintenanceBinding(value: unknown, label: string): WorkPacketMa
  */
 function closeMaintenanceBinding(mode: WorkPacketExecutionMode, value: unknown, label: string): WorkPacketMaintenanceBinding | undefined {
   const present = value !== undefined;
-  if (mode === 'MES_MAINTENANCE' && !present) {
+  // Presence verdict comes from the ONE declared presence rule (same constant
+  // the envelope registry links), so the mode closure has a single source.
+  const verdict = MAINTENANCE_BINDING_PRESENCE({ execution_mode: mode });
+  if (verdict === 'required' && !present) {
     fail('RESULT_INVALID', `${label} requires maintenance_binding under MES_MAINTENANCE (frozen/forensic/audit exact tuple)`);
   }
-  if (mode !== 'MES_MAINTENANCE' && present) {
+  if (verdict === 'forbidden' && present) {
     fail('RESULT_INVALID', `${label}.maintenance_binding is only valid under MES_MAINTENANCE`);
   }
   return present ? validateMaintenanceBinding(value, `${label}.maintenance_binding`) : undefined;
@@ -678,20 +1003,15 @@ function closeMaintenanceBinding(mode: WorkPacketExecutionMode, value: unknown, 
 /** Validate a projected Slice-level Work Packet. */
 export function validateSliceWorkPacket(value: unknown): SliceWorkPacket {
   const packet = objectOrFail(value, 'work_packet');
-  const known = new Set(SLICE_PACKET_FIELDS);
-  checkUnknownFields(packet, known, 'work_packet');
+  checkUnknownFields(packet, SLICE_PACKET_DECLARATIONS, 'work_packet');
   // maintenance_binding is CONDITIONAL (required exactly under
   // MES_MAINTENANCE): it belongs to the closed known set but never to the
   // always-required set (closeMaintenanceBinding enforces the mode rule).
-  requireFields(
-    packet,
-    SLICE_PACKET_FIELDS.filter((field) => field !== 'maintenance_binding'),
-    'work_packet',
-  );
+  requireFields(packet, SLICE_PACKET_REQUIRED_FIELDS, 'work_packet');
 
   const mode = executionMode(packet.execution_mode, 'work_packet.execution_mode');
-  if (packet.target_agent !== 'worker') fail('RESULT_INVALID', 'work_packet.target_agent must be "worker"');
-  if (packet.caller !== 'brain') fail('RESULT_INVALID', 'work_packet.caller must be "brain"');
+  if (!(WORK_PACKET_TARGET_AGENTS as readonly unknown[]).includes(packet.target_agent)) fail('RESULT_INVALID', 'work_packet.target_agent must be "worker"');
+  if (!(WORK_PACKET_CALLERS as readonly unknown[]).includes(packet.caller)) fail('RESULT_INVALID', 'work_packet.caller must be "brain"');
   const stage = stageId(packet.stage_id, 'work_packet.stage_id');
   const slice = sliceId(packet.slice_id, 'work_packet.slice_id', mode);
   if (slice.slice(0, slice.indexOf('-')) !== stage) {
@@ -727,7 +1047,7 @@ export function validateSliceWorkPacket(value: unknown): SliceWorkPacket {
     }
   }
   const stopConditions = plainTextList(packet.stop_conditions, 'work_packet.stop_conditions', listFieldNonEmpty(SLICE_NON_EMPTY_LIST_FIELDS, SLICE_EMPTY_ALLOWED_LIST_FIELDS, 'stop_conditions'));
-  if (packet.expected_result !== 'SLICE_CANDIDATE_READY') {
+  if (!(SLICE_PACKET_EXPECTED_RESULTS as readonly unknown[]).includes(packet.expected_result)) {
     fail('RESULT_INVALID', 'work_packet.expected_result must be "SLICE_CANDIDATE_READY"');
   }
 
@@ -755,60 +1075,171 @@ export function validateSliceWorkPacket(value: unknown): SliceWorkPacket {
   };
 }
 
+/**
+ * The accepted Plan's canonical Task-id set of ONE Slice, as the accepted-Plan
+ * reader already projects it (`readAcceptedPlanSliceObligationFingerprints` →
+ * `slice_id` / `task_ids`; the same Slice/Task closure the readiness assembly
+ * consumes). It arrives as an INPUT because this seam is PURE: it reads no MES
+ * fact, no Git object and no file, so the Plan's set can only be handed to it —
+ * and handing it over is what makes the comparison below possible at all.
+ */
+export interface AcceptedPlanSliceTaskSet {
+  readonly slice_id: string;
+  readonly task_ids: readonly string[];
+}
+
+/**
+ * Validate a projected Slice-level Work Packet AGAINST the accepted Plan's
+ * canonical Task-id set of that Slice.
+ *
+ * `slice_task_ids` is 「当前 Slice 的 canonical Task ID 集合」(worker-template
+ * `## Slice Work Packet schema`), so the list must BE the Plan's set: a planned
+ * Task the packet omits, a Task the Plan does not declare for this Slice, or
+ * another Slice's identity is a typed `RESULT_BINDING_MISMATCH` no-write — never
+ * a silently accepted transcription (a duplicated id is already refused by the
+ * shape pass's own list rule). `validateSliceWorkPacket` above cannot decide this
+ * by itself — a packet carries no Plan — so the Plan's set is an explicit input
+ * here instead of an optional refinement of the shape pass.
+ */
+export function validateSliceWorkPacketAgainstPlan(
+  value: unknown,
+  planSlice: AcceptedPlanSliceTaskSet,
+): SliceWorkPacket {
+  const packet = validateSliceWorkPacket(value);
+  const provided: unknown = planSlice;
+  if (typeof provided !== 'object' || provided === null || Array.isArray(provided)) {
+    fail('RESULT_INVALID', 'accepted Plan Slice task set must be a { slice_id, task_ids } object', [
+      { path: 'accepted_plan', message: 'Expected the accepted Plan Slice task set object' },
+    ]);
+  }
+  const record = provided as Record<string, unknown>;
+  const planSliceId = sliceId(record.slice_id, 'accepted_plan.slice_id', packet.execution_mode);
+  if (planSliceId !== packet.slice_id) {
+    fail(
+      'RESULT_BINDING_MISMATCH',
+      `work_packet.slice_task_ids must be the accepted Plan's canonical Task set of Slice ${packet.slice_id}, but the Plan set names Slice ${planSliceId} — a packet is never checked against another Slice's Tasks`,
+      [{ path: 'work_packet.slice_task_ids', message: `Plan set slice ${planSliceId} != packet slice ${packet.slice_id}` }],
+    );
+  }
+  const planTaskIds = listOfStrings(record.task_ids, 'accepted_plan.task_ids', { nonEmpty: true });
+  const planned = new Set<string>();
+  for (const [index, id] of planTaskIds.entries()) {
+    if (!isLaneTaskId(packet.execution_mode, id)) {
+      fail('RESULT_INVALID', `accepted_plan.task_ids[${index}] must be a canonical Task ID`);
+    }
+    if (id.slice(0, id.lastIndexOf('-')) !== planSliceId) {
+      fail('RESULT_INVALID', `accepted_plan.task_ids[${index}] must belong to slice ${planSliceId}`);
+    }
+    if (planned.has(id)) {
+      fail('RESULT_INVALID', `accepted_plan.task_ids carries ${id} twice — the accepted Plan declares a Task once`);
+    }
+    planned.add(id);
+  }
+
+  // Same members, order-insensitive: the owner declares a SET. A duplicated id
+  // never reaches here — the shape pass above already refuses it.
+  const listed = new Set<string>();
+  for (const id of packet.slice_task_ids) listed.add(id);
+  const missing: string[] = [];
+  for (const id of planTaskIds) {
+    if (!listed.has(id)) missing.push(id);
+  }
+  const unplanned: string[] = [];
+  for (const id of packet.slice_task_ids) {
+    if (!planned.has(id) && !unplanned.includes(id)) unplanned.push(id);
+  }
+  if (missing.length > 0 || unplanned.length > 0) {
+    const parts: string[] = [];
+    if (missing.length > 0) parts.push(`missing planned Task(s) ${JSON.stringify(missing)}`);
+    if (unplanned.length > 0) parts.push(`Task(s) the accepted Plan does not declare for this Slice ${JSON.stringify(unplanned)}`);
+    fail(
+      'RESULT_BINDING_MISMATCH',
+      `work_packet.slice_task_ids ${JSON.stringify([...packet.slice_task_ids])} is not the accepted Plan's canonical Task set ${JSON.stringify([...planTaskIds])} of Slice ${planSliceId}: ${parts.join('; ')}`,
+      [{ path: 'work_packet.slice_task_ids', message: parts.join('; ') }],
+    );
+  }
+  return packet;
+}
+
 /** Validate a per-task JIT Read Set. */
+/**
+ * Validate the per-task dispatch face (the 11-item Plan information surface of
+ * `tech-spec/contracts.md#4.1`, U12).
+ *
+ * The face projects pointers only: the Plan owns PO / Seam / Authority text, the
+ * recipient resolves them through `plan_ref`. A retired projection
+ * (`dependency_outputs` / a test-path list / `branch`) is an unknown field and
+ * fails closed, so an old packet shape never silently rides along.
+ */
 export function validateJitReadSet(value: unknown): JitReadSet {
   const readSet = objectOrFail(value, 'jit_read_set');
-  const known = new Set(JIT_READ_SET_FIELDS);
-  checkUnknownFields(readSet, known, 'jit_read_set');
+  checkUnknownFields(readSet, JIT_READ_SET_DECLARATIONS, 'jit_read_set');
   // maintenance_binding is CONDITIONAL (required exactly under
   // MES_MAINTENANCE): it belongs to the closed known set but never to the
   // always-required set (closeMaintenanceBinding enforces the mode rule).
-  requireFields(
-    readSet,
-    JIT_READ_SET_FIELDS.filter((field) => field !== 'maintenance_binding'),
-    'jit_read_set',
-  );
+  requireFields(readSet, JIT_READ_SET_REQUIRED_FIELDS, 'jit_read_set');
   const mode = executionMode(readSet.execution_mode, 'jit_read_set.execution_mode');
   const id = taskId(readSet.task_id, 'jit_read_set.task_id', mode);
+  const slice = sliceId(readSet.slice_id, 'jit_read_set.slice_id', mode);
+  const stage = stageId(readSet.stage_id, 'jit_read_set.stage_id');
+  // The three identities describe the SAME Task — no cross-lane widening.
+  if (slice !== id.slice(0, id.lastIndexOf('-'))) {
+    fail('RESULT_INVALID', `jit_read_set.slice_id ${slice} must be the Slice of task_id ${id}`);
+  }
+  if (stage !== slice.slice(0, slice.indexOf('-'))) {
+    fail('RESULT_INVALID', `jit_read_set.stage_id ${stage} must be the Stage of slice_id ${slice}`);
+  }
   const goal = nonEmptyString(readSet.task_goal, 'jit_read_set.task_goal');
   const planRef = rootRelativePath(readSet.plan_ref, 'jit_read_set.plan_ref');
   if (mode === 'MES_MAINTENANCE') {
-    if (id.slice(0, id.indexOf('-')) !== MAINTENANCE_LANE_STAGE) {
-      fail('RESULT_INVALID', `jit_read_set.task_id under MES_MAINTENANCE must belong to the ${MAINTENANCE_LANE_STAGE} maintenance lane (no lane widening)`);
+    if (stage !== MAINTENANCE_LANE_STAGE) {
+      fail('RESULT_INVALID', `jit_read_set.stage_id under MES_MAINTENANCE must belong to the ${MAINTENANCE_LANE_STAGE} maintenance lane (no lane widening)`);
     }
     if (planRef !== MAINTENANCE_LANE_PLAN_REF) {
       fail('RESULT_INVALID', `jit_read_set.plan_ref under MES_MAINTENANCE must EXACTLY equal the recovery candidate ${MAINTENANCE_LANE_PLAN_REF} (stale candidate / accepted Plan substitution fails closed)`);
     }
   }
-  const refs = authorityRefs(readSet.authority_refs, 'jit_read_set.authority_refs', jitListFieldNonEmpty('authority_refs', mode));
-  const anchors = listOfStrings(readSet.code_anchors, 'jit_read_set.code_anchors', { nonEmpty: jitListFieldNonEmpty('code_anchors', mode), paths: true });
-  assertNoProtectedPath(anchors, 'jit_read_set.code_anchors');
+  const gitBasis = validateJitGitBasis(readSet.git_basis, 'jit_read_set.git_basis');
+  const skills = plainTextList(readSet.required_skills, 'jit_read_set.required_skills', jitListFieldNonEmpty('required_skills', mode));
   const scope = validateJitScope(
     readSet.allowed_scope,
     'jit_read_set.allowed_scope',
     jitListFieldNonEmpty('allowed_scope.code_paths', mode),
-    jitListFieldNonEmpty('allowed_scope.test_paths', mode),
     jitListFieldNonEmpty('allowed_scope.forbidden_paths', mode),
     jitScopeUnionNonEmptyFields(),
   );
-  const dependencyOutputs = plainTextList(readSet.dependency_outputs, 'jit_read_set.dependency_outputs', jitListFieldNonEmpty('dependency_outputs', mode));
+  const poIds = plainTextList(readSet.po_ids, 'jit_read_set.po_ids', jitListFieldNonEmpty('po_ids', mode));
+  const seenPoIds = new Set<string>();
+  for (const poId of poIds) {
+    if (seenPoIds.has(poId)) {
+      fail('RESULT_INVALID', `jit_read_set.po_ids contains duplicate pointer ${JSON.stringify(poId)}`);
+    }
+    seenPoIds.add(poId);
+  }
+  const seams = seamPointers(readSet.seams, 'jit_read_set.seams', jitListFieldNonEmpty('seams', mode));
+  const refs = authorityRefs(readSet.authority_refs, 'jit_read_set.authority_refs', jitListFieldNonEmpty('authority_refs', mode));
+  const anchors = listOfStrings(readSet.code_anchors, 'jit_read_set.code_anchors', { nonEmpty: jitListFieldNonEmpty('code_anchors', mode), paths: true });
+  assertNoProtectedPath(anchors, 'jit_read_set.code_anchors');
   const doneCriteria = plainTextList(readSet.done_criteria, 'jit_read_set.done_criteria', jitListFieldNonEmpty('done_criteria', mode));
   const stopConditions = plainTextList(readSet.stop_conditions, 'jit_read_set.stop_conditions', jitListFieldNonEmpty('stop_conditions', mode));
-  const skills = plainTextList(readSet.required_skills, 'jit_read_set.required_skills', jitListFieldNonEmpty('required_skills', mode));
   const token = opaque(readSet.actionToken, 'jit_read_set.actionToken');
   return {
     execution_mode: mode,
+    stage_id: stage,
+    slice_id: slice,
     task_id: id,
     task_goal: goal,
     plan_ref: planRef,
+    git_basis: gitBasis,
+    required_skills: skills,
+    allowed_scope: scope,
+    po_ids: poIds,
+    seams,
     authority_refs: refs,
     code_anchors: anchors,
-    maintenance_binding: closeMaintenanceBinding(mode, readSet.maintenance_binding, 'jit_read_set'),
-    allowed_scope: scope,
-    dependency_outputs: dependencyOutputs,
     done_criteria: doneCriteria,
     stop_conditions: stopConditions,
-    required_skills: skills,
+    maintenance_binding: closeMaintenanceBinding(mode, readSet.maintenance_binding, 'jit_read_set'),
     actionToken: token,
   };
 }
@@ -826,9 +1257,8 @@ export function validateJitReadSet(value: unknown): JitReadSet {
  */
 export function validateBoundedRepairWorkPacket(value: unknown): BoundedRepairWorkPacket {
   const packet = objectOrFail(value, 'repair_work_packet');
-  const known = new Set(REPAIR_PACKET_FIELDS);
-  checkUnknownFields(packet, known, 'repair_work_packet');
-  requireFields(packet, REPAIR_PACKET_FIELDS, 'repair_work_packet');
+  checkUnknownFields(packet, REPAIR_PACKET_DECLARATIONS, 'repair_work_packet');
+  requireFields(packet, REPAIR_PACKET_REQUIRED_FIELDS, 'repair_work_packet');
   const findingRef = rootRelativePath(packet.finding_ref, 'repair_work_packet.finding_ref');
   const dispositionRef = rootRelativePath(packet.disposition_ref, 'repair_work_packet.disposition_ref');
   const basisRefs = listOfStrings(packet.current_basis_refs, 'repair_work_packet.current_basis_refs', {

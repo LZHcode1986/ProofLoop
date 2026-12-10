@@ -44,3 +44,13 @@ export function materializeFail(
 ): never {
   throw new MesMaterializationError(code, message, eventKind);
 }
+
+/**
+ * (S94-E-T01 / PO-S94-E-01) The public typed code of one materialization
+ * failure code — the SAME mechanical mapping the `mes materialize` adapter
+ * prints (`MES.<CODE>`), so a layer finding assembled at the CLI rejection
+ * boundary carries exactly the code the command path would have printed.
+ */
+export function mesPublicFailureCode(code: MesMaterializationErrorCode): string {
+  return `MES.${code.toUpperCase().replace(/-/g, '_')}`;
+}

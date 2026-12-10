@@ -29,11 +29,11 @@ Propose / 规划 (HITL)   → PROPOSE_READY
 | 路径 | 内容 | 迁移方式 |
 |---|---|---|
 | `packages/kernel` / `packages/runtime` | 校验核心 + public CLI（机械 domain：`boundary close`、`integration apply`；只读 `status` observation entry） | 直接复制 |
-| `.agents/skills/` | Pi/AGY 共用的 Role、Capability Skills（`planner` / `worker` / `stage-reviewer` 等）；Execute Flow orchestration 由 `.agents/contracts/brain/execute.md` 持有 | 直接复制 |
-| `.agents/contracts/` | Brain/Role Contracts（字段、边界和状态语义；含 `brain/mes.md` MES Contract） | 直接复制 |
-| `.agents/agent_config.json` | Herdr Link configured-start config；dispatch identity 与 config key 一一对应，`.agents/contracts/brain/workflow.md` 拥有机械 dispatch 顺序，`.agents/contracts/brain/agent-lifecycle.md` 拥有 ProofLoop lifecycle | 直接复制后按项目调整 |
-| `.opencode/agents/brain.md` | OpenCode 唯一 Brain host primary（thin host）；只保留 Brain identity、必要权限与 canonical workflow pointer（`.agents/contracts/brain/workflow.md`） | 按 host 复制并核对 |
-| `.pi/extensions/proofloop-mode.ts` | Pi Brain host entry（thin host）；只保留 mode 切换、持久化与同一 canonical workflow pointer（`.agents/contracts/brain/workflow.md`） | 按 host 复制并核对 |
+| `.agents/skills/` | Pi/AGY 共用的 Role、Capability Skills（`planner` / `worker` / `stage-reviewer` 等）；Execute Flow orchestration 由 `.agents/contracts/brain/automation/execute.md` 持有 | 直接复制 |
+| `.agents/contracts/` | Brain/Role Contracts（字段、边界和状态语义；含 `brain/automation/mes.md` MES Contract） | 直接复制 |
+| `.agents/agent_config.json` | Herdr Link configured-start config；dispatch identity 与 config key 一一对应，`.agents/contracts/brain/automation/workflow.md` 拥有机械 dispatch 顺序，`.agents/contracts/brain/automation/agent-lifecycle.md` 拥有 ProofLoop lifecycle | 直接复制后按项目调整 |
+| `.opencode/agents/brain.md` | OpenCode 唯一 Brain host primary（thin host）；只保留 Brain identity、必要权限与 canonical workflow pointer（按事件选侧：`.agents/contracts/brain/hitl/workflow.md` 或 `.agents/contracts/brain/automation/workflow.md`） | 按 host 复制并核对 |
+| `.pi/extensions/proofloop-mode.ts` | Pi Brain host entry（thin host）；只保留 mode 切换、持久化与同一 canonical workflow pointer（按事件选侧：`.agents/contracts/brain/hitl/workflow.md` 或 `.agents/contracts/brain/automation/workflow.md`） | 按 host 复制并核对 |
 | `PRD.md` / `tech-spec/` | canonical Product / Technical Authority templates（需改写） | 复制后改写 |
 | `AGENTS.md` | 项目规则 | 直接复制 |
 | `package.json` 等 | 构建配置 | 直接复制 |
@@ -50,7 +50,7 @@ node packages/runtime/dist/cli/proofloop.js status --json            # 只读 ME
 
 > S01 Runtime 已交付 root-bound MES snapshot/seed、fact/binding validation 与只读 `proofloop status`
 > observation seam；Brain operational write-back / rich aggregation / 完整 cross-runtime E2E 仍为 follow-up。
-> MES/status 语义见 `.agents/contracts/brain/mes.md`。
+> MES/status 语义见 `.agents/contracts/brain/automation/mes.md`。
 
 详细迁移步骤见 **[MIGRATION.md](MIGRATION.md)**。
 

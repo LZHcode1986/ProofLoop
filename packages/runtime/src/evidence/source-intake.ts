@@ -265,12 +265,23 @@ export function judgeSourceIntake(
     return fail('INTAKE.CWD_MISMATCH', `transcript header cwd ${JSON.stringify(shapedTranscript.value.cwd)} does not equal the project root ${JSON.stringify(hostContext.project_root)}`);
   }
 
-  // Record observation: EXACTLY ONE inbound delivery record for the token.
+  // Record observation: EXACTLY ONE inbound delivery record for the token, plus
+  // its dispatch cross-check partner of the SAME token — both are OBSERVED here
+  // so a missing record names the side that is actually absent (the own
+  // successful send capture is a different mechanical failure from an absent
+  // peer delivery, and one side missing silently suppresses the other).
   const inbound = shapedTranscript.value.records.filter(
     (record) => record.kind === 'inbound' && record.dispatch_token === shapedRequest.value.dispatch_token,
   );
+  const dispatch = shapedTranscript.value.records.filter(
+    (record) => record.kind === 'dispatch' && record.dispatch_token === shapedRequest.value.dispatch_token,
+  );
   if (inbound.length === 0) {
-    return fail('INTAKE.RECORD_MISSING', `no inbound delivery record for dispatch token ${JSON.stringify(shapedRequest.value.dispatch_token)}`);
+    const absent =
+      dispatch.length === 0
+        ? 'no dispatch record (this branch froze no own successful send carrying the token) and no inbound delivery record'
+        : `no inbound delivery record (${dispatch.length} dispatch record(s) carry the token)`;
+    return fail('INTAKE.RECORD_MISSING', `${absent} for dispatch token ${JSON.stringify(shapedRequest.value.dispatch_token)}`);
   }
   if (inbound.length > 1) {
     return fail('INTAKE.RECORD_AMBIGUOUS', `multiple inbound delivery records for dispatch token ${JSON.stringify(shapedRequest.value.dispatch_token)} — exactly one is required`);
@@ -280,9 +291,6 @@ export function judgeSourceIntake(
   }
 
   // Cross-check with the dispatch record of the SAME token in the SAME transcript.
-  const dispatch = shapedTranscript.value.records.filter(
-    (record) => record.kind === 'dispatch' && record.dispatch_token === shapedRequest.value.dispatch_token,
-  );
   if (dispatch.length !== 1) {
     return fail('INTAKE.DISPATCH_MISMATCH', `expected exactly one dispatch record for token ${JSON.stringify(shapedRequest.value.dispatch_token)} — the dispatch cross-check cannot close`);
   }

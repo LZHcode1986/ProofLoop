@@ -23,6 +23,7 @@ import {
   isDurableAcceptedStageSupport,
   duplicateAcceptedStageSupportError,
 } from './terminal';
+import type { MesSupportClosureScope } from './cycle';
 
 /**
  * Binding-critical identity resolution over ONE fact set ("the call point
@@ -74,6 +75,7 @@ function resolveFactRelationError(
   pvrByResultRef: ReadonlyMap<string, MesFactEnvelope>,
   factsToCheck: readonly MesFactEnvelope[],
   supportInput: ((fact: MesFactEnvelope) => readonly MesFactEnvelope[]) | undefined = undefined,
+  supportScope: MesSupportClosureScope | undefined = undefined,
 ): string | undefined {
   for (const fact of factsToCheck) {
     if (fact.fact_kind !== 'plan_acceptance') continue;
@@ -105,7 +107,11 @@ function resolveFactRelationError(
     // count the read-only closure carriers, a terminal materializing in THIS
     // write may not (the caller supplies that scoping). The predicate itself is
     // unchanged — this only decides which facts it sees.
-    const err = verifyProjectReadySupportError(fact, supportInput !== undefined ? supportInput(fact) : facts);
+    const err = verifyProjectReadySupportError(
+      fact,
+      supportInput !== undefined ? supportInput(fact) : facts,
+      supportScope,
+    );
     if (err !== undefined) return err;
   }
   return undefined;
@@ -151,8 +157,10 @@ export function resolveTransactionBindingError(
   const anchors = resolveVerificationAnchors(facts);
   if (!anchors.ok) return anchors.error;
   const supportInput = resolveTerminalSupportInput(facts, scope);
+  const supportScope = scope?.supportScope;
   return (
-    resolveFactRelationError(facts, anchors.pvrByResultRef, facts, supportInput) ?? resolveSetGraphError(facts)
+    resolveFactRelationError(facts, anchors.pvrByResultRef, facts, supportInput, supportScope) ??
+    resolveSetGraphError(facts)
   );
 }
 
@@ -180,6 +188,15 @@ export interface TransactionBindingScope {
   readonly materializedIds?: ReadonlySet<string>;
   /** Read-only closure carriers: closure input only, never persisted. */
   readonly closureViews?: readonly MesFactEnvelope[];
+  /**
+   * (S51-B-T04) The DURABLE-side support-closure scope of this pass: the durable
+   * fact-id set (the store read being validated against) plus the ids this write
+   * materialized, and the R2 memo of the ONE canonical classification. It is
+   * built ONCE per validation pass by the caller and shared with the cohort
+   * admission below, so one write never pays for a classification per terminal or
+   * per cycle. Absent ⇒ no exemption and no memo (fully strict, byte-identical).
+   */
+  readonly supportScope?: MesSupportClosureScope;
 }
 
 function resolveTerminalSupportInput(
@@ -241,6 +258,16 @@ function resolveTerminalSupportInput(
 export function resolvePublicationHistoryAdmissionError(
   submitted: readonly MesFactEnvelope[],
   history: readonly MesFactEnvelope[],
+  /**
+   * (S57 runtime repair / E2E-63 legacy-terminal supplement) The SAME
+   * durable-side support-closure scope the write boundary's resulting-set
+   * closure carries: the durable fact ids of this pass plus the ids the write
+   * materializes. It reaches the identical per-fact predicate
+   * (`verifyProjectReadySupportError`), so the bounded admission can never
+   * disagree with the full closure about a retained terminal's support
+   * exemption. Absent ⇒ no exemption and no memo, byte-identical to before.
+   */
+  supportScope?: MesSupportClosureScope,
 ): string | undefined {
   // The admission sees the WHOLE resulting set (the caller's retained set a
   // NORMAL publisher reads is the complete MES working set). What it scopes is
@@ -262,10 +289,15 @@ export function resolvePublicationHistoryAdmissionError(
   };
   // (2) the NEW submission's own relations close strictly, and so does every
   // retained fact that is not an exempt Planning generation.
-  const submittedError = resolveFactRelationError(resulting, anchors.pvrByResultRef, [
-    ...submitted,
-    ...history.filter((fact) => !isExemptPlanningGeneration(fact)),
-  ]);
+  const submittedError = resolveFactRelationError(
+    resulting,
+    anchors.pvrByResultRef,
+    [...submitted, ...history.filter((fact) => !isExemptPlanningGeneration(fact))],
+    // No closure-carrier scoping here (the resulting set is the whole input), but
+    // the SAME durable-side exemption scope the full closure was handed.
+    undefined,
+    supportScope,
+  );
   if (submittedError !== undefined) {
     return `the submitted or retained non-exempt facts do not close their own relation (${submittedError}) — a broken new submission or a broken retained fact is never admitted as bounded history`;
   }
@@ -321,14 +353,17 @@ function* walkPredecessorChain(
  * projections use too, so the write boundary and `status` can never disagree
  * about the same cohort (no second/parallel rule).
  */
-export function unambiguousStageSupportCohortsError(facts: readonly MesFactEnvelope[]): string | undefined {
+export function unambiguousStageSupportCohortsError(
+  facts: readonly MesFactEnvelope[],
+  supportScope?: MesSupportClosureScope,
+): string | undefined {
   const cohorts = new Set<string | undefined>();
   for (const fact of facts) {
     if (!isDurableAcceptedStageSupport(fact)) continue;
     cohorts.add(fact.plan_binding?.delivery_cycle_id ?? undefined);
   }
   for (const cycle of cohorts) {
-    const duplicateError = duplicateAcceptedStageSupportError(facts, cycle);
+    const duplicateError = duplicateAcceptedStageSupportError(facts, cycle, supportScope);
     if (duplicateError !== undefined) {
       return `cohort ambiguity admission failed: ${duplicateError}（契约 §2.1.3：同一 (stage, delivery_cycle_id) cohort 内的重复 authorizing accepted-stage support 是 binding-critical 歧义，atomic no-write，snapshot bytes 与 unrelated fact IDs 不变）`;
     }

@@ -27,20 +27,25 @@ A passing test without a valid PO mapping does not close Slice proof.
 # PO: PO-S01-A-01, PO-S01-A-02
 ```
 
-The PO-to-test mapping is recorded in the Proof Plan table and later in the Evidence section.
+The PO a test cites is what the Code Verifier walks when it asks whether this test can catch the defect.
 
-## Seams — where tests go
+## Seams — which interface to test（测哪个接口）
 
-A **seam** is the public boundary you test at: the interface where you observe behavior without reaching inside. Tests live at seams, never against internals.
+A **seam** is the public boundary you test at: the interface where you observe behavior without reaching inside. Tests live at seams, never against internals. WHICH interface to test is the Plan's answer; WHERE the file physically lives is the repository's convention.
+
+```text
+seam_pointer: Plan 的 Seam 实体（PO 指向它）：标识 + 依据——既有行为 ⇒ 引现有接口或现有测试；新行为 ⇒ 设计理由。不设「已同意 / 待确认」两态，Plan 写了即视为已定。
+seam_missing: 写第一条测试前撞上无依据的接缝 ⇒ 停下回传 Brain（缺哪条 PO + 该读哪节 + 需补什么），属可恢复拒绝；不询问用户、不自行分类 ProofLoop gap、不扩大 scope 或 binding。
+test_location: 规则——seam 所属模块的测试目录（仓库约定），开工即可写，不由 Plan 预列测试文件。
+task_carrier: 纯测试 Task（被测行为已存在、只补验证面）= `obligation_state: IMPLEMENTATION_MISSING` + 空 `execution_scope.code_paths` + 非空 `test_paths`（补验证面是新工作，会真实开 lane 并拿到 JIT）；`EXISTING_SEAM` = 义务已被既有实现满足、无需新工作，不能用来承载新增测试。
+```
 
 ### ProofLoop Flow (with upstream Contract)
 
-When used within the ProofLoop pipeline and the Worker Packet contains a **Seam Status**:
+When used within the ProofLoop pipeline, the Worker Packet carries a **Seam pointer** (identity + basis) instead of a seam status:
 
-- **PRE_AGREED** — The Seam has already been confirmed by Planner and SPV. The Worker must **not** re-negotiate or ask the user for confirmation. Write tests at the agreed seam.
-- **TO_CONFIRM** — The Seam is proposed but not yet agreed. ProofLoop Workers do NOT ask the user: stop the current TDD loop and return the unresolved seam to the Worker. Do not ask the user to bypass the ProofLoop AFK flow, do not classify ProofLoop routing taxonomies (such as `PLAN_GAP` or `AUTHORITY_GAP`), and do not expand Worker scope or binding. ProofLoop routing and gap classification remain the responsibility of Worker and Execute contracts.
-
-If Seam Status is present in the Worker Packet, that status governs seam selection.
+- Test at the interface the pointer names. The Seam was falsified (反证) by the Stage Plan Verifier before the Plan was accepted, so the Worker does **not** re-negotiate it and never asks the user for confirmation.
+- If the pointer is missing, or no Seam matches the behavior you must test, do **not** invent one and do **not** ask the user: stop before writing the first test and return the gap to Brain (which PO, which section to read, what is missing). Do not classify ProofLoop routing taxonomies (such as `PLAN_GAP` or `AUTHORITY_GAP`) and do not expand Worker scope or binding — routing and gap classification belong to the Worker and Execute contracts.
 
 ### Independent Use (no upstream Contract)
 
@@ -48,32 +53,13 @@ When using the TDD Skill independently — without a ProofLoop Worker Packet or 
 
 Ask: "What's the public interface, and which seams should we test?"
 
-## RED Evidence
+## Red before green
 
-Every RED step (failing test before implementation) must produce a minimal evidence record:
+RED → minimal implementation → GREEN happens inside the SAME Task; it is one vertical slice, not three sub-tasks and not a batch of tests written ahead of the implementation.
 
-```text
-- test identifier: <test file + test name>
-- command: <command used to run the test>
-- failure reason: <the exact failure message>
-- expected failure: <what was expected to fail>
-- source snapshot: <the test code or key excerpt>
-```
-
-The RED Evidence proves that the test was written first and correctly detects the absence of the behavior. It is recorded in the Evidence section's Proof Obligation Coverage table.
-
-## GREEN Evidence
-
-Every GREEN step (passing test after implementation) must produce a minimal evidence record:
-
-```text
-- same PO: <PO ID(s) this test covers>
-- command: <command used to run the test>
-- pass result: <output summary or "all tests passed">
-- implementation snapshot: <the implementation code or key excerpt>
-```
-
-The GREEN Evidence proves that the implementation satisfies the PO. It is recorded alongside the RED Evidence in the Evidence section.
+- Write the failing test first and watch it fail for the reason you expect (the behavior is absent, not a typo or a missing import).
+- No self-reported evidence record: ordering inside one Task is not observable, so a written-down RED/GREEN transcript proves nothing and is not part of this skill.
+- The acceptance point is **red-capable**: a Code Verifier asks whether this test can catch the defect (mutation / negative leg), not whether an evidence block was pasted.
 
 ## Anti-patterns
 

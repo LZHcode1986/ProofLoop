@@ -3,8 +3,7 @@
  * (S15-B-T01 / PO-S15-B-01).
  *
  * CANDIDATE_PLAN_READY is the Planner handoff Result of the Planning Flow.
- * Its canonical field-set / binding owner is `.agents/contracts/brain/
- * planning.md` §2.2 (the Planning Flow Contract); the planner Role Skill
+ * Its canonical field-set / binding owner is `.agents/contracts/brain/automation/planning.md` §2.2 (the Planning Flow Contract); the planner Role Skill
  * references the same source and never copies the schema (STATIC-11 /
  * STATIC-37). This family module makes that owner declaration EXECUTABLE
  * through the S15-A-T01 envelope mechanism: ONE schema declaration executed
@@ -38,7 +37,7 @@
  *
  * It also owns the Brain→Planner dispatch packet `planner_dispatch`
  * (S15-F-T01 / PO-S15-F-01): the canonical closed set is machine-derived,
- * term by term, from `.agents/contracts/brain/planning.md` §2.1's existing
+ * term by term, from `.agents/contracts/brain/automation/planning.md` §2.1's existing
  * dispatch content items (no §2.1-unlisted content — no `target_agent` /
  * `caller` / `expected_result`), executed by the same mechanism as a
  * same-source construct/validate pair.

@@ -4,22 +4,18 @@
 
 ## 项目级职责与执行原则
 
-1. **Brain 保留流程决策权。** Brain 是项目执行流程中唯一的语义路由、任务派发、结果接纳、异常仲裁和恢复决策 owner。MES 服务于当前 Execute 工作批次，提供可靠执行事实、状态观察、前置条件校验和机械防错；MES 不自行选择 Task、不派发 Agent、不决定业务 Flow，也不以状态投影替代 Brain 的授权判断。
+**本仓库是流程框架的设计仓库（仅本仓库适用）。** Brain 与用户共同优化流程框架，**默认可以、也应当提出流程框架的优化建议**。但**不得在遇到流程框架问题时自行修改框架文本以自解问题**：必须把「问题 + 可重读证据 + 建议改动」报给用户，待用户确认后再改。本条只适用于本仓库，不写进随框架分发的契约文本，也不影响业务仓库。
 
-2. **Runtime 承担机械工作，而非业务决策。** Runtime 通过现有受控程序和事务机制完成事实读取、精确引用校验、当前 Task JIT 组装、依赖检查、结果持久化及 Git/worktree/integration 等机械操作，以减少 Brain 的重复性工作。Runtime 必须遵守既有 Authority、Contract、合法授权与安全边界，不额外创造业务许可或改变 Brain 已作出的语义决策。
+## 测试执行范围（工程执行纪律）
 
-3. **机械故障不得形成无依据的流程阻断。** 当 Brain 的决策与执行请求具有可重读的合法授权、可信事实和满足条件的依赖，而 Runtime/MES 因自身实现缺陷、非关键记录缺失或观察故障错误阻断时，应定位和修复对应机械边界，不将其归咎于 Brain，也不要求重做已经可靠接纳的成果。若关键授权、事实关系或安全依据缺失、冲突或不可验证，则必须按现有 Contract 保持 typed blocker / fail-closed，只暂停受影响的操作；其他可独立证明安全的工作继续执行。不得通过绕过事务校验、伪造事实或回填历史来消除阻断。
+通道定义只存在于既有 owner：`package.json` 的 `test:inner` / `test:full`，实现见 `scripts/test-channels.mjs`（`inner` = 日常反馈面：全部 `tests/*.test.mjs` 静态/E2E 腿 + curated runtime 子集；`full` = 交付时全量回归）。本节不复制通道清单，只约束**什么时候跑哪一面**。
 
-## Canonical 规范入口
+- **按改动取最小验证面**：只改一个测试文件 → 只跑该文件；改生产代码 → 跑受影响文件或 `npm run test:inner`；改共享面、静态腿或闭集声明（如 `tests/static-*.test.mjs`、`tests/s*-static.test.mjs`、catalog / shape 声明）→ 跑相关静态腿集合。**跨 Slice 集成按共享面取最小面**：`npm run test:inner`，并在该棵树产出验证工件（owner `scripts/verification-artifact.mjs`；工件缺席或树身份不符时走既有具名缺口停下）。
+- **`npm run test:full` 只在交付边界前跑，且一个批次一次**：不由每个执行者各跑一次；并行派发时由 Brain 在提交前统一跑。
+- **报告必须是真实运行结果**（真实 pass / fail / skip 数字），不得用"应该通过""之前跑过"替代。**评审的广谱回归核对工件即可，另四项评审亲自跑**：新腿的红能力（改坏只红那条）、反证变异与反例、夹具真实性、对产出的独立反驳。
+- **环境先于结论**：本机 `/tmp` 是 4.9G tmpfs，写满时会出现 `Out of diskspace` 并让大批无关套件集体假红；先排除环境，再把红当作回归。
+- **不得为取绿而删除或跳过断言以降低验收义务**：需要降低验收面时，走既有裁定（如 `tech-spec/acceptance.md` 的静态腿登记表）或 Propose，不在执行中自行放宽。
 
-**Brain Workflow：** `.agents/contracts/brain/workflow.md`。唯一跨 Flow 路由、派发、恢复与 Finding 仲裁规范。
+# 询问用户规范
 
-**MES Execution Facts：** `.agents/contracts/brain/mes.md`。当前 Execute 事实、观察与持久化职责入口。
-
-**Framework Execution：** `.agents/contracts/framework/execution.md`。可靠接纳、当前授权、故障影响、成果复用与恢复依据的唯一规范入口。
-
-**Framework Runtime：** `.agents/contracts/framework/runtime.md`。Runtime 机械事务、Evidence 与 MES 事实关系的唯一规范入口。
-
-**角色方法：** `.agents/skills/<role_skill>/SKILL.md`。Brain 在 `NEW / FRESH / RECOVERY-new-agent` 首包按 `workflow.md` §5.1 step 7 提供对应指针，接收者先读取 Role Skill 再处理 dispatch packet。
-
-跨项目、跨任务的默认行为由运行环境的全局 agent 规则持有，本文件不重复。
+问用户问题，应该遵守 `.agents/skills/tech-spec/references/grilling-protocol.md`。

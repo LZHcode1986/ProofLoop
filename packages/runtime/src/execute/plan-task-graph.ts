@@ -3,7 +3,7 @@
  * (S03-A-T01).
  *
  * Single producer of the `accepted_plan_task_graph` input that `task`-kind
- * MES facts must bind (.agents/contracts/framework/execution.md#/entities/stage-readiness / §2.2, mes.md write principle):
+ * MES facts must bind (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / §2.2, mes.md write principle):
  *
  *   - `buildAcceptedPlanTaskGraph` derives, from the accepted Thin Plan
  *     OBJECT (current §4.1 shape) plus the exact accepted plan ref + plan
@@ -87,7 +87,7 @@ export interface PlanGraphEdge {
  * shapes and any clone (spread / structured / symbol-copied) are never in
  * the registry and fail closed at the validator.
  */
-/** Closed Task-level obligation classification (.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract / §4.1.1). */
+/** Closed Task-level obligation classification (.agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract / §4.1.1). */
 export type PlanTaskObligationState = 'IMPLEMENTATION_MISSING' | 'EXISTING_SEAM';
 
 /**
@@ -169,7 +169,7 @@ function expectCanonicalTaskId(value: unknown, label: string): string {
 const PLAN_TASK_OBLIGATION_STATES: readonly PlanTaskObligationState[] = ['IMPLEMENTATION_MISSING', 'EXISTING_SEAM'];
 
 /**
- * Read + close one Task's obligation classification (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read):
+ * Read + close one Task's obligation classification (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read):
  * absent obligation_state defaults to IMPLEMENTATION_MISSING; the state must be
  * in the closed set; EXISTING_SEAM must carry a non-empty seam ref list.
  * Root-bound ref validation is the reader's responsibility.
@@ -266,7 +266,7 @@ export function buildAcceptedPlanTaskGraph(
           graphFail(`task ${taskId} blocked_by must be an array of canonical task ids`);
         }
         // Blocked_by closure (CV-S03-A-R2): a blocked_by entry MUST be a real
-        // accepted-plan dependency of the SAME task — .agents/contracts/framework/execution.md#/entities/stage-readiness only
+        // accepted-plan dependency of the SAME task — .agents/contracts/brain/automation/execution.md#/entities/stage-readiness only
         // records blocked_by on real dependency descendants. A declared but
         // non-dependency target (dependencies=[] with blocked_by=[X]) must
         // fail closed at construction.

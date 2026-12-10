@@ -2,7 +2,7 @@
  * @proofloop/runtime — closed TASK_RESULT_ACK generation + idempotent-replay
  * mapping (S03-B-T02).
  *
- * Read-side closed mapping per .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier / E2E-19 / FR-009 /
+ * Read-side closed mapping per .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier / E2E-19 / FR-009 /
  * STATIC-14: input = the durable `result` kind facts (S03-A-T01's closed
  * result_id + result_payload_digest, consumed through the existing
  * `MesSnapshotStore.read` output) + the current submitted payload; output =
@@ -46,14 +46,14 @@ import { isExecuteResult } from '../mes/validate';
 import type { MesFactEnvelope, MesGitBasis } from '../mes/types';
 import type { ValidatedWorkerTaskResult, TaskResultMode } from './task-result';
 
-/** The single ACK kind (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier YAML). */
+/** The single ACK kind (.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier YAML). */
 export const TASK_RESULT_ACK_KIND = 'TASK_RESULT_ACK' as const;
 
-/** Closed result dispositions (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier). */
+/** Closed result dispositions (.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier). */
 export const ACK_RESULT_DISPOSITIONS = ['ACCEPTED', 'REJECTED'] as const;
 export type AckResultDisposition = (typeof ACK_RESULT_DISPOSITIONS)[number];
 
-/** Closed continuation dispositions (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier). */
+/** Closed continuation dispositions (.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier). */
 export const ACK_CONTINUATION_DISPOSITIONS = ['CONTINUE', 'PAUSE'] as const;
 export type AckContinuationDisposition = (typeof ACK_CONTINUATION_DISPOSITIONS)[number];
 
@@ -211,7 +211,7 @@ export function buildTaskResultAck(input: TaskResultAckInput): TaskResultAck {
     );
   }
 
-  // 4) Closed decision combination (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier).
+  // 4) Closed decision combination (.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier).
   const disposition = input.decision.resultDisposition;
   const continuation = input.decision.continuationDisposition;
   if (
@@ -260,7 +260,7 @@ export function buildTaskResultAck(input: TaskResultAckInput): TaskResultAck {
   }
 
   // MES_MAINTENANCE ACKs are rebuilt from recovery Plan + Git refs/commits +
-  // frozen/forensic/audit evidence (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier) — never from the MES
+  // frozen/forensic/audit evidence (.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier) — never from the MES
   // durable result replay index, so the maintenance lane is exempt from the
   // NORMAL durable-result replay path (no second result store, no ack log).
   const indexEntry = mode === 'MES_MAINTENANCE' ? undefined : replayIndex.get(resultId);

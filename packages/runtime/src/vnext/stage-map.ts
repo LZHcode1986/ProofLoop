@@ -1,70 +1,83 @@
 /**
  * @proofloop/runtime — vNext Project Stage Map artifact parser & entry
- * resolver (S02-A-T01).
+ * resolver (S02-A-T01; 7-field form S62-A-T01).
  *
  * Parses the canonical project-level Rolling-Wave Map artifact
- * (`delivery/project-stage-map.md`, .agents/contracts/framework/planning.md#/entities/project-stage-map-contract) — a closed
- * Markdown table whose columns are Stage / depends_on / 目标（独立交付
- * outcome）/ entry criteria / Authority refs — into typed `StageMapEntry`
- * values, and resolves a Thin Plan's `project_stage_map_ref`
- * (`delivery/project-stage-map.md#<stage-id>`, .agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract) to the
+ * (`delivery/project-stage-map.md`, .agents/contracts/brain/automation/planning-owner.md#/entities/project-stage-map-contract) — a closed
+ * Markdown table whose columns are `stage_id / outcome / boundary rationale /
+ * depends_on / entry criteria / exit outcome / seam downstream` (tech-spec
+ * contracts §4.0 increment) — into typed `StageMapEntry` values, and resolves
+ * a Thin Plan's `project_stage_map_ref`
+ * (`delivery/project-stage-map.md#<stage-id>`, .agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract) to the
  * referenced entry.
  *
- * This is a PURE function seam (STATIC-21 / .agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract):
+ * This is a PURE function seam (STATIC-21 / .agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract):
  *   - it reads no MES facts, writes no store, touches no Git state and never
  *     reads any Authority text other than the Map markdown passed in;
  *   - a Thin Plan binds the Map entry through the ref + the same candidate
  *     Git basis; the entry is rebuilt here from the Map text itself;
  *   - the Map does NOT carry operational readiness (STATIC-22): a table with
  *     a readiness column (ready / blocked / executing / accepted) is
- *     rejected, and readiness is never part of a typed entry.
+ *     rejected, and readiness is never part of a typed entry;
+ *   - the Map is one planning input plus ONE closed table: a `### S<NN>`
+ *     free-format Stage section is rejected (tech-spec contracts §4.0).
  *
  * Every failure is a typed `StageMapResolutionError` carrying tech-spec
- * .agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules `PLAN_GAP` semantics: missing/empty artifact, invalid map
+ * .agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules `PLAN_GAP` semantics: missing/empty artifact, invalid map
  * ref, malformed table shape, duplicate stage ids, an operational-readiness
- * column, or an unknown entry id — never guessed or papered over.
+ * column, a free-format Stage section, or an unknown entry id — never guessed
+ * or papered over.
  */
 import { isCanonicalStageId } from './stage-id';
 import { isCanonicalAuthorityRef } from '../mes/binding';
 
-/** Single canonical active project-map path (STATIC-21 / .agents/contracts/framework/planning.md#/entities/project-stage-map-contract). */
+/** Single canonical active project-map path (STATIC-21 / .agents/contracts/brain/automation/planning-owner.md#/entities/project-stage-map-contract). */
 export const CANONICAL_PROJECT_STAGE_MAP_PATH = 'delivery/project-stage-map.md' as const;
 
-/** The closed set of typed fields a Map entry carries (PO-S02-A-01). */
+/** The closed set of typed fields a Map entry carries (PO-S62-A-01). */
 export type StageMapEntryField =
   | 'stage_id'
+  | 'outcome'
+  | 'boundary_rationale'
   | 'depends_on'
-  | 'goal'
   | 'entry_criteria'
-  | 'authority_refs';
+  | 'exit_outcome'
+  | 'seam_downstream';
 
-/** The closed field set of a typed Map entry (PO-S02-A-01). */
+/** The closed field set of a typed Map entry (PO-S62-A-01). */
 export const STAGE_MAP_ENTRY_FIELDS: readonly StageMapEntryField[] = [
   'stage_id',
+  'outcome',
+  'boundary_rationale',
   'depends_on',
-  'goal',
   'entry_criteria',
-  'authority_refs',
+  'exit_outcome',
+  'seam_downstream',
 ];
 
 /**
  * A single Map entry rebuilt from one Markdown table row. Field values are
- * the raw (trimmed) cell texts: `depends_on` / `goal` / `entry_criteria` /
- * `authority_refs` are predicate definitions or compressed ref cells, so the
- * seam keeps them opaque instead of inventing a grammar the Authority does
- * not define (.agents/contracts/framework/planning.md#/entities/project-stage-map-contract). Operational readiness is never a field.
+ * the raw (trimmed) cell texts: `outcome` / `boundary rationale` /
+ * `depends_on` / `entry criteria` / `exit outcome` / `seam downstream` are
+ * predicate definitions, outcomes or compressed ref cells, so the seam keeps
+ * them opaque instead of inventing a grammar the Authority does not define
+ * (.agents/contracts/brain/automation/planning-owner.md#/entities/project-stage-map-contract). Operational readiness is never a field.
  */
 export interface StageMapEntry {
   /** Canonical Stage ID (`^S\d+$`); unique within one Map. */
   readonly stage_id: string;
+  /** Raw `outcome` cell（独立交付 outcome）. */
+  readonly outcome: string;
+  /** Raw `boundary rationale` cell（切分依据）. */
+  readonly boundary_rationale: string;
   /** Raw `depends_on` cell. */
   readonly depends_on: string;
-  /** Raw goal cell（独立交付 outcome）. */
-  readonly goal: string;
   /** Raw `entry criteria` cell（准入谓词定义）. */
   readonly entry_criteria: string;
-  /** Raw `Authority refs` cell. */
-  readonly authority_refs: string;
+  /** Raw `exit outcome` cell（退出结果 / 验收锚点）. */
+  readonly exit_outcome: string;
+  /** Raw `seam downstream` cell（下游消费面）. */
+  readonly seam_downstream: string;
 }
 
 /**
@@ -82,6 +95,8 @@ export type StageMapResolutionErrorCode =
   | 'MAP_MALFORMED'
   /** Map carries an operational-readiness column (STATIC-22 violation). */
   | 'MAP_READINESS_CACHE'
+  /** Map carries a `### S<NN>` free-format Stage section (§4.0 violation). */
+  | 'MAP_FREE_FORM_SECTION'
   /** The same Stage ID appears more than once in the Map. */
   | 'MAP_DUPLICATE_ENTRY'
   /** The ref names a canonical stage id with no entry in the Map. */
@@ -110,15 +125,20 @@ export class StageMapResolutionError extends Error {
 
 /** Canonical map table headers in the exact §4.0 order (closed set). */
 const CANONICAL_HEADERS: readonly string[] = [
-  'Stage',
+  'stage_id',
+  'outcome',
+  'boundary rationale',
   'depends_on',
-  '目标（独立交付 outcome）',
   'entry criteria',
-  'Authority refs',
+  'exit outcome',
+  'seam downstream',
 ];
 
 /** Tokens marking an operational-readiness column (STATIC-22 vocab). */
 const READINESS_TOKEN_RE = /readiness|ready|blocked|executing|accepted/i;
+
+/** A `### S<NN>` (or any heading) free-format Stage section (§4.0 forbids it). */
+const FREE_FORM_STAGE_SECTION_RE = /^\s*#{1,6}\s*S\d+\b/;
 
 /** Split one Markdown table line into trimmed cells. */
 function splitRow(line: string): string[] {
@@ -136,16 +156,16 @@ function isSeparatorRow(cells: readonly string[]): boolean {
 }
 
 function expectHeaders(cells: readonly string[]): void {
+  // A readiness column is a STATIC-22 violation whatever the column count: the
+  // typed code names the actual defect instead of folding it into a shape error.
+  if (cells.some((cell) => READINESS_TOKEN_RE.test(cell) && !(CANONICAL_HEADERS as readonly string[]).includes(cell))) {
+    throw new StageMapResolutionError(
+      'MAP_READINESS_CACHE',
+      undefined,
+      'Map table must not cache operational readiness (STATIC-22)',
+    );
+  }
   if (cells.length !== CANONICAL_HEADERS.length) {
-    // A non-closed column count only passes when the extra column is an
-    // operational-readiness cache — which is itself a STATIC-22 violation.
-    if (cells.some((cell) => READINESS_TOKEN_RE.test(cell) && !(CANONICAL_HEADERS as readonly string[]).includes(cell))) {
-      throw new StageMapResolutionError(
-        'MAP_READINESS_CACHE',
-        undefined,
-        'Map table must not cache operational readiness (STATIC-22)',
-      );
-    }
     throw new StageMapResolutionError(
       'MAP_MALFORMED',
       undefined,
@@ -180,16 +200,24 @@ function expectDataRow(cells: readonly string[], lineIndex: number): void {
  *
  * @throws {StageMapResolutionError} with a closed code (PLAN_GAP semantics)
  *   for missing/empty artifacts, malformed tables, non-canonical stage ids,
- *   duplicate stage ids and readiness columns.
+ *   duplicate stage ids, readiness columns and free-format Stage sections.
  */
 export function parseStageMap(mapMarkdown: string): readonly StageMapEntry[] {
   if (typeof mapMarkdown !== 'string' || mapMarkdown.trim().length === 0) {
     throw new StageMapResolutionError('MAP_MISSING', undefined, 'Map artifact is missing or empty');
   }
 
-  const rows = mapMarkdown
-    .split(/\r?\n/)
-    .filter((line) => line.trim().startsWith('|'));
+  const lines = mapMarkdown.split(/\r?\n/);
+  const freeFormSection = lines.find((line) => FREE_FORM_STAGE_SECTION_RE.test(line));
+  if (freeFormSection !== undefined) {
+    throw new StageMapResolutionError(
+      'MAP_FREE_FORM_SECTION',
+      undefined,
+      `Map must not carry a free-format Stage section: ${JSON.stringify(freeFormSection.trim())} (tech-spec contracts §4.0)`,
+    );
+  }
+
+  const rows = lines.filter((line) => line.trim().startsWith('|'));
   if (rows.length === 0) {
     throw new StageMapResolutionError('MAP_MISSING', undefined, 'Map artifact contains no Markdown table');
   }
@@ -232,10 +260,12 @@ export function parseStageMap(mapMarkdown: string): readonly StageMapEntry[] {
     }
     seen.set(stageCell, {
       stage_id: stageCell,
-      depends_on: cells[1],
-      goal: cells[2],
-      entry_criteria: cells[3],
-      authority_refs: cells[4],
+      outcome: cells[1],
+      boundary_rationale: cells[2],
+      depends_on: cells[3],
+      entry_criteria: cells[4],
+      exit_outcome: cells[5],
+      seam_downstream: cells[6],
     });
   }
 
@@ -252,7 +282,7 @@ export function parseStageMap(mapMarkdown: string): readonly StageMapEntry[] {
  *
  * @throws {StageMapResolutionError} for invalid map refs, missing/empty
  *   artifacts, malformed tables, duplicate stage ids and unknown entries
- *   (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules `PLAN_GAP` semantics — no second operational state source).
+ *   (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules `PLAN_GAP` semantics — no second operational state source).
  */
 export function resolveStageMapEntry(mapMarkdown: string, ref: string): StageMapEntry {
   if (typeof ref !== 'string' || !isCanonicalAuthorityRef(ref)) {

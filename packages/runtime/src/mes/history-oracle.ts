@@ -93,13 +93,13 @@ export interface MesInvalidHistoryClassification {
    * These facts are PROVABLY not the current generation, so they are excluded
    * from ambiguity detection (duplicate-cohort membership) while remaining
    * non-authorizing for every closure surface (contracts §2.2.2 / §2.1.4 /
-   * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession).
+   * .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession).
    */
   readonly supersededFactIds: readonly string[];
   /**
    * True iff at least one fact is `relation-invalid` — a real misbound /
    * forged / unprovable relation. Legitimate Work/generation succession alone
-   * is NOT invalid history (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle).
+   * is NOT invalid history (.agents/contracts/brain/automation/runtime.md#/entities/mes-invalid-history-oracle).
    */
   readonly hasInvalidHistory: boolean;
 }
@@ -117,7 +117,7 @@ interface MesSupersededGenerationBinding {
  * predicate: a fact bound to a NON-CURRENT accepted generation of its OWN
  * (stage, delivery cycle) is superseded — it stays readable / auditable but is
  * permanently non-authorizing (contracts §2.2.2 / §2.1.4 /
- * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession). It must never
+ * .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession). It must never
  * support Task/Slice completion, Integration, STAGE_ACCEPTED, terminal support
  * closure, duplicate-cohort membership or continuation.
  *
@@ -225,7 +225,7 @@ interface MesSupersededWorkAttemptBinding {
 }
 
 /**
- * (Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness, STATIC-36) The SINGLE canonical superseded-
+ * (Change C / .agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness, STATIC-36) The SINGLE canonical superseded-
  * Work-attempt predicate: a fact bound to a NON-CURRENT Work attempt of its own
  * Work lineage (same execute/review lineage key) is superseded — readable /
  * auditable but permanently non-authorizing. The current attempt is the unique
@@ -352,7 +352,7 @@ function classifyOne(
     return { fact_id: fact.fact_id, fact_kind: fact.fact_kind, ...ownSupportError };
   }
   // Non-current (superseded) accepted generation → legitimate succession
-  // provenance: non-authorizing, but NOT relation-invalid (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle).
+  // provenance: non-authorizing, but NOT relation-invalid (.agents/contracts/brain/automation/runtime.md#/entities/mes-invalid-history-oracle).
   const superseded = resolveSupersededGenerationBinding(facts, fact);
   if (superseded !== undefined) {
     return {
@@ -363,7 +363,7 @@ function classifyOne(
     };
   }
   // (Change C) Non-current (superseded) Work attempt → legitimate succession
-  // provenance: non-authorizing, but NOT relation-invalid (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle /
+  // provenance: non-authorizing, but NOT relation-invalid (.agents/contracts/brain/automation/runtime.md#/entities/mes-invalid-history-oracle /
   // §2.1.6).
   const supersededAttempt = resolveSupersededWorkAttemptBinding(facts, fact);
   if (supersededAttempt !== undefined) {
@@ -492,7 +492,7 @@ export function classifyInvalidHistory(facts: readonly MesFactEnvelope[]): MesIn
   //                           because the read-only authorization projections
   //                           (status / terminal) exclude exactly this cohort;
   //                           classification-wise the two subsets stay
-  //                           distinct (.agents/contracts/framework/runtime.md#/entities/mes-invalid-history-oracle).
+  //                           distinct (.agents/contracts/brain/automation/runtime.md#/entities/mes-invalid-history-oracle).
   // STATIC-36 phase filtering excludes exactly the PROVABLY-superseded class
   // (superseded facts never drive current phase), while plain misbound (typo)
   // facts keep the stage in-flight.
@@ -508,4 +508,44 @@ export function classifyInvalidHistory(facts: readonly MesFactEnvelope[]): MesIn
     supersededFactIds,
     hasInvalidHistory: misboundFactIds.length > 0,
   };
+}
+
+/**
+ * (S95-C-T01 / PO-S95-C-01) The ONE marker of a REAL three-way integration
+ * conflict: the existing failure Finding carries the typed Integration code in
+ * its own evidence list (the only producer, `failureFinding` above). A Finding
+ * without it — a cleanup anomaly, a CV finding, a forged claim — never closes an
+ * attempt's eligibility.
+ */
+export function isIntegrationConflictFinding(fact: MesFactEnvelope): boolean {
+  return fact.fact_kind === 'finding' && (fact.finding_evidence_refs ?? []).some((entry) => entry === 'INTEGRATION.CONFLICT');
+}
+
+/**
+ * (S95-C-T01 / PO-S95-C-01) The Work attempts whose candidate has LOST its
+ * queue and normal-write eligibility because the Brain ACCEPTED the exact
+ * conflict Finding of that same attempt.
+ *
+ * The closure is read from durable facts only and covers the window in which
+ * the OLD attempt is still the lineage tip — i.e. before any successor Work
+ * exists. Once a successor Work is durable the ordinary lineage currentness
+ * (`work-attempt-currentness`) already excludes the old candidate, so this
+ * predicate deliberately says nothing about it: it adds no second currentness
+ * resolver, no state and no durable field.
+ */
+export function conflictClosedWorkIds(facts: readonly MesFactEnvelope[]): ReadonlySet<string> {
+  const acceptedFindings = new Set<string>();
+  for (const fact of facts) {
+    if (fact.fact_kind !== 'finding_disposition') continue;
+    if (fact.finding_disposition !== 'ACCEPTED') continue;
+    if (typeof fact.finding_ref === 'string' && fact.finding_ref.length > 0) acceptedFindings.add(fact.finding_ref);
+  }
+  const closed = new Set<string>();
+  for (const fact of facts) {
+    if (!isIntegrationConflictFinding(fact)) continue;
+    if (typeof fact.work_id !== 'string' || fact.work_id.length === 0) continue;
+    if (!acceptedFindings.has(fact.fact_id)) continue;
+    closed.add(fact.work_id);
+  }
+  return closed;
 }

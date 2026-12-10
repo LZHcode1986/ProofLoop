@@ -12,7 +12,7 @@
  *     a validation failure never replaces the last valid snapshot; one write
  *     never carries two facts for the same fact_id (S02-C-T02): identical
  *     payload replays collapse idempotently, while a DIFFERENT payload under
- *     a duplicate fact_id in the same submission fails closed (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules
+ *     a duplicate fact_id in the same submission fails closed (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules
  *     RESULT_INVALID) before any file is touched;
  *   - write also enforces the S02 planning durable-fact relational binding
  *     and replay integrity (S02-SR-F001): a submitted `plan_acceptance`
@@ -26,11 +26,13 @@
  *     planning facts are preserved (immutable once persisted) — S01
  *     seed-owned facts keep their bootstrap-repair rewrite semantics;
  *   - write also enforces the S04-B terminal / Review→Finding relational
- *     write-throughs (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / §5.1, acceptance E2E-06 /
+ *     write-throughs (.agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary / §5.1, acceptance E2E-06 /
  *     STATIC-29): a submitted `project_ready` closes only when its closed
- *     planned Stage-ID set EXACTLY equals the durable accepted-stage
- *     support set in the SAME persisted result set (submitted ∪ retained,
- *     machine-closed predicate; per-fact git_basis values never compared —
+ *     planned Stage-ID set covered by the durable accepted-stage support
+ *     relation of the SAME cycle in the SAME persisted result set (submitted ∪
+ *     retained, machine-closed predicate: every planned Stage supported, no
+ *     duplicate same-cycle support — an extra same-cycle support is NOT a
+ *     failure, S49-B-T01 / PO-S49-B-02; per-fact git_basis values never compared —
  *     each support fact keeps its own verified basis); a persisted
  *     `project_ready` is immutable like the planning facts (identical
  *     replay byte-stable, conflicting payload no-write); unresubmitted
@@ -65,7 +67,7 @@
  *     unreadable / corrupt / path-invalid current snapshot is no-write: the
  *     durable retained facts are invisible to the retention merge when the
  *     read fails, so a rewrite would treat the unreadable store as EMPTY and
- *     silently drop them (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID). A submitted disaster
+ *     silently drop them (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID). A submitted disaster
  *     recovery baseline (whose source check is raw-content based) is the only
  *     lawful seam that rewrites an unrecoverable snapshot.
  *
@@ -89,6 +91,8 @@ import { MES_SCHEMA_VERSION } from './types';
 import { validateMesFactEnvelope, SchemaValidationError } from './validate';
 import { verifyPlanAcceptanceSupport, verifyAcceptedStageReviewResultSupport, validateTaskFactGraphBinding, taskFactScopeConsistencyError, verifyPlanAcceptanceSuccessionGraphError, resolvePlanAcceptanceGenerationTips, isCycleBearingPlanAcceptanceGeneration, verifyWorkLineageGraphError } from './binding';
 import { isDurableAcceptedStageSupport, verifyProjectReadySupportError, resolveFindingDispositionRefError, verifyProjectReadySuccessionGraphError } from './terminal';
+import { createSupportClosureScope } from './cycle';
+import { readGitWorktreePresence } from '../git-integration';
 import type { MesFactEnvelope, MesGitBasis } from './types';
 
 export type { MesFactEnvelope };
@@ -209,7 +213,7 @@ function recoveryBaselineSourceError(
       // one finding; every acceptance resolves to exactly one PVR; every
       // accepted-stage result resolves to exactly one support fact). An audit
       // reporting duplicate or ambiguous relation evidence cannot prove
-      // baseline readiness and produces no-write (.agents/contracts/framework/runtime.md#/entities/append-only-no-backfill /
+      // baseline readiness and produces no-write (.agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill /
       // acceptance E2E-24).
       const markerError = recoveryAuditRelationMarkerError(audit);
       if (markerError !== undefined) return markerError;
@@ -279,7 +283,7 @@ function recoveryAuditRelationMarkerError(audit: Record<string, unknown>): strin
  * byte equality, misbound relation evidence and routing safety as explicit
  * checks. It must NOT be required to masquerade as the historical S05 field
  * layout (status/preimage_recovery/audit_mode/damage_conclusion markers);
- * every fail-closed criterion stays enforced (.agents/contracts/framework/runtime.md#/entities/append-only-no-backfill / acceptance
+ * every fail-closed criterion stays enforced (.agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill / acceptance
  * E2E-24/E2E-25/E2E-26, ADR-021/022).
  */
 function recoveryBaselineCurrentIncidentError(
@@ -471,7 +475,7 @@ function recoveryCurrentIncidentAuditError(
   // misbound_facts[].fact_id must be EXACTLY the same set — an id absent
   // from either side, an extra id on either side, or a different count is
   // incomplete/non-identical relation evidence and fails closed no-write
-  // (.agents/contracts/framework/runtime.md#/entities/append-only-no-backfill / E2E-24; a strict subset is never a complete audit).
+  // (.agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill / E2E-24; a strict subset is never a complete audit).
   for (const id of incidentIds) {
     if (!seen.has(id)) {
       return `recovery_baseline incident misbound fact ${JSON.stringify(id)} is absent from audit misbound_fact_ids (incomplete relation evidence; strict subset is never a complete audit, no-write)`;
@@ -530,7 +534,7 @@ function recoveryCurrentIncidentAuditError(
   }
   // (S06-R-F-T01 canonical-PVR-verdict) The resolved canonical PVR must carry
   // plan_binding.verdict EXACTLY PLAN_READY: only a PLAN_READY verification can
-  // underpin the accepted-Plan relation (.agents/contracts/framework/runtime.md#/entities/append-only-no-backfill / acceptance E2E-24
+  // underpin the accepted-Plan relation (.agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill / acceptance E2E-24
   // / STATIC-13). A matching fact_kind/result_ref/binding with verdict FINDINGS,
   // BLOCKED, or any non-PLAN_READY value (or a missing verdict) fails closed
   // no-write — the canonical durable support must never be inferred from a
@@ -560,7 +564,7 @@ function recoveryCurrentIncidentAuditError(
  * exactly one canonical durable recovery_baseline fact, whose forensic_ref
  * identity and source_snapshot_sha256/source_fact_count are the binding
  * basis. Missing / ambiguous / disagreeing / duplicate evidence fails
- * closed no-write (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity / .agents/contracts/framework/runtime.md#/entities/append-only-no-backfill / E2E-24/25, ADR-021/022).
+ * closed no-write (.agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity / .agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill / E2E-24/25, ADR-021/022).
  */
 function sourceIncidentIdentityBindingError(
   root: string,
@@ -663,7 +667,7 @@ function sourceIncidentIdentityBindingError(
  * `recovery_baseline` writes: the fact's `git_basis` must EQUAL the current
  * observed Git basis (HEAD / branch / worktree) of the trust root at write
  * time — the baseline records the recovery code/authority basis it is written
- * against (.agents/contracts/framework/runtime.md#/entities/append-only-no-backfill). Non-git root, unborn HEAD or git unavailability
+ * against (.agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill). Non-git root, unborn HEAD or git unavailability
  * fail closed; any mismatch produces no-write. The observed worktree is the
  * root-relative path of the store root inside the git work tree (`.` when the
  * store root IS the work-tree root).
@@ -814,6 +818,16 @@ function probeSnapshotAbsence(
   return { absent: false, reason: 'snapshot path exists during absence probe' };
 }
 
+/**
+ * (S49-SR11 F01) The RAW pre-write image of the current snapshot: `present` is a
+ * PROOF (probe-verified absence is the only way it is false), `content` are the
+ * verbatim bytes that must become `previous`.
+ */
+export interface MesSnapshotPreImage {
+  readonly present: boolean;
+  readonly content?: string;
+}
+
 /** Canonical JSON container written to disk. */
 interface MesSnapshotContainer {
   readonly schema_version: number;
@@ -920,7 +934,7 @@ export class MesSnapshotStore {
       }
     });
 
-    // 1b) Set-level fact identity invariant (S02-C-T02 / .agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules
+    // 1b) Set-level fact identity invariant (S02-C-T02 / .agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules
     //     RESULT_INVALID), submission-scoped: ONE write must never carry two
     //     facts for the same fact_id. An IDENTICAL payload (same
     //     fact/binding/payload replay) collapses to one entry — replay
@@ -995,7 +1009,7 @@ export class MesSnapshotStore {
     // (SPV-S05-REC-001 F3) Conflicting same-incident recovery epochs fail
     // closed no-write: the immutable forensic incident artifact (forensic_ref)
     // backs exactly ONE recovery epoch (one recovery_baseline fact_id per
-    // incident; .agents/contracts/framework/runtime.md#/entities/append-only-no-backfill). Two recovery_baseline facts referencing the
+    // incident; .agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill). Two recovery_baseline facts referencing the
     // same forensic incident with different fact_ids — in one submission or a
     // second epoch against a durable baseline — are a conflicting duplicate
     // (acceptance E2E-24: duplicate/conflicting epoch → no-write). Identical
@@ -1038,7 +1052,7 @@ export class MesSnapshotStore {
       const previous = existingById.get(fact.fact_id);
       if (previous !== undefined && canonicalStringify(previous) === canonicalStringify(fact)) continue;
       // (SPV-S05-REC-001 F2) The baseline git_basis must EQUAL the CURRENT
-      // observed HEAD/branch/worktree at write time (.agents/contracts/framework/runtime.md#/entities/append-only-no-backfill) — a
+      // observed HEAD/branch/worktree at write time (.agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill) — a
       // stale or invented basis fails closed no-write before any file op.
       const basisError = recoveryBaselineGitBasisError(this.canonicalRoot, fact.git_basis!);
       if (basisError !== undefined) {
@@ -1108,7 +1122,7 @@ export class MesSnapshotStore {
       }
     }
 
-    // 1e) Cross-submission planning-payload conflict (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules
+    // 1e) Cross-submission planning-payload conflict (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules
     //     RESULT_INVALID): if the current valid snapshot already holds a
     //     planning_verification_result / plan_acceptance fact_id, a later
     //     write with the SAME fact_id but a DIFFERENT canonical payload fails
@@ -1120,7 +1134,7 @@ export class MesSnapshotStore {
       fact.fact_kind === 'planning_verification_result' ||
       fact.fact_kind === 'plan_acceptance';
     // (S04-B-T01) A persisted `project_ready` terminal fact is immutable the
-    // same way (.agents/contracts/framework/execution.md#/entities/stage-readiness / acceptance E2E-06 / §7): identical replay
+    // same way (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / acceptance E2E-06 / §7): identical replay
     // collapses byte-stable, a DIFFERENT canonical payload under the same
     // fact_id across submissions fails closed no-write — mirror of the
     // planning-fact retention rule.
@@ -1197,7 +1211,7 @@ for (const fact of evidenceViews) indexVerification(fact);
     // retained canonical-equivalent legacy facts keep rehydrating
     // byte-equivalently). A NEW fact_id or a CHANGED payload in the fully legacy
     // shape is a current NORMAL planning fact lacking scope/cycle and fails
-    // closed no-write (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID) — the schema pair rule alone
+    // closed no-write (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID) — the schema pair rule alone
     // cannot see this because the legacy shape must stay legal for retained
     // rehydration, so the store closes the new-vs-retained distinction against
     // the CURRENT valid snapshot.
@@ -1225,7 +1239,7 @@ for (const fact of evidenceViews) indexVerification(fact);
     // backfill / rewrite / re-emit; oracle: retained pre-update anchors may
     // omit only the predecessor field). A NEW fact_id or CHANGED payload in
     // that shape is a half-new NORMAL terminal and fails closed no-write
-    // (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID) — new NORMAL cycle-bearing terminals must
+    // (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID) — new NORMAL cycle-bearing terminals must
     // carry supersedes_project_ready_ref (null = new chain root, else the
     // exact preceding chain-tip fact_id).
     for (const fact of deduped) {
@@ -1354,7 +1368,7 @@ for (const fact of evidenceViews) indexVerification(fact);
     for (const fact of existingFacts) {
       // (S06-R-F-T01 bounded recovery) A controlled recovery_baseline write
       // preserves the ENTIRE pre-baseline observed source as history-only
-      // retained facts: .agents/contracts/framework/runtime.md#/entities/append-only-no-backfill requires existing retained facts
+      // retained facts: .agents/contracts/brain/automation/runtime.md#/entities/append-only-no-backfill requires existing retained facts
       // to remain unreconstructed/unupgraded until fresh rehydrate +
       // relational audit proves current use, and the incident's read-only
       // audit asserts 'misbound facts retained in source'. The NORMAL
@@ -1384,7 +1398,7 @@ for (const fact of evidenceViews) indexVerification(fact);
     //         bootstrap-repair rewrite semantics, CV-S01-B-09) must carry exactly
     //         that unique current cycle — missing (缺失) / cross-cycle (跨 cycle)
     //         / ambiguous → no-write, keeping the last valid snapshot
-    //         byte-identical (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID);
+    //         byte-identical (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID);
     //       - a NEW/CHANGED cycle-bearing durable accepted-stage support closes
     //         its full NORMAL stage relation (PO-S05-B-05 / review-result-contract
     //         / E2E-23 / STATIC-30): stage.plan_binding.verification_result_ref
@@ -1427,14 +1441,117 @@ for (const fact of evidenceViews) indexVerification(fact);
       closureSupplement.push(fact);
     }
     const closureFacts: readonly MesFactEnvelope[] = closureSupplement.length > 0 ? [...merged, ...closureSupplement] : merged;
+    // (S51-B-T04 / R2) The DURABLE-side support-closure scope of ONE write view.
+    // `durableFactIds` is the store's OWN durable read (`existingFacts`) — the
+    // mechanical identity that separates a retained durable terminal (eligible for
+    // the rotation entity's support exemption) from an Evidence carrier view or a
+    // fact materializing in THIS write (never eligible). One scope per VIEW carries
+    // the ONE canonical classification to every terminal of the loop, so the store
+    // pays one classification per distinct view instead of one per terminal; when
+    // the carriers add nothing, `closureFacts` IS `merged` and both loops share the
+    // same scope (and the same proof).
+    const storeDurableFactIds = new Set(existingFacts.map((fact) => fact.fact_id));
+    const storeMaterializedIds = new Set<string>();
+    for (const fact of merged) {
+      const previous = existingById.get(fact.fact_id);
+      if (previous === undefined || canonicalStringify(previous) !== canonicalStringify(fact)) {
+        storeMaterializedIds.add(fact.fact_id);
+      }
+    }
+    const mergedSupportScope = createSupportClosureScope({
+      durableFactIds: storeDurableFactIds,
+      materializedIds: storeMaterializedIds,
+    });
+    const closureSupportScope =
+      closureSupplement.length > 0
+        ? createSupportClosureScope({ durableFactIds: storeDurableFactIds, materializedIds: storeMaterializedIds })
+        : mergedSupportScope;
     const closedTerminalCycles = new Set<string>();
+    // (S59-A-T02 / PO-S59-A-02 / contracts §2.6.2 criterion 1) The LEGAL terminal
+    // count per closed cycle: the supplement requires the cycle to be closed by
+    // EXACTLY ONE legal matching terminal — a second cycle-bearing terminal (even
+    // a byte-different one with the same planned set) keeps the cycle multi-owned
+    // and therefore refuses the supplement.
+    const legalTerminalCountByCycle = new Map<string, number>();
     for (const fact of [...existingFacts, ...closureSupplement]) {
       if (fact.fact_kind !== 'project_ready') continue;
       const cycle = fact.delivery_cycle_id;
       if (cycle === undefined || cycle.length === 0) continue; // legacy terminal — no NORMAL cycle to close
-      if (verifyProjectReadySupportError(fact, closureFacts) !== undefined) continue; // broken terminal — never history-only
+      if (verifyProjectReadySupportError(fact, closureFacts, closureSupportScope) !== undefined) continue; // broken terminal — never history-only
       closedTerminalCycles.add(cycle);
+      legalTerminalCountByCycle.set(cycle, (legalTerminalCountByCycle.get(cycle) ?? 0) + 1);
     }
+    // (S59-A-T02 / PO-S59-A-02 / contracts §2.6.2 criterion 2) The RETAINED
+    // accepted generation of each closed cycle: the supplement fact must carry a
+    // `plan_binding` byte-identical to it (the generation is never re-derived,
+    // re-minted or changed by the recovery), so an ambiguity (two distinct
+    // retained accepted bindings for one cycle) refuses the supplement.
+    const retainedAcceptedBindingsByCycle = new Map<string, { readonly binding: NonNullable<MesFactEnvelope['plan_binding']>; readonly distinct: Set<string> }>();
+    for (const fact of existingFacts) {
+      if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') continue;
+      const cycle = fact.plan_binding?.delivery_cycle_id;
+      if (typeof cycle !== 'string' || cycle.length === 0) continue;
+      const binding = fact.plan_binding;
+      if (binding === undefined || binding.binding_stage !== 'accepted') continue;
+      const entry = retainedAcceptedBindingsByCycle.get(cycle) ?? { binding, distinct: new Set<string>() };
+      entry.distinct.add(canonicalStringify(binding as unknown as Record<string, unknown>));
+      retainedAcceptedBindingsByCycle.set(cycle, entry);
+    }
+    /**
+     * (S59-A-T02 / PO-S59-A-02) THE bounded closed-cycle cleanup supplement
+     * admission. A delivery cycle that was closed while one of its lanes still
+     * carried a pending execution cleanup can NEVER gain a durable cleanup
+     * through the ordinary route (no open cycle ⇒ the ordinary resolution
+     * refuses). This predicate is the ONE narrow channel that lets exactly that
+     * replacement fact land, and it is deliberately conjunctive: every one of
+     * the five criteria must hold, and ANY other cycle-bearing execute fact
+     * (candidate / integration / work / task / result / finding) or any ordinary
+     * open-cycle write keeps the original orphan fail-closed.
+     *
+     * @returns `undefined` when the fact IS the legal supplement, else a short
+     *   reason (used only to keep diagnostics readable — the caller emits the
+     *   UNCHANGED orphan refusal message either way).
+     */
+    const closedCycleCleanupSupplementRefusal = (fact: MesFactEnvelope): string | undefined => {
+      if (fact.fact_kind !== 'git' || fact.git_subkind !== 'cleanup') return 'not a cleanup Git fact';
+      if (fact.scope?.task_id !== undefined) return 'task-scoped';
+      const cycle = fact.plan_binding?.delivery_cycle_id;
+      if (typeof cycle !== 'string' || cycle.length === 0) return 'no delivery cycle';
+      if (!closedTerminalCycles.has(cycle)) return 'the cycle is not closed by a legal retained terminal';
+      if ((legalTerminalCountByCycle.get(cycle) ?? 0) !== 1) return 'the cycle is not closed by exactly one legal terminal';
+      const retained = retainedAcceptedBindingsByCycle.get(cycle);
+      if (retained === undefined) return 'the cycle carries no retained accepted generation';
+      if (retained.distinct.size !== 1) return 'the cycle carries ambiguous retained accepted generations';
+      if (canonicalStringify(retained.binding as unknown as Record<string, unknown>) !== canonicalStringify(fact.plan_binding as unknown as Record<string, unknown>)) {
+        return 'the plan_binding is not the retained accepted generation (the recovery never re-mints a generation)';
+      }
+      for (const candidate of deduped) {
+        if (candidate.fact_kind !== 'planning_verification_result' && candidate.fact_kind !== 'plan_acceptance') continue;
+        if (candidate.plan_binding?.delivery_cycle_id !== cycle) continue;
+        const retainedCarrier = existingById.get(candidate.fact_id);
+        if (retainedCarrier !== undefined && canonicalStringify(retainedCarrier) === canonicalStringify(candidate)) continue; // retained history-only carrier
+        return 'the write also adds/changes a planning carrier of the closed cycle (the recovery never reopens it)';
+      }
+      const lane = { workId: fact.work_id, stageId: fact.scope?.stage_id, sliceId: fact.scope?.slice_id };
+      const integrations = merged.filter(
+        (candidate) =>
+          candidate.fact_kind === 'git' &&
+          candidate.git_subkind === 'integration' &&
+          candidate.work_id === lane.workId &&
+          candidate.scope?.stage_id === lane.stageId &&
+          candidate.scope?.slice_id === lane.sliceId &&
+          candidate.scope?.task_id === undefined,
+      );
+      if (integrations.length !== 1) return 'the lane does not carry exactly one integration fact';
+      if (integrations[0].commit_sha !== fact.commit_sha) return 'the cleanup does not carry the lane integrated commit';
+      // (contracts §2.6.2 criterion 5) The physical half of "cleanup precedes
+      // the terminal": the lane worktree must be provably GONE. The single
+      // owner of that read is reused (never a private path probe), and an
+      // undeterminable state is NOT absence.
+      const presence = readGitWorktreePresence(this.canonicalRoot, fact.git_basis?.worktree ?? '');
+      if (presence.state !== 'absent') return `the lane worktree is not provably absent (${presence.state})`;
+      return undefined;
+    };
     // (CV-S06-D-recovery-cv-1 / PO-S06-D-01) A cycle ALREADY CLOSED by a legal
     // matching cycle-bearing PROJECT_READY terminal in the RETAINED snapshot is
     // history-only for its planning facts too: a NEW/CHANGED NORMAL PVR/PA
@@ -1481,7 +1598,7 @@ for (const fact of evidenceViews) {
     //     DISTINCT PVR facts for the same (stage, cycle, candidate plan ref,
     //     digest) are LEGAL (fresh re-verification on a new Authority/Git
     //     basis), so no same-identity PVR uniqueness closure exists (contracts
-    //     §2.2.2 / .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession). Two
+    //     §2.2.2 / .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession). Two
     //     PVR facts sharing ONE durable `result_ref` stay ambiguous and fail
     //     closed in the exact-resolution closure below (§2.1.3).
     //   - a cycle-bearing `plan_acceptance` is one accepted Plan generation;
@@ -1499,7 +1616,7 @@ for (const fact of evidenceViews) {
     // (work/task/result/git/finding/finding_disposition carrying
     // delivery_cycle_id) requires a UNIQUE current candidate/accepted planning
     // binding (PVR/PA anchor) carrying exactly that cycle in the resulting set;
-    // without it the write fails closed no-write (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID)
+    // without it the write fails closed no-write (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID)
     // because the cycle identity would be orphaned, not NORMAL. Terminal-layer
     // cycle-bearing accepted-stage supports keep the S05-D legacy coexistence
     // semantics (CV S05-D-cv-1 / E2E-23: historical and current terminals with
@@ -1525,10 +1642,18 @@ for (const fact of evidenceViews) {
         // (CV-S05-B-01) No PVR/PA anchor: a cycle-bearing execute-owned NORMAL
         // plan-bound fact is an orphaned cycle identity — no-write.
         if (isExecuteOwnedPlanFact(fact) && fact.plan_binding.delivery_cycle_id !== undefined) {
-          storeFail(
-            'invalid-fact',
-            `cannot persist MES snapshot: cycle-bearing execute plan-bound fact ${JSON.stringify(fact.fact_id)} delivery_cycle_id ${JSON.stringify(fact.plan_binding.delivery_cycle_id)} has no unique current candidate/accepted planning binding (PVR/PA anchor) in the resulting set（契约 §7 RESULT_INVALID：孤儿 cycle identity，no-write）`,
-          );
+          // (S59-A-T02 / PO-S59-A-02 / contracts §2.6.2) The ONE bounded
+          // exception: the closed-cycle cleanup SUPPLEMENT. It is admitted only
+          // when the conjunctive predicate above proves all five criteria; every
+          // other cycle-bearing execute fact keeps the UNCHANGED orphan refusal
+          // byte for byte (no relaxation of the open-cycle admission, no
+          // generation re-minting, no reopened cycle).
+          if (closedCycleCleanupSupplementRefusal(fact) !== undefined) {
+            storeFail(
+              'invalid-fact',
+              `cannot persist MES snapshot: cycle-bearing execute plan-bound fact ${JSON.stringify(fact.fact_id)} delivery_cycle_id ${JSON.stringify(fact.plan_binding.delivery_cycle_id)} has no unique current candidate/accepted planning binding (PVR/PA anchor) in the resulting set（契约 §7 RESULT_INVALID：孤儿 cycle identity，no-write）`,
+            );
+          }
         }
         // (CV-S05-B-01-STAGE / recheck-1 + recheck-2 guard) A NEW/CHANGED
         // cycle-bearing accepted stage with NO PVR/PA anchor can only be
@@ -1598,7 +1723,7 @@ for (const fact of evidenceViews) {
           // facts resolving to the SAME result_ref are ambiguous verification
           // anchors — the accepted stage could not exact-resolve to exactly one
           // durable PLAN_READY verification, so the write fails closed no-write
-          // (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID / E2E-23 / STATIC-30). Verdict-agnostic:
+          // (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules RESULT_INVALID / E2E-23 / STATIC-30). Verdict-agnostic:
           // a FINDINGS/BLOCKED PVR shadowing a PLAN_READY PVR (or vice versa)
           // under one result_ref is still a duplicate planning binding and must
           // fail closed; byte-identical replay of the SAME fact_id stays legal.
@@ -1678,15 +1803,17 @@ for (const fact of evidenceViews) {
 
 
     // 1h) (S04-B-T01) `project_ready` terminal write-through relational
-    //     closure (.agents/contracts/framework/execution.md#/entities/stage-readiness / acceptance E2E-06 / §7): the closed
-    //     planned Stage-ID set must EXACTLY equal the durable accepted-stage
-    //     support set in the SAME persisted result set (submitted ∪ retained
-    //     facts) — missing / duplicate / unsorted / extra / mismatch fail
-    //     closed no-write (RESULT_INVALID / RESULT_BINDING_MISMATCH). MES
+    //     closure (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / acceptance E2E-06 / §7): the closed
+    //     planned Stage-ID set must be COVERED by the durable accepted-stage
+    //     support relation of the SAME cycle in the SAME persisted result set
+    //     (submitted ∪ retained facts) — missing / duplicate / unsorted /
+    //     malformed fail closed no-write; an EXTRA same-cycle support is NOT a
+    //     failure (superset obligation, S49-B-T01 / PO-S49-B-02)
+    //     (RESULT_INVALID / RESULT_BINDING_MISMATCH). MES
     //     never reads the Project Stage Map: the planned set is expressed
     //     through the fact payload by Brain. Per-fact git_basis values are
     //     never compared (each support fact keeps its own verified basis;
-    //     the relation binds by planned-set equality only).
+    //     the relation binds by the planned-set support obligation only).
     // (CV-S04-B-cv-2) The exact closure must hold for the WHOLE persisted
     // result set on EVERY write — retained facts included. Iterating only
     // the submitted set let a later support-only write drift a retained
@@ -1717,7 +1844,11 @@ for (const fact of evidenceViews) {
       if (fact.fact_kind !== 'project_ready') continue;
       const previous = existingById.get(fact.fact_id);
       const isNewOrChanged = previous === undefined || canonicalStringify(previous) !== canonicalStringify(fact);
-      const closureError = verifyProjectReadySupportError(fact, isNewOrChanged ? merged : closureFacts);
+      const closureError = verifyProjectReadySupportError(
+        fact,
+        isNewOrChanged ? merged : closureFacts,
+        isNewOrChanged ? mergedSupportScope : closureSupportScope,
+      );
       if (closureError !== undefined) {
         storeFail(
           'invalid-fact',
@@ -1770,7 +1901,7 @@ for (const fact of evidenceViews) {
         `cannot persist MES snapshot: ${planAcceptanceSuccessionError}（契约 §7 RESULT_INVALID：planning acceptance succession graph fails closed，no-write）`,
       );
     }
-    // 1h-4) (Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness, STATIC-36) Work-attempt lineage
+    // 1h-4) (Change C / .agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness, STATIC-36) Work-attempt lineage
     //       succession graph atomic validation over the WHOLE resulting set
     //       (submitted ∪ retained): every Work lineage (Execute = Stage + Slice
     //       + delivery cycle + accepted generation; Review = Stage-only Review
@@ -1825,10 +1956,19 @@ for (const fact of evidenceViews) {
     // 3) Pre-write current raw bytes (VERBATIM — never a re-serialization) for
     //    the previous-version rotation. A missing current (first write into an
     //    empty store) has NO pre-image and is never fabricated; a byte-identical
-    //    current is a no-op / idempotent replay and does not rotate. An
-    //    unreadable current cannot yield a trustworthy pre-image and is skipped
-    //    (an ordinary write over an unreadable current already failed closed
-    //    above; only the exact-source recovery baseline reaches this point).
+    //    current is a no-op / idempotent replay and does not rotate.
+    //
+    //    (S49-SR11 F03 — CORRECTED COMMENT, behaviour unchanged) An earlier revision
+    //    of this comment claimed that only "first write into an empty store" can
+    //    reach this catch. That claim is WRONG: this method reads the snapshot more
+    //    than once, so a SECOND read failing here (EIO/EACCES after the first read
+    //    succeeded) is folded into `undefined` and is indistinguishable from a
+    //    first-time empty store — the write then replaces `current` without a
+    //    `previous`. This is a KNOWN PRE-EXISTING GAP (it predates Stage S49); it is
+    //    NOT fixed in this Stage (out of its obligation surface), and it is
+    //    REGISTERED for a follow-up: the same fix as the retirement path (S49-SR10
+    //    F01 / S49-SR11 F01) — capture the proven pre-image from the fail-closed read
+    //    above and make `write` verify it instead of re-deriving "is it there now".
     let preWriteCurrent: string | undefined;
     try {
       preWriteCurrent = readRootBoundFile(this.canonicalRoot, MES_SNAPSHOT_REL).content;
@@ -1853,7 +1993,7 @@ for (const fact of evidenceViews) {
   /**
    * (S32-E-T01 / P6) Persist the EXACT reduced fact set of an authorized
    * stage retirement — the ONLY shrink path of the durable snapshot
-   * (.agents/contracts/framework/runtime.md#/entities/mes-stage-retirement-boundary;
+   * (.agents/contracts/brain/automation/rotation.md#/entities/mes-working-set-exit;
    * contracts §2.6: the historical working set only ever shrinks with a real,
    * separately authorized retirement). Unlike `write` there is NO retention
    * merge: the caller is the bounded retirement seam and the submitted set IS
@@ -1868,8 +2008,20 @@ for (const fact of evidenceViews) {
    * retirement seam (typed partial-success), never rolled back and never
    * retried.
    */
+  /**
+   * (S49-SR12 F01) ONE read for both halves of the current state: the validated facts
+   * AND the verbatim bytes they were parsed from. The retirement seam derives the
+   * batch, the closure AND `expected_pre_write` from this single snapshot, so the
+   * pre-image it proves at write time is provably the one its facts came from.
+   */
+  readWithPreImage(): { readonly facts: MesFactEnvelope[]; readonly preImage: MesSnapshotPreImage } {
+    const once = this.readSnapshotOnce();
+    return { facts: this.validateSnapshotFacts(once.container), preImage: once.preImage };
+  }
+
   persistRetirementSnapshot(
     facts: readonly MesFactEnvelope[],
+    options?: { readonly expected_pre_write?: MesSnapshotPreImage },
   ): { previous_rotated: boolean; resulting_fact_count: number; snapshot_sha256: string } {
     if (!Array.isArray(facts)) {
       storeFail('invalid-fact', 'cannot persist the retirement snapshot: facts must be an array');
@@ -1906,15 +2058,78 @@ for (const fact of evidenceViews) {
     // the store avoids a second closure surface next to the transaction layer.
     // 2) Canonical container (deterministic re-read after restart).
     const content = canonicalStringify({ schema_version: MES_SCHEMA_VERSION, facts: deduped });
-    // 3) Pre-write current raw bytes (VERBATIM) for the previous rotation —
-    //    the same rule as `write`: a missing current has no pre-image and is
-    //    never fabricated; a byte-identical current does not rotate.
-    let preWriteCurrent: string | undefined;
+    // 3) Pre-write current raw bytes (VERBATIM) for the previous rotation.
+    //
+    //    (S49-SR10 F01) "ABSENT" and "UNREADABLE" are DIFFERENT states here. Unlike
+    //    `write` above — which has already read/validated the current snapshot
+    //    fail-closed before reaching this point, so a failure there can only mean
+    //    "first write into an empty store" — this method has NO such precondition.
+    //    Treating every read error as "no pre-image" therefore turned a real EIO
+    //    into "empty store": the retired set replaced `current`, no `previous` was
+    //    written, and the call reported success with `previous_rotated=false`.
+    //
+    //    Discipline (tech-spec/contracts.md §6.0, previous row: save the pre-write
+    //    current BYTES as `previous` first, and never replace `current` when that
+    //    cannot be done): ENOENT ⇒ genuinely absent (no pre-image, never
+    //    fabricated); ANY other read failure ⇒ fail closed `write-failed` with zero
+    //    side effects — `current` is not replaced, `previous` is not written.
+    //
+    //    (S49-SR11 F01) "IS THE FILE THERE RIGHT NOW" IS NOT THE DECISION. The seam
+    //    has already READ the current snapshot in-lock (it computed the batch and the
+    //    closure from it), so it hands that pre-image down as
+    //    `expected_pre_write`. Four states, no guessing:
+    //      expected present  + read present, bytes equal   ⇒ use it as `previous`
+    //      expected present  + read present, bytes DIFFER   ⇒ fail closed
+    //      expected present  + read ABSENT                   ⇒ fail closed (the current
+    //        vanished after the seam proved it — an EMPTY store is only ever the
+    //        FIRST write, never a disappearance)
+    //      expected absent   + read present                  ⇒ fail closed (impossible)
+    //      expected absent   + read absent                   ⇒ no pre-image (unchanged)
+    //    Without `expected_pre_write` (direct store callers) the observation stands on
+    //    its own, exactly as before.
+    // The absence decision belongs to the EXISTING owner (`probeSnapshotAbsence`):
+    // only a genuinely absent, symlink-free path may mean "no pre-image"; a present
+    // but unreadable current, a symlink on the path and an undecidable probe all fail
+    // closed `write-failed` with zero side effects.
+    let observedImage: MesSnapshotPreImage;
     try {
-      preWriteCurrent = readRootBoundFile(this.canonicalRoot, MES_SNAPSHOT_REL).content;
-    } catch {
-      preWriteCurrent = undefined;
+      observedImage = { present: true, content: readRootBoundFile(this.canonicalRoot, MES_SNAPSHOT_REL).content };
+    } catch (error) {
+      const absence = probeSnapshotAbsence(this.canonicalRoot, MES_SNAPSHOT_REL);
+      if (absence.absent) observedImage = { present: false };
+      else {
+        const why =
+          absence.symlinkAt !== undefined
+            ? `a symlink is present at ${absence.symlinkAt}`
+            : (absence.reason ?? 'the current snapshot is present but could not be read');
+        storeFail(
+          'write-failed',
+          `cannot read the pre-write current ${MES_SNAPSHOT_REL} (${error instanceof Error ? error.message : String(error)}; ${why}) — an unreadable current is never treated as an empty store, and it is never replaced`,
+        );
+      }
     }
+    const expectedImage = options?.expected_pre_write;
+    if (expectedImage !== undefined) {
+      if (expectedImage.present && !observedImage.present) {
+        storeFail(
+          'write-failed',
+          `the pre-write current ${MES_SNAPSHOT_REL} was PROVEN present under the transaction lock and is ABSENT now — a disappeared current is never "a first-time empty store", so nothing is replaced and no previous claim is made`,
+        );
+      }
+      if (expectedImage.present && observedImage.present && observedImage.content !== expectedImage.content) {
+        storeFail(
+          'write-failed',
+          `the pre-write current ${MES_SNAPSHOT_REL} changed under the transaction lock (the bytes no longer equal the ones the seam read) — the pre-image cannot be proven, so nothing is replaced`,
+        );
+      }
+      if (!expectedImage.present && observedImage.present) {
+        storeFail(
+          'write-failed',
+          `the pre-write current ${MES_SNAPSHOT_REL} was proven ABSENT under the transaction lock and is present now — never replaced`,
+        );
+      }
+    }
+    const preWriteCurrent: string | undefined = observedImage.present ? observedImage.content : undefined;
     let previous_rotated = false;
     if (preWriteCurrent !== undefined && preWriteCurrent !== content) {
       this.persistFileAtomically(this.previousSnapshotAbs, preWriteCurrent);
@@ -2008,7 +2223,27 @@ for (const fact of evidenceViews) {
    * invalid fact) fails closed — never partial facts.
    */
   read(): MesFactEnvelope[] {
-    return this.validateSnapshotFacts(this.readSnapshotContainer());
+    return this.validateSnapshotFacts(this.readSnapshotOnce().container);
+  }
+
+  /**
+   * (S71-A-T01 / PO-S71-A-03) READ-ONLY recovery read of the PREVIOUS-version
+   * snapshot — the verbatim bytes the last rotation saved before it replaced the
+   * current one (the same previous/current discipline `write` and
+   * `persistRetirementSnapshot` already own).
+   *
+   * `undefined` means the previous version is PROVABLY ABSENT (the same absence
+   * probe as the current read: a dangling / escaping symlink or an unreadable
+   * path is NEVER read as absent); an unreadable or corrupt previous version
+   * fails closed typed exactly like the current one. It is a read of the SAME
+   * single store, not a second store, pointer or resolver: the caller learns what
+   * bytes the store itself recorded as the pre-write set — never an inferred,
+   * fabricated or recency-elected identity.
+   */
+  readPrevious(): MesFactEnvelope[] | undefined {
+    const once = this.readSnapshotFile(MES_PREVIOUS_SNAPSHOT_REL);
+    if (!once.preImage.present) return undefined;
+    return this.validateSnapshotFacts(once.container);
   }
 
 /**
@@ -2027,7 +2262,7 @@ for (const fact of evidenceViews) {
    * exclusive job of `readScoped`.
    */
   readRawFacts(): unknown[] {
-    return this.readSnapshotContainer();
+    return this.readSnapshotOnce().container;
   }
   /**
    * (S19-A-T01) Range-scoped read: parses + container-validates the snapshot
@@ -2043,7 +2278,7 @@ for (const fact of evidenceViews) {
     if (typeof select !== 'function') {
       storeFail('corrupt-snapshot', 'scoped read requires a working-set selector function');
     }
-    const selected = select(this.readSnapshotContainer());
+    const selected = select(this.readSnapshotOnce().container);
     if (!Array.isArray(selected)) {
       storeFail('corrupt-snapshot', 'working-set selector must return an array of raw facts');
     }
@@ -2067,16 +2302,33 @@ for (const fact of evidenceViews) {
     });
   }
 
-  /** Parse + container-validate the snapshot, returning the RAW fact array. */
-  private readSnapshotContainer(): unknown[] {
+  /**
+   * (S49-SR12 F01) THE single read: ONE file read yields BOTH the container-validated
+   * raw fact array AND the verbatim pre-image it was parsed from. Callers that need
+   * "the facts AND the bytes they came from" (the retirement seam) use this instead of
+   * reading twice — two reads are two snapshots, and the seam must be able to prove
+   * that the pre-image it hands to persistence is the one its facts were derived from.
+   */
+  private readSnapshotOnce(): { readonly container: unknown[]; readonly preImage: MesSnapshotPreImage } {
+    return this.readSnapshotFile(MES_SNAPSHOT_REL);
+  }
+
+  /**
+   * (S49-SR12 F01) THE single read of ONE snapshot file of this store: ONE file
+   * read yields BOTH the container-validated raw fact array AND the verbatim
+   * pre-image it was parsed from. `readSnapshotOnce()` is this same read for the
+   * CURRENT snapshot; the previous-version recovery read (`readPrevious`) is this
+   * same read for the PREVIOUS one — one discipline, never a second reader.
+   */
+  private readSnapshotFile(relative: string): { readonly container: unknown[]; readonly preImage: MesSnapshotPreImage } {
     // Root-bound validation of the FULL snapshot path (including every
     // ancestor component) BEFORE any missing-store shortcut: an
     // intermediate symlink escape (root/.proofloop or root/.proofloop/mes
     // -> outside) must fail closed even when the escaped target has no
     // snapshot, instead of being misreported as an empty pre-seed store.
-    const canonical = canonicalPathWithinRoot(this.canonicalRoot, MES_SNAPSHOT_REL);
+    const canonical = canonicalPathWithinRoot(this.canonicalRoot, relative);
     if (canonical === null) {
-      storeFail('escape', `MES snapshot path "${MES_SNAPSHOT_REL}" escapes the trust root (symlink ancestor)`);
+      storeFail('escape', `MES snapshot path "${relative}" escapes the trust root (symlink ancestor)`);
     }
     const canonicalSnapshot = canonical!;
 
@@ -2091,17 +2343,17 @@ for (const fact of evidenceViews) {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {
-        const probe = probeSnapshotAbsence(this.canonicalRoot, MES_SNAPSHOT_REL);
+        const probe = probeSnapshotAbsence(this.canonicalRoot, relative);
         if (!probe.absent) {
           if (probe.symlinkAt !== undefined) {
             storeFail(
               'escape',
-              `MES snapshot path "${MES_SNAPSHOT_REL}" contains a symlink at "${probe.symlinkAt}" — a symlinked snapshot is never a missing pre-seed store`,
+              `MES snapshot path "${relative}" contains a symlink at "${probe.symlinkAt}" — a symlinked snapshot is never a missing pre-seed store`,
             );
           }
           storeFail('unreadable', `cannot confirm MES snapshot absence: ${probe.reason ?? 'unknown'}`);
         }
-        return [];
+        return { container: [], preImage: { present: false } };
       }
       storeFail('unreadable', `cannot stat MES snapshot: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -2109,7 +2361,7 @@ for (const fact of evidenceViews) {
 
     let raw: string;
     try {
-      raw = readRootBoundFile(this.canonicalRoot, MES_SNAPSHOT_REL).content;
+      raw = readRootBoundFile(this.canonicalRoot, relative).content;
     } catch (err) {
       const pe = err as PathReadError;
       const reason = pe && typeof pe === 'object' && 'code' in pe ? String(pe.code) : 'unreadable';
@@ -2150,8 +2402,9 @@ for (const fact of evidenceViews) {
       storeFail('corrupt-snapshot', 'MES snapshot "facts" must be an array');
     }
 
-    return obj.facts as unknown[];
+    return { container: obj.facts as unknown[], preImage: { present: true, content: raw } };
   }
+
 }
 
 /** Convenience factory for a root-bound snapshot store. */

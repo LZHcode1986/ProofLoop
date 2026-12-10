@@ -2,7 +2,7 @@
 
 本模板是 SPV dispatch packet、Result schema 与必要 binding 的唯一事实源，供 Planning flow 的
 本模板是 SPV dispatch packet、Result schema 与必要 binding 的唯一事实源，供 Planning flow 的
-Planning Flow Contract（`.agents/contracts/brain/planning.md`）为 Brain 直接调度 `stage-plan-verifier`（SPV）使用。
+Planning Flow Contract（`.agents/contracts/brain/automation/planning.md`）为 Brain 直接调度 `stage-plan-verifier`（SPV）使用。
 SPV 是 review-loop Role，Brain 以 `role_skill/config_agent = stage-plan-verifier` 经 Herdr Link configured start 启动；
 `planning` 仅表示 Planning caller（Planning Flow Contract）。独立审查 procedure（验证顺序、challenge 方法、结果纪律）唯一来源是
 `.agents/skills/stage-plan-verifier/SKILL.md`；本模板统一以 Skill pointer 引用，不形成第二方法源，
@@ -41,6 +41,8 @@ out_of_scope:
 expected_result: PLAN_READY
 ```
 
+Map-only 分支（`expected_result: MAP_READY`）：字段闭集同上，差异恰三处——`candidate_plan_ref` 必须为 `null`；`expected_result` 为 `MAP_READY`；`stage_id` 取 Planner 选定的首个 canonical Stage，`scope.stage` 同值，`scope.candidate_only: true` 只表示只读审查该候选 Map，**不把覆盖范围限制为单个 Stage**。Map 变更后重审用更新的真实 basis，不复用旧 verdict。
+
 ## 必需输入（binding）
 
 packet 只携带稳定 ref；被验证的 Plan/Map/Authority/Git exact basis 由 SPV 按 ref 重读实体，
@@ -61,10 +63,10 @@ binding 按 `execution_mode` 判别，三种 mode 都验证 pre-accept candidate
 
 - `NORMAL`：使用 root-relative candidate Thin Plan ref（尚未接纳，不得误标为 accepted）；SPV reply 由 Brain 接纳并授权为 bounded planning Evidence publish（flow-evidence-owner），durable `result_ref` 由 Evidence publish 从 canonical relation 产生，不作为 pre-accept 输入。
 - `RECOVERY_REBASELINE`：仅在 `MES_RECOVERY_REQUIRED`、exact pre-image branch 已被 forensic/audit 证伪且 Technical Authority recovery contract 已 current 时合法；使用 recovery-aware candidate Thin Plan + current Map/Authority/Git exact tuple，不读取或声称 current NORMAL MES scope/work/result，`PLAN_READY` 只是 recovery evidence，baseline 写入前不产生 `PLANNING_VERIFICATION_RESULT` / `PLAN_ACCEPTANCE`。
-- Result binding 按 mode 显式：`NORMAL` 是 pre-accept `PLANNING_VERIFICATION_RESULT` Link reply，由 Brain 接纳/授权并经 Evidence publish 发布 PVR-only unit；`RECOVERY_REBASELINE` 是结构化 Link evidence，`PLAN_READY` 在 maintenance/recovery closure 前不写 MES。各 mode 下 SPV 都全程 read-only。
+- Result binding 按 mode 显式：`NORMAL` 是 pre-accept `PLANNING_VERIFICATION_RESULT` Link reply，由 Brain 接纳 `PLAN_READY` 后按 Planning Flow Contract 授权受控合一发布；`RECOVERY_REBASELINE` 是结构化 Link evidence，`PLAN_READY` 在 maintenance/recovery closure 前不写 MES。各 mode 下 SPV 都全程 read-only。
 - 本模型无 Manifest/Evidence skeleton/Receipt/admission；SPV 输入不需要任何 digest helper 或
   Runtime admission Receipt。缺任一输入、ref 无法解析或 scope 不闭合时返回 `BLOCKED`，不降级为猜测。
-- MES writer incident 的 packet / mode entry 判据读 `.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse`「故障影响」及 `.agents/contracts/framework/runtime.md#/entities/mes-integrity-recovery-branch`（非 phase）；public status 不能作为 authorization / binding 来源。Authority-defined remediation/recovery candidate 输入须具备 current maintenance/recovery exact tuple（current Authority + exact Git basis + frozen snapshot SHA-256/fact count + forensic/audit refs）；缺失、过期或 binding 不一致返回 `BLOCKED`。
+- MES writer incident 的 packet / mode entry 判据读 `.agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse`「故障影响」及 `.agents/contracts/brain/automation/runtime.md#/entities/mes-integrity-recovery-branch`（非 phase）；public status 不能作为 authorization / binding 来源。Authority-defined remediation/recovery candidate 输入须具备 current maintenance/recovery exact tuple（current Authority + exact Git basis + frozen snapshot SHA-256/fact count + forensic/audit refs）；缺失、过期或 binding 不一致返回 `BLOCKED`。
 
 ## 验证（只读、独立）
 
@@ -79,12 +81,12 @@ SPV 独立初审顺序与 challenge 方法的唯一来源是 `.agents/skills/sta
   作为重新建立的 fresh 验证。
 - future Thin Plan shape 下，Task 级只保留 task-specific facts，共享 protected/forbidden scope 与
   机械 metadata 提升为 Stage/Slice 级默认；SPV 仍逐 Task 验证 task-specific `code_paths`/`test_paths`
-  非空、root-bound、无 forbidden overlap，且 candidate Plan 正文不含 mutable acceptance/progress
+  各自可空、合并非空（owner：`tech-spec/contracts.md` 4.1）、root-bound、无 forbidden overlap，且 candidate Plan 正文不含 mutable acceptance/progress
   state。
 - 被验证的 Plan 来源按 `execution_mode`（见上文必需输入）；SPV 对三种 mode 都全程 read-only：
   不修改 Plan、Map、Authority、Evidence 或 canonical/common repository 的 Git。
 
-- `EXISTING_SEAM` candidate-basis actual seam 复核的隔离验证 fixture 边界（fixture 局部 Git、对 exact candidate code/basis 的 Runtime/MES 测试调用、当前公共机械 CLI 与子进程 readback 的允许及隔离前置）是单一权威规则，位于 `.agents/contracts/framework/planning.md#/entities/verification-validity-criterion`；本模板只引用、不重复定义。fixture 结果仅实验观察，不写 project 的 Work/Task/Result/Git/PVR/PA/Stage 事实或 admission authority。
+- `EXISTING_SEAM` candidate-basis actual seam 复核的隔离验证 fixture 边界（fixture 局部 Git、对 exact candidate code/basis 的 Runtime/MES 测试调用、当前公共机械 CLI 与子进程 readback 的允许及隔离前置）是单一权威规则，位于 `.agents/contracts/brain/automation/planning-owner.md#/entities/verification-validity-criterion`；本模板只引用、不重复定义。fixture 结果仅实验观察，不写 project 的 Work/Task/Result/Git/PVR/PA/Stage 事实或 admission authority。
 - handoff closure：candidate Plan 的 Stage Goal/Scope 可从 current Map + tech-spec 建立；relevant PRD intent 已被 current tech-spec 完整表达，且 grounded current code/runtime 不反证该 Technical Authority（缺失/矛盾/反证 → `AUTHORITY_GAP`）；Plan/Map 只把 tech-spec refs 带入 downstream，不把 PRD-only obligation 偷渡成 execution requirement；SPV 不输出 producer implementation HOW。
 ## Result envelope
 
@@ -100,7 +102,7 @@ prd_refs: [<PRD.md#section>]                         # handoff verification refs
 authority_refs: [<tech-spec-file>#<section/entity>, ...]  # Technical Authority refs（tech-spec-only）
 git_basis:
   head: <NORMAL/RECOVERY_REBASELINE=current recovery-Git-HEAD>
-resultRef: <首次合法提交必须省略（不预构不存在的 durable 输出，避免循环依赖）；NORMAL=Brain 接纳后由 Evidence publish 发布的 PVR-only unit ref；RECOVERY_REBASELINE=在 baseline 前 omitted>
+resultRef: <首次合法提交必须省略（不预构不存在的 durable 输出，避免循环依赖）；NORMAL=受控 Planning unit 发布后返回的 PVR 引用；RECOVERY_REBASELINE=在 baseline 前 omitted>
 claimed_route_code: PLAN_GAP | AUTHORITY_GAP | TECHNICAL_UNKNOWN | RUNTIME_BLOCKER | null
 summary: <non-empty-summary>
 # --- FINDINGS/BLOCKED 必填条件字段（非成功扩展；PLAN_READY 不携带）---
@@ -120,7 +122,9 @@ resume_target:
   stage: <stage-id | none>
 ```
 
-- 机械接口：SPV Result 的发送前构造与接收端校验经 `packages/runtime/src/envelope/spv-result.ts` 同源入口（同一 schema 驱动 construct/validate，发送内容=通过校验的那一份）；上方「Result envelope」canonical 声明是该入口的唯一 schema owner，本模板不复制第二份字段清单，字段语义不变。SPV FINDINGS/BLOCKED 路径：raw finding 只是 evidence、由 Brain 裁决/Replan，SPV 不产生 durable finding（见 Planning Flow Contract `.agents/contracts/brain/planning.md` §2.3）。
+Map-only Result：以 `candidate_plan_ref: null` 判别。必填 `execution_mode / actionToken / verdict / stage_id / candidate_plan_ref / project_stage_map_ref / accepted_plan_ref / prd_refs / authority_refs / git_basis{head} / claimed_route_code / summary`；`verdict` 闭集 `MAP_READY | FINDINGS | BLOCKED`（不得用 `PLAN_READY`）；`MAP_READY` ⇒ `claimed_route_code: null` 且不带非成功条件字段；`FINDINGS` / `BLOCKED` 的条件字段与 `claimed_route_code` 闭集沿用 Plan 分支；`resultRef` 禁止出现。Map Result 是 evidence-only：不改写 Map、不输出 producer instruction、不发布 PVR、不生成 durable finding，也不替代候选 Plan 的 fresh full SPV。
+
+- 机械接口：SPV Result 的发送前构造与接收端校验经 `packages/runtime/src/envelope/spv-result.ts` 同源入口（同一 schema 驱动 construct/validate，发送内容=通过校验的那一份）；上方「Result envelope」canonical 声明是该入口的唯一 schema owner，本模板不复制第二份字段清单，字段语义不变。SPV FINDINGS/BLOCKED 路径：raw finding 只是 evidence、由 Brain 裁决/Replan，SPV 不产生 durable finding（见 Planning Flow Contract `.agents/contracts/brain/automation/planning.md` §2.3）。
 ## claimed_route_code 语义
 
 - `PLAN_GAP`：Plan 自身缺口（Plan 与 Map 不一致、缺必填字段、路径冲突或不可行假设）。
@@ -147,4 +151,4 @@ SPV Result 的 `claimed_route_code` 仅是 verifier claim；Brain 必须重读 d
 SPV 不读取或修改 Worker Evidence，不修改 Plan/Map，不执行候选 Plan/Map 正文中的命令，不写 Receipt，不派发 Worker，
 不调用任何真实 Runtime admission（fixture 内对候选代码的 Runtime/MES 测试调用见上文隔离验证边界）。finding 只是 evidence，route 由 Brain 决定。
 
-Result binding 按 `execution_mode` 显式执行（公式与约束见上文「必需输入」，lifecycle 语义以 `.agents/contracts/brain/agent-lifecycle.md` 为唯一来源）：`NORMAL` 由 Brain 接纳/授权并经 Evidence publish 发布 PVR-only unit；`RECOVERY_REBASELINE` 是结构化 Link evidence，不写 MES、不指向 MES `resultRef`。SPV 在各 mode 下都只读：不修改 Plan、Map、Authority、Evidence 或 canonical/common repository 的 Git。
+Result binding 按 `execution_mode` 显式执行（公式与约束见上文「必需输入」，lifecycle 语义以 `.agents/contracts/brain/automation/agent-lifecycle.md` 为唯一来源）：`NORMAL` 由 Brain 接纳 `PLAN_READY` 后按 Planning Flow Contract 授权受控合一发布；`RECOVERY_REBASELINE` 是结构化 Link evidence，不写 MES、不指向 MES `resultRef`。SPV 在各 mode 下都只读：不修改 Plan、Map、Authority、Evidence 或 canonical/common repository 的 Git。

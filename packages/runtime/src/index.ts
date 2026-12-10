@@ -174,6 +174,15 @@ export {
   type SuccessorBarrierBindingInput,
   type PlanTaskObligationInput,
   type DependencyAvailabilityInput,
+  // (S72-A-T01 / PO-S72-A-03) The ONE ready-selection description: a read-side,
+  // non-durable per-candidate typed projection. The produced-output availability
+  // observation it shares with carry / dependency satisfaction stays INTERNAL to
+  // the ONE owner module (PO-S72-A-08: no second availability face is exposed).
+  describeReadySelection,
+  renderReadySelection,
+  type ReadySelectionDescription,
+  type ReadySelectionEntry,
+  type ReadySelectionReason,
 } from './execute/successor-barrier';
 export {
   WORK_PACKET_EXECUTION_MODES,
@@ -229,6 +238,48 @@ export {
   type SliceCandidateInput,
   type ExecutionReadyForReviewInput,
 } from './execute/lane';
+// Derivable lane `actionToken` (tech-spec/contracts.md#/entities/derivable-action-token-contract
+// §2.1.7 / FR-024): the ONE read-only lane-value derivation a caller may use
+// BEFORE constructing `execute.lane.start`, plus the pure formula that event's
+// handler recomputes from the same trusted inputs before minting a Work fact.
+// No new durable field, no second resolver and no write side.
+export {
+  LANE_ACTION_TOKEN_PREFIX,
+  deriveLaneActionToken,
+  isDerivedLaneActionToken,
+  resolveLaneActionToken,
+  type LaneActionTokenInput,
+  type LaneActionTokenResolutionInput,
+  type LaneActionTokenResolution,
+  type LaneActionTokenGapCode,
+} from './mes/semantic-event-lane';
+// Derivable DISPATCH `actionToken` (same contract §2.1.7 / FR-024): the other
+// half of the same Authority — Brain may recompute the four independent NORMAL
+// dispatch classes' values BEFORE constructing the packet, from the dispatch's
+// own readable authorization. Same formula, same `sourceIdentityDigest`; no new
+// durable field, no second resolver and no write side. Packet shapes stay with
+// each family's own declaration and the publish live-site check is unchanged.
+export {
+  DISPATCH_ACTION_TOKEN_PREFIX,
+  DISPATCH_ACTION_TOKEN_CLASSES,
+  deriveDispatchActionToken,
+  derivePlannerDispatchActionToken,
+  deriveSpvDispatchActionToken,
+  deriveStageReviewDispatchActionToken,
+  deriveDeliveryChainDispatchActionToken,
+  isDerivedDispatchActionToken,
+  isCanonicalDispatchActionToken,
+  type DispatchActionTokenClass,
+  type DispatchActionTokenClassSpec,
+  type DispatchActionTokenMember,
+  type DispatchActionTokenInput,
+  type DispatchActionTokenDerivation,
+  type DispatchActionTokenGapCode,
+  type PlannerDispatchActionTokenInput,
+  type SpvDispatchActionTokenInput,
+  type StageReviewDispatchActionTokenInput,
+  type DeliveryChainDispatchActionTokenInput,
+} from './envelope/dispatch-token';
 export {
   CV_VERDICTS,
   CV_REVIEW_RESET_SIGNAL,
@@ -307,7 +358,7 @@ export {
 // (see mes/index.ts) — the seam is importable without bypassing the
 // fail-closed validators and adds no CLI domain.
 export * from './mes';
-// Bounded accepted-Plan execution-graph reader (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read):
+// Bounded accepted-Plan execution-graph reader (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read):
 // the ONLY seam that reconstructs the accepted-Plan task/dependency graph from
 // the EXACT accepted generation blob (`git show <git_basis.head>:<ref>` with
 // `SHA-256(blob) == plan_digest`) and seals the accepted-reader provenance the
@@ -322,6 +373,10 @@ export {
 // mechanical Git boundary adapter.
 export { proofloopCli, runStatusDomain } from './cli/proofloop';
 export type { ProofloopCliOptions, StatusCliOptions } from './cli/proofloop';
+// The former Stage-transition shell is RETIRED: `mes` exposes exactly
+// `materialize`, and every former transition kind is an unknown-operation
+// typed refusal at the closed-registry gate. Its target face is the WOL
+// shell's exactly two operations — no second kind registration exists here.
 export { runBoundaryDomain } from './cli/proofloop-boundary';
 export { runEvidenceDomain } from './cli/proofloop-evidence';
 export { runIntegrationDomain } from './cli/proofloop-integration';
@@ -372,3 +427,20 @@ export {
   ENVELOPE_ENTRY_OPERATIONS,
   type EnvelopeEntryOperation,
 } from './cli/proofloop-envelope';
+// Stage mechanical-sequence catalog (S74-A-T01 / contracts §1.3 A4 +
+// STATIC-58): ONE read-only aggregation of the EXISTING Stage lifecycle
+// mechanical order and per-step shape pointers (the five-surface shape query
+// for query-covered steps, the real owner declaration for the rest). It adds
+// no CLI domain / operation, no route or next action, and no durable effect.
+export {
+  STAGE_SEQUENCE_STEPS,
+  OWNER_DECLARATION_ACCESS,
+  resolveStepShape,
+  resolveStageSequenceStep,
+  type StageSequenceStep,
+  type StageSequenceShapePointer,
+  type StageSequenceOwnerDeclarationId,
+  type ResolvedStageSequenceShape,
+  type UnresolvedStageSequenceShape,
+  type StageSequenceShapeResolution,
+} from './cli/stage-sequence-catalog';

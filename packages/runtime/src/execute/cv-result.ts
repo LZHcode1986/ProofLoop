@@ -12,8 +12,7 @@
  *     invalid_tests / counterexamples / scope_violations /
  *     forbidden_substitutions / regression_failures / claimed_route_code /
  *     failed_criterion / failure_signature / required_recheck_scope /
- *     previous_failure_signature / repair_diff_basis / subtype / reason /
- *     invalidation_scope / resume_target;
+ *     subtype / reason / invalidation_scope / resume_target;
  *   - template camelCase (must remain EXACTLY these): actionToken / verdict /
  *     summary / planRef / authorityRefs / gitBasis (nested head /
  *     candidateRef / diffRef) / resultRef.
@@ -31,11 +30,14 @@
  *     non-identity claimant (omitted on the first legal NORMAL submission;
  *     format-checked when present and forbidden under non-NORMAL modes),
  *     non-empty summary, the closed
- *     acceptance list fields, claimed_route_code closed (or null),
+ *     acceptance list fields, claimed_route_code closed (or null), and the
  *     FINDINGS-only fields (failed_criterion / failure_signature /
- *     required_recheck_scope) and recheck-only fields
- *     (previous_failure_signature / repair_diff_basis) required exactly in
- *     their owning combinations;
+ *     required_recheck_scope). The two retired recheck fields
+ *     (previous_failure_signature / repair_diff_basis) are NOT part of the
+ *     current closed set: the public shape/construct/validate reject them.
+ *     They survive only as a FROZEN historical-replay rule for an already
+ *     accepted old receipt (see `validateFrozenLegacyCvResult`); a receipt's
+ *     shape selects the rule, never the reverse;
  *   - NON-SUCCESS closure (code-verifier-template: 非成功结果必须包含
  *     claimed_route_code、subtype、reason、invalidation_scope 与
  *     resume_target): verdict FINDINGS/BLOCKED requires a non-null closed
@@ -60,9 +62,15 @@
  */
 import { SchemaValidationError, CANONICAL_STAGE_ID_RE } from '@proofloop/kernel';
 import { isCanonicalAuthorityRef, isCanonicalRootRelativeRef } from '../mes/binding';
+// (S93-F-T02 / PO-S93-F-03) The ONE finding-classification set-semantics owner.
+import { uniqueAcceptedRouteCode } from '../mes/human-required-oracle';
 import { MES_RESUME_TARGETS } from '../mes/types';
 import type { MesFactEnvelope, MesResumeTarget } from '../mes/types';
 import { MAINTENANCE_LANE_PLAN_REF, MAINTENANCE_LANE_STAGE } from '../mes/maintenance-seam';
+import type {
+  EnvelopeFieldDeclaration,
+  EnvelopePresenceCondition,
+} from '../envelope/mechanism';
 
 /** Closed CV verdicts (code-verifier-template; HP-005). */
 export const CV_VERDICTS = ['PASS', 'FINDINGS', 'BLOCKED'] as const;
@@ -86,43 +94,127 @@ export const CV_CLAIMED_ROUTE_CODES = [
 ] as const;
 export type CvClaimedRouteCode = (typeof CV_CLAIMED_ROUTE_CODES)[number];
 
-/**
- * Canonical closed CV Result field-name set (code-verifier-template「允许的结果」;
- * intentionally mixed snake/camel). This validator is the single schema source:
- * it consumes this exact list as its closed field set, and the envelope family
- * re-exports it (S15-J-T01 / PO-S15-J-01) — no second hand-maintained list.
- */
-export const CV_RESULT_FIELDS: readonly string[] = [
-  'execution_mode',
-  'actionToken',
-  'verdict',
-  'stage_id',
-  'slice_id',
-  'verification_type',
-  'planRef',
-  'authorityRefs',
-  'gitBasis',
-  'resultRef',
-  'maintenanceBinding',
-  'summary',
-  'acceptance_refs_checked',
-  'failed_acceptance_refs',
-  'invalid_tests',
-  'counterexamples',
-  'scope_violations',
-  'forbidden_substitutions',
-  'regression_failures',
-  'claimed_route_code',
-  'failed_criterion',
-  'failure_signature',
-  'required_recheck_scope',
-  'previous_failure_signature',
-  'repair_diff_basis',
-  'subtype',
-  'reason',
-  'invalidation_scope',
-  'resume_target',
+/** Closed verification types (initial full vs bounded recheck). */
+export const CV_VERIFICATION_TYPES = ['initial', 'recheck'] as const;
+export type CvVerificationType = (typeof CV_VERIFICATION_TYPES)[number];
+
+/** Closed execution modes carried by the CV result envelope. */
+export const CV_EXECUTION_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
+export type CvExecutionMode = (typeof CV_EXECUTION_MODES)[number];
+
+/** Closed nested `gitBasis` declaration (`{head, candidateRef, diffRef}`). */
+const CV_GIT_BASIS_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'head', presence: 'required', kind: { kind: 'string' } },
+  { name: 'candidateRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'diffRef', presence: 'required', kind: { kind: 'string' } },
 ];
+
+/** Closed nested `maintenanceBinding` declaration (camelCase canonical tuple). */
+const CV_MAINTENANCE_BINDING_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'frozenSnapshotRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'frozenSnapshotSha256', presence: 'required', kind: { kind: 'string' } },
+  {
+    name: 'frozenFactCount',
+    presence: 'required',
+    kind: {
+      kind: 'check',
+      check: (value) => (typeof value === 'number' && Number.isInteger(value) && value > 0 ? null : 'Expected a positive integer'),
+    },
+  },
+  { name: 'forensicRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'forensicSha256', presence: 'required', kind: { kind: 'string' } },
+  { name: 'auditRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'auditSha256', presence: 'required', kind: { kind: 'string' } },
+];
+
+/** Non-success closure fields: required exactly on FINDINGS/BLOCKED, forbidden on PASS. */
+const CV_NON_SUCCESS_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.verdict === 'FINDINGS' || received.verdict === 'BLOCKED' ? 'required' : 'forbidden';
+
+/** FINDINGS-only fields: required exactly on a FINDINGS verdict, forbidden otherwise. */
+const CV_FINDINGS_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.verdict === 'FINDINGS' ? 'required' : 'forbidden';
+
+/**
+ * FROZEN historical-replay rule (tech-spec/contracts.md §4.4「已接纳 CV 回执的
+ * 重放兼容」): the two retired recheck fields, validated exactly as the
+ * pre-patch owner did — required exactly on `verification_type === "recheck"`,
+ * forbidden otherwise, non-empty control-free strings. They are NOT part of
+ * the current public declaration below; only a receipt that ALREADY carries
+ * one of them is validated by this frozen rule (`validateCvResultReceipt`), so
+ * the shape selects the rule and a new submission can never re-introduce them.
+ */
+const CV_FROZEN_LEGACY_RECHECK_FIELDS = ['previous_failure_signature', 'repair_diff_basis'] as const;
+const CV_FROZEN_LEGACY_KEYS: ReadonlySet<string> = new Set(CV_FROZEN_LEGACY_RECHECK_FIELDS);
+const CV_FROZEN_RECHECK_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.verification_type === 'recheck' ? 'required' : 'forbidden';
+
+/** Does this raw receipt carry either removed key (the frozen legacy shape)? */
+export function hasFrozenLegacyCvReceiptShape(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    Object.keys(value).some((field) => CV_FROZEN_LEGACY_KEYS.has(field))
+  );
+}
+
+/** `resultRef`: optional claimant under NORMAL, forbidden under MES_MAINTENANCE. */
+const CV_RESULT_REF_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.execution_mode === 'MES_MAINTENANCE' ? 'forbidden' : 'optional';
+
+/** `maintenanceBinding`: required exactly under MES_MAINTENANCE, forbidden under NORMAL. */
+const CV_MAINTENANCE_BINDING_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.execution_mode === 'MES_MAINTENANCE' ? 'required' : 'forbidden';
+
+/**
+ * Canonical closed CV Result field DECLARATION (code-verifier-template
+ * 「允许的结果」; intentionally mixed snake/camel): field name + requiredness +
+ * enum value set in ONE declarative source. This validator consumes the SAME
+ * declaration as its closed field set and conditional presence rules, and the
+ * envelope registry links this exact object (S15-J-T01 / PO-S15-J-01 /
+ * S57-A-T01) — no second hand-maintained field list.
+ */
+export const CV_RESULT_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'execution_mode', presence: 'required', kind: { kind: 'enum', values: CV_EXECUTION_MODES } },
+  { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
+  { name: 'verdict', presence: 'required', kind: { kind: 'enum', values: CV_VERDICTS } },
+  { name: 'stage_id', presence: 'required', kind: { kind: 'string' } },
+  { name: 'slice_id', presence: 'required', kind: { kind: 'string' } },
+  { name: 'verification_type', presence: 'required', kind: { kind: 'enum', values: CV_VERIFICATION_TYPES } },
+  { name: 'planRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'authorityRefs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'gitBasis', presence: 'required', kind: { kind: 'object', fields: CV_GIT_BASIS_DECLARATION } },
+  { name: 'resultRef', presence: CV_RESULT_REF_PRESENCE, kind: { kind: 'string' } },
+  {
+    name: 'maintenanceBinding',
+    presence: CV_MAINTENANCE_BINDING_PRESENCE,
+    kind: { kind: 'object', fields: CV_MAINTENANCE_BINDING_DECLARATION },
+  },
+  { name: 'summary', presence: 'required', kind: { kind: 'string' } },
+  { name: 'acceptance_refs_checked', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'failed_acceptance_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'invalid_tests', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'counterexamples', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'scope_violations', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'forbidden_substitutions', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'regression_failures', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  // `null` is the legal PASS value; a non-success verdict requires a closed code.
+  { name: 'claimed_route_code', presence: 'required', kind: { kind: 'enum', values: CV_CLAIMED_ROUTE_CODES } },
+  { name: 'failed_criterion', presence: CV_FINDINGS_PRESENCE, kind: { kind: 'string' } },
+  { name: 'failure_signature', presence: CV_FINDINGS_PRESENCE, kind: { kind: 'string' } },
+  { name: 'required_recheck_scope', presence: CV_FINDINGS_PRESENCE, kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'subtype', presence: CV_NON_SUCCESS_PRESENCE, kind: { kind: 'string' } },
+  { name: 'reason', presence: CV_NON_SUCCESS_PRESENCE, kind: { kind: 'string' } },
+  { name: 'invalidation_scope', presence: CV_NON_SUCCESS_PRESENCE, kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'resume_target', presence: CV_NON_SUCCESS_PRESENCE, kind: { kind: 'enum', values: MES_RESUME_TARGETS } },
+];
+
+/** Canonical closed CV Result field-name set (derived from the declaration). */
+export const CV_RESULT_FIELDS: readonly string[] = CV_RESULT_DECLARATIONS.map((field) => field.name);
+
+/** CV Result fields whose presence is unconditionally `required` (derived). */
+export const CV_RESULT_REQUIRED_FIELDS: readonly string[] = CV_RESULT_DECLARATIONS
+  .filter((field) => field.presence === 'required')
+  .map((field) => field.name);
 /**
  * Lifecycle signal requesting a fresh full initial — NOT a verdict. It can
  * never be substituted for PASS / FINDINGS / BLOCKED inside the result
@@ -131,13 +223,6 @@ export const CV_RESULT_FIELDS: readonly string[] = [
  */
 export const CV_REVIEW_RESET_SIGNAL = 'REVIEW_RESET_REQUIRED' as const;
 
-/** Closed verification types (initial full vs bounded recheck). */
-export const CV_VERIFICATION_TYPES = ['initial', 'recheck'] as const;
-export type CvVerificationType = (typeof CV_VERIFICATION_TYPES)[number];
-
-/** Closed execution modes carried by the CV result envelope. */
-export const CV_EXECUTION_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
-export type CvExecutionMode = (typeof CV_EXECUTION_MODES)[number];
 
 
 /**
@@ -200,7 +285,13 @@ export interface CvResultEnvelope {
   readonly failed_criterion?: string;
   readonly failure_signature?: string;
   readonly required_recheck_scope?: string[];
-  /** recheck-only (required exactly when verification_type === recheck). */
+  /**
+   * HISTORICAL REPLAY ONLY (not part of the current public declaration):
+   * present only on a frozen legacy receipt validated by
+   * `validateFrozenLegacyCvResult`; the current shape/construct/validate
+   * reject either key. Their values enter the original payload digest
+   * comparison byte for byte when an already-accepted old receipt replays.
+   */
   readonly previous_failure_signature?: string;
   readonly repair_diff_basis?: string;
   /** Non-success only (required exactly when verdict is FINDINGS/BLOCKED). */
@@ -321,8 +412,10 @@ function expectStageAndSlice(
 }
 
 const CV_RESULT_KNOWN_FIELDS = new Set(CV_RESULT_FIELDS);
+/** Known-set used ONLY by the frozen historical-replay rule (current closed set + the two retired keys). */
+const CV_RESULT_KNOWN_FIELDS_WITH_FROZEN_LEGACY = new Set([...CV_RESULT_FIELDS, ...CV_FROZEN_LEGACY_RECHECK_FIELDS]);
 
-const GIT_BASIS_KNOWN_FIELDS = new Set(['head', 'candidateRef', 'diffRef']);
+const GIT_BASIS_KNOWN_FIELDS = new Set(CV_GIT_BASIS_DECLARATION.map((field) => field.name));
 
 function validateGitBasisInto(
   value: unknown,
@@ -374,15 +467,9 @@ function validateRefListInto(
 }
 
 /** Closed maintenance binding fields on a CV result (camelCase). */
-const CV_MAINTENANCE_BINDING_FIELDS = new Set([
-  'frozenSnapshotRef',
-  'frozenSnapshotSha256',
-  'frozenFactCount',
-  'forensicRef',
-  'forensicSha256',
-  'auditRef',
-  'auditSha256',
-]);
+const CV_MAINTENANCE_BINDING_FIELDS = new Set(
+  CV_MAINTENANCE_BINDING_DECLARATION.map((field) => field.name),
+);
 
 /** Closed-shape validation of the CV result maintenanceBinding (schema-only). */
 function validateCvMaintenanceBindingInto(
@@ -434,13 +521,44 @@ function collectErrors(label: string, fn: (errors: FieldError[]) => unknown): un
  * @throws {SchemaValidationError} on any violation.
  */
 export function validateCvResult(value: unknown): CvResultEnvelope {
+  return validateCvResultAgainst(value, false);
+}
+
+/**
+ * The FROZEN pre-patch rules, selected by a receipt's own shape (either removed
+ * key present). The only difference from the current rule is the two legacy
+ * recheck fields: their closed-set membership and the old recheck-only
+ * presence/value constraints. Everything else is the same schema/semantics, so
+ * the receipt shape selects the rule and never relaxes another field.
+ */
+export function validateFrozenLegacyCvResult(value: unknown): CvResultEnvelope {
+  return validateCvResultAgainst(value, true);
+}
+
+/**
+ * The ONE receipt-shape selector used by the receive side and the per-PO
+ * closure: a receipt carrying either removed key is validated by the frozen
+ * legacy rule; otherwise the current public closed set decides. The shape
+ * never widens the current schema (a new submission with a removed key is
+ * still rejected by the public `construct`/`validate`).
+ */
+export function validateCvResultReceipt(value: unknown): CvResultEnvelope {
+  return hasFrozenLegacyCvReceiptShape(value) ? validateFrozenLegacyCvResult(value) : validateCvResult(value);
+}
+
+function validateCvResultAgainst(value: unknown, frozenLegacy: boolean): CvResultEnvelope {
   return collectErrors('CvResultEnvelope', (errors) => {
     const obj = isObject(value) ? value : undefined;
     if (!obj) {
       errors.push({ path: 'cv_result', message: 'Expected a CV result object' });
       return undefined;
     }
-    checkUnknownFields(obj, CV_RESULT_KNOWN_FIELDS, 'cv_result', errors);
+    checkUnknownFields(
+      obj,
+      frozenLegacy ? CV_RESULT_KNOWN_FIELDS_WITH_FROZEN_LEGACY : CV_RESULT_KNOWN_FIELDS,
+      'cv_result',
+      errors,
+    );
 
     const executionMode = obj.execution_mode;
     if (
@@ -551,7 +669,7 @@ export function validateCvResult(value: unknown): CvResultEnvelope {
     // unmodified snapshots; different-semantic-payload conflicts keep
     // holding). Non-NORMAL (MES_MAINTENANCE) must omit it entirely (omit-ref
     // discipline).
-    if (executionMode === 'NORMAL') {
+    if (CV_RESULT_REF_PRESENCE(obj) === 'optional') {
       if (
         resultRef !== undefined &&
         (typeof resultRef !== 'string' || !isCanonicalRootRelativeRef(resultRef))
@@ -569,12 +687,13 @@ export function validateCvResult(value: unknown): CvResultEnvelope {
     }
     // maintenanceBinding: REQUIRED exactly under MES_MAINTENANCE; forbidden
     // under NORMAL (no second schema, no smuggling).
-    if (executionMode === 'MES_MAINTENANCE' && obj.maintenanceBinding === undefined) {
+    const maintenancePresence = CV_MAINTENANCE_BINDING_PRESENCE(obj);
+    if (maintenancePresence === 'required' && obj.maintenanceBinding === undefined) {
       errors.push({
         path: 'cv_result.maintenanceBinding',
         message: 'MES_MAINTENANCE CV results require a maintenanceBinding (frozen/forensic/audit exact tuple)',
       });
-    } else if (executionMode !== 'MES_MAINTENANCE' && obj.maintenanceBinding !== undefined) {
+    } else if (maintenancePresence === 'forbidden' && obj.maintenanceBinding !== undefined) {
       errors.push({
         path: 'cv_result.maintenanceBinding',
         message: 'maintenanceBinding is only valid under MES_MAINTENANCE',
@@ -631,9 +750,9 @@ export function validateCvResult(value: unknown): CvResultEnvelope {
     const nonSuccessFields = ['subtype', 'reason', 'invalidation_scope', 'resume_target'] as const;
     for (const field of nonSuccessFields) {
       const present = obj[field] !== undefined;
-      if (isNonSuccess && !present) {
+      if (CV_NON_SUCCESS_PRESENCE(obj) === 'required' && !present) {
         errors.push({ path: `cv_result.${field}`, message: `${field} is REQUIRED on a non-success verdict (FINDINGS/BLOCKED structured blocker closure)` });
-      } else if (!isNonSuccess && present) {
+      } else if (CV_NON_SUCCESS_PRESENCE(obj) === 'forbidden' && present) {
         errors.push({ path: `cv_result.${field}`, message: `${field} is only valid on a non-success verdict (FINDINGS/BLOCKED)` });
       }
     }
@@ -656,9 +775,9 @@ export function validateCvResult(value: unknown): CvResultEnvelope {
     const findingsOnly = ['failed_criterion', 'failure_signature', 'required_recheck_scope'] as const;
     for (const field of findingsOnly) {
       const present = obj[field] !== undefined;
-      if (isFindings && !present) {
+      if (CV_FINDINGS_PRESENCE(obj) === 'required' && !present) {
         errors.push({ path: `cv_result.${field}`, message: `${field} is REQUIRED on a FINDINGS verdict (failed criterion, failure signature and bounded recheck scope)` });
-      } else if (!isFindings && present) {
+      } else if (CV_FINDINGS_PRESENCE(obj) === 'forbidden' && present) {
         errors.push({ path: `cv_result.${field}`, message: `${field} is only valid on a FINDINGS verdict` });
       }
     }
@@ -673,20 +792,23 @@ export function validateCvResult(value: unknown): CvResultEnvelope {
       }
     }
 
-    // recheck-only fields: required exactly when verification_type === recheck.
-    const isRecheck = verificationType === 'recheck';
-    const recheckOnly = ['previous_failure_signature', 'repair_diff_basis'] as const;
-    for (const field of recheckOnly) {
-      const present = obj[field] !== undefined;
-      if (isRecheck && !present) {
-        errors.push({ path: `cv_result.${field}`, message: `${field} is REQUIRED on a recheck (bounded CV continuation)` });
-      } else if (!isRecheck && present) {
-        errors.push({ path: `cv_result.${field}`, message: `${field} is only valid on a recheck (verification_type === "recheck")` });
+    // FROZEN historical-replay rule (removed keys only): selected by the
+    // receipt's own shape, never by a new submission. The old rule requires
+    // BOTH keys exactly on `verification_type === "recheck"`, forbids them
+    // otherwise, and applies the original non-empty/control-free value rule.
+    if (frozenLegacy) {
+      for (const field of CV_FROZEN_LEGACY_RECHECK_FIELDS) {
+        const present = obj[field] !== undefined;
+        if (CV_FROZEN_RECHECK_PRESENCE(obj) === 'required' && !present) {
+          errors.push({ path: `cv_result.${field}`, message: `${field} is REQUIRED on a recheck (frozen historical rule)` });
+        } else if (CV_FROZEN_RECHECK_PRESENCE(obj) === 'forbidden' && present) {
+          errors.push({ path: `cv_result.${field}`, message: `${field} is only valid on a recheck (verification_type === "recheck")` });
+        }
       }
-    }
-    if (isRecheck) {
-      observeStringNoControl(obj.previous_failure_signature, 'cv_result.previous_failure_signature', errors, 'previous_failure_signature');
-      observeStringNoControl(obj.repair_diff_basis, 'cv_result.repair_diff_basis', errors, 'repair_diff_basis');
+      if (verificationType === 'recheck') {
+        observeStringNoControl(obj.previous_failure_signature, 'cv_result.previous_failure_signature', errors, 'previous_failure_signature');
+        observeStringNoControl(obj.repair_diff_basis, 'cv_result.repair_diff_basis', errors, 'repair_diff_basis');
+      }
     }
 
     // PASS requires no concrete counterexample (code-verifier-template: PASS =
@@ -827,12 +949,44 @@ function readCvItem(fact: MesFactEnvelope, findings: readonly MesFactEnvelope[])
 }
 
 /**
+/**
+ * The exclusion classification of ONE finding (S93-F-T02 / PO-S93-F-03).
+ *
+ * The SHARED finding-classification set semantics is resolved FIRST, before any
+ * disposition may exclude a round: same-route duplicates collapse, distinct
+ * `accepted_route_code` > 1 ⇒ ambiguity ⇒ `undefined` (the round keeps
+ * answering by its own verdict — fail closed, never pick one arbitration).
+ *
+ *   - `EVIDENCE_GAP` only when the finding's unique accepted route IS
+ *     `EVIDENCE_GAP` AND the finding carries no `VERIFIER_OVERREACH`
+ *     disposition (mixed route kinds are not a usable classification);
+ *   - `VERIFIER_OVERREACH` only when the finding carries overreach
+ *     dispositions and no accepted route at all (Authority: an overreach
+ *     disposition must carry an empty `accepted_route_code`).
+ */
+function exclusionClassificationOf(
+  finding: MesFactEnvelope,
+  dispositions: readonly MesFactEnvelope[],
+): 'EVIDENCE_GAP' | 'VERIFIER_OVERREACH' | undefined {
+  const bound = dispositions.filter(
+    (disposition) =>
+      disposition.fact_kind === 'finding_disposition' && disposition.finding_ref === finding.fact_id,
+  );
+  const overreach = bound.some((disposition) => disposition.finding_disposition === 'VERIFIER_OVERREACH');
+  const accepted = bound.filter((disposition) => disposition.finding_disposition === 'ACCEPTED');
+  const route = accepted.length === 0 ? undefined : uniqueAcceptedRouteCode(accepted);
+  if (route !== undefined) return route === 'EVIDENCE_GAP' && !overreach ? 'EVIDENCE_GAP' : undefined;
+  if (accepted.length > 0) return undefined; // classification ambiguity → fail closed
+  return overreach ? 'VERIFIER_OVERREACH' : undefined;
+}
+
+/**
  * Brain-overturned round (finding-disposition-contract): EVERY finding this CV
- * result produced is durably rejected by a `VERIFIER_OVERREACH` disposition
- * bound to the finding's own `fact_id`. Such a result no longer answers its
- * basis and leaves the currentness candidate set — the verifier lane re-answers
- * the same basis. A PASS round (no bound finding) and a partially-arbitrated
- * round are NEVER excluded: only a fully-overturned round stops answering.
+ * result produced has the UNIQUE exclusion classification `VERIFIER_OVERREACH`.
+ * Such a result no longer answers its basis and leaves the currentness
+ * candidate set — the verifier lane re-answers the same basis. A PASS round (no
+ * bound finding), a partially-arbitrated round and an AMBIGUOUSLY classified
+ * finding are NEVER excluded.
  */
 function isOverturnedCvResult(
   fact: MesFactEnvelope,
@@ -844,26 +998,20 @@ function isOverturnedCvResult(
   if (bound.length === 0) {
     return false;
   }
-  return bound.every((finding) =>
-    dispositions.some(
-      (disposition) =>
-        disposition.fact_kind === 'finding_disposition' &&
-        disposition.finding_ref === finding.fact_id &&
-        disposition.finding_disposition === 'VERIFIER_OVERREACH',
-    ),
-  );
+  return bound.every((finding) => exclusionClassificationOf(finding, dispositions) === 'VERIFIER_OVERREACH');
 }
 /**
  * Brain-closed EVIDENCE_GAP round (finding-disposition-contract): EVERY finding
- * this CV result produced is durably ACCEPTed with accepted_route_code
+ * this CV result produced has the UNIQUE exclusion classification
  * `EVIDENCE_GAP` — the adjudicated defect lives in the artifact/evidence layer
  * OUTSIDE the lane tree, so the legal repair cannot change the lane basis and
  * the verifier lane re-answers it. Such a round leaves the currentness
  * candidate set exactly like a fully-overturned one. An ACCEPTed round under
  * any OTHER route code (IMPLEMENTATION_DEFECT, …) still answers: the lane tree
  * owns that defect and a same-basis PASS must stay blocked. A PASS round (no
- * bound finding), a partially-arbitrated round and a mixed-route round are
- * NEVER excluded.
+ * bound finding), a partially-arbitrated round, an ambiguously classified
+ * finding (distinct accepted routes, or mixed with an overreach rejection) and
+ * a mixed-route round are NEVER excluded.
  */
 function isEvidenceGapClosedCvResult(
   fact: MesFactEnvelope,
@@ -875,15 +1023,7 @@ function isEvidenceGapClosedCvResult(
   if (bound.length === 0) {
     return false;
   }
-  return bound.every((finding) =>
-    dispositions.some(
-      (disposition) =>
-        disposition.fact_kind === 'finding_disposition' &&
-        disposition.finding_ref === finding.fact_id &&
-        disposition.finding_disposition === 'ACCEPTED' &&
-        disposition.accepted_route_code === 'EVIDENCE_GAP',
-    ),
-  );
+  return bound.every((finding) => exclusionClassificationOf(finding, dispositions) === 'EVIDENCE_GAP');
 }
 /**
  * Derive the CV judgment + basis version of one Slice lane from durable facts.

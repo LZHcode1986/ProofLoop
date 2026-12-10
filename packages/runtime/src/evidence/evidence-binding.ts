@@ -13,7 +13,7 @@
  * owner. Views are NEVER persisted, NEVER written to MES or any new artifact,
  * no current selection, no second relation semantics, no second resolver.
  *
- * Hard constraints (owner: .agents/contracts/framework/runtime.md#/entities/flow-evidence-owner):
+ * Hard constraints (owner: .agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner):
  *  - this module is the ONLY place that maps binding refs → relations/views;
  *  - binding absent → this module is never consulted and MES behavior is
  *    byte-identical (no implicit/default/auto-detect path);
@@ -32,6 +32,7 @@ import { parseEvidenceUnitPath, type EvidenceUnit } from './flow-evidence';
 import { foldClosureInequality, resolveFindingFoldDecision, reviewFoldClosureInequality } from './family-review';
 import { loadFamilyAdapter } from './family-registry';
 import { PLANNING_FAMILY_KEY } from './family-planning';
+import { isReviewReportArtifactPath } from './review-report';
 import type { MesFactEnvelope } from '../mes/types';
 
 /** Closed `evidence_binding` shape (owner: evidence_binding subfields). */
@@ -95,7 +96,7 @@ export const EVIDENCE_NON_EXECUTE_FACT_KINDS: readonly string[] = [
  * (lane/task-start/task-result/cv/git/finding) keep their writes.
  *
  * `execute.stage_review` is NOT closed by an event-level all-reject rule:
- * `.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner`
+ * `.agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner`
  * evidence_binding ③ makes its MES exit depend on outcome + output facts
  * (`PASS` ⇒ no MES write; non-`PASS` ⇒ `result` / `stage` still no MES write
  * and ONLY the operational `finding` may persist after the trusted-view
@@ -626,6 +627,45 @@ function verifiedCandidateIdentity(fact: MesFactEnvelope): VerifiedCandidateIden
 }
 
 /**
+ * (S111-A-T01) The PVR identity digest embedded in a Planning fact ref
+ * (`mes:fact:planning_verification_result:<sha256>`). `undefined` for any
+ * other ref shape — never a guessed digest.
+ */
+function planningPvrIdentityDigest(ref: string): string | undefined {
+  const match = /^mes:fact:planning_verification_result:([a-f0-9]{64})$/.exec(ref);
+  return match === null ? undefined : match[1];
+}
+
+/**
+ * (S111-A-T01) The controlled carrier identity of one PURE-projection unit
+ * input (`rebuildEvidenceBindingViews`): the caller supplies already-read units
+ * and their binding, so the unit's own published ref is the binding path its
+ * provenance names. A unit whose provenance names no binding path keeps
+ * `undefined` (the historical PA-local classification — the pure surface never
+ * invents a carrier identity).
+ */
+function projectedCarrierUnitId(unit: EvidenceUnit, binding: MesEvidenceBinding): string | undefined {
+  // Malformed units (an unvalidated input on the pure projection surface) never
+  // carry a carrier identity here; the family adapter still fails them closed.
+  const sourceRefs = (unit as { provenance?: { source_refs?: unknown } }).provenance?.source_refs;
+  if (!Array.isArray(sourceRefs)) return undefined;
+  const named = new Set(binding.evidence_refs.map((ref) => ref.path));
+  for (const source of sourceRefs) {
+    if (typeof source !== 'string' || !named.has(source)) continue;
+    let parsed;
+    try {
+      parsed = parseEvidenceUnitPath(source);
+    } catch {
+      continue;
+    }
+    if (parsed.family !== unit.family) continue;
+    if (JSON.stringify(parsed.subject) !== JSON.stringify(unit.subject)) continue;
+    return parsed.unitId;
+  }
+  return undefined;
+}
+
+/**
  * S34-A-T01: the SAME identity question for the PVR source relationship. A
  * derived (PA-local) carrier never displaces the independent source, and an
  * independent source governs the identity wherever it appears in the rebuild.
@@ -648,20 +688,37 @@ function verifiedCandidateIdentity(fact: MesFactEnvelope): VerifiedCandidateIden
  * silently decided whether the acceptance was authorizing. Carriers whose
  * candidate identity is COMPLETELY identical stay one idempotent carrier.
  */
-function appendUnitViews(state: EvidenceViewRebuild, unit: EvidenceUnit, binding: MesEvidenceBinding): void {
+function appendUnitViews(
+  state: EvidenceViewRebuild,
+  unit: EvidenceUnit,
+  binding: MesEvidenceBinding,
+  carrierUnitId?: string,
+): void {
   const rebuilt = rebuildUnitViews(unit, binding);
-  // A PLANNING unit that rebuilds a plan_acceptance derives its PVR envelope
-  // from its own accepted Plan basis (`family-planning.ts#buildPlanningEnvelopes`):
-  // that carrier is the PA-local copy, never an independent verification source.
-  // This is Planning-specific on purpose: another family's producer may publish a
-  // FRESH PVR and PA atomically in ONE unit (the HUMAN_REQUIRED REPLAN resolution
-  // keeps its own owner's same-unit atomic source) — such a unit is not a
-  // PA-local copy and is never split or withheld here.
+  // Two PLANNING acceptance carrier shapes exist and are told apart by the
+  // unit's own RE-READABLE carrier identity, never by co-location:
+  //
+  //   - the historical two-carrier generation: the acceptance unit's carrier
+  //     identity is the `plan_acceptance`-qualified historical digest, which is
+  //     NOT the PVR identity; its declared PVR is a reference to an independent
+  //     verification unit and its PA-local copy is never an independent source;
+  //   - the NORMAL single-segment unit (S111-A-T01 / contracts §9.1): the unit's
+  //     carrier identity IS the PVR identity digest, and the unit itself is the
+  //     formal verification carrier — its PVR is authorizing.
+  //
+  // "The unit contains a PVR + a PA + a support edge" is explicitly NOT the
+  // discriminator: a historical PA unit carries exactly that shape too, and its
+  // embedded PVR declaration still needs the original independent PVR.
   const acceptanceUnit =
     unit.family === PLANNING_FAMILY_KEY && rebuilt.some((view) => view.fact_kind === 'plan_acceptance');
   for (const view of rebuilt) {
     const verificationCarrier = view.fact_kind === 'planning_verification_result';
-    const independentSource = verificationCarrier && !acceptanceUnit;
+    const selfCarried =
+      verificationCarrier &&
+      acceptanceUnit &&
+      carrierUnitId !== undefined &&
+      planningPvrIdentityDigest(view.fact_id) === carrierUnitId;
+    const independentSource = verificationCarrier && (!acceptanceUnit || selfCarried);
     const prior = state.views.find((existing) => existing.fact_id === view.fact_id);
     if (prior === undefined) {
       state.views.push(view);
@@ -750,12 +807,29 @@ function finishViews(state: EvidenceViewRebuild, authorityRefs: readonly string[
 // out of the Runtime Evidence owner's exact Git-backed read (`{commit,path,sha256}`
 // → exact reader → digest / root / scope / trusted-source / family / rebuild).
 //
-// The marker is deliberately NOT a field. A derived Planning view stays a
-// sparse, never-persisted envelope (no fabricated `work_id` / `action_token` /
-// `authority_refs` / `git_basis.worktree`, so it can never pass the durable
-// `MesFactEnvelope` validation), therefore no JSON clone, spread,
-// `structuredClone`, JSON round-trip, non-enumerable copy or Symbol copy can
-// carry it: a copy is a different object and the owner never qualified that one.
+// The marker is deliberately NOT a field: qualification is object identity, and
+// The marker is deliberately NOT a field: the guard of the DERIVED relation
+// route is object identity — a copy is a different object this owner never
+// qualified — never a shape difference. A derived Planning view is never
+// persisted: the PVR view stays sparse (no fabricated `work_id` /
+// `action_token`), and the PA view only became shape-complete when the durable
+// Planning basis narrowed to head-only (S79-A-T01), so shape is not a guard on
+// either side.
+//
+// The durable route's input contract is durable facts — the facts read from the
+// MES snapshot — and Planning facts are NOT persistable: planning-owner.md
+// planning-acceptance-succession says new PVR/PA are never written as MES
+// durable facts, so there is no production writer of a head-only durable
+// planning fact. A rebuilt view re-declared as a durable input is therefore
+// indistinguishable from a durable fact by shape and is not refused here by
+// identity; the owner only judges relation SOURCE (see
+// `execute/effective-outcome.ts#assertPlanningRelationSource`).
+//
+// Retained legacy PVR/PA facts (complete head/branch/worktree basis) stay
+// read-only compatible and are accepted under exactly the pre-narrowing rules.
+//
+// No JSON clone, spread, `structuredClone`, JSON round-trip, non-enumerable copy
+// or Symbol copy carries the qualification either way.
 // Qualification is:
 //   - produced ONLY here, after the Git-backed read + rebuild completed;
 //   - bound to the FINAL relation content (deeply frozen), so a consumer can
@@ -847,8 +921,14 @@ export function resolveEvidenceBindingViews(
   binding: MesEvidenceBinding,
   authorityRefs: readonly string[],
 ): MesFactEnvelope[] {
-  // Deterministic processing order over the named exact refs.
-  const refs = [...binding.evidence_refs].sort((a, b) => (evidenceRefIdentity(a) < evidenceRefIdentity(b) ? -1 : 1));
+  // Deterministic processing order over the named exact refs. The SAME exact
+  // ref (commit + path + sha256) named twice is ONE source, never two carriers:
+  // after the S111 single-unit cutover one unit is the PVR AND the PA carrier,
+  // so a caller listing it under both roles must not manufacture an identity
+  // duplicate that the succession resolver would read as two tips.
+  const uniqueRefs = new Map<string, MesEvidenceRef>();
+  for (const ref of binding.evidence_refs) uniqueRefs.set(`${ref.commit}@${evidenceRefIdentity(ref)}`, ref);
+  const refs = [...uniqueRefs.values()].sort((a, b) => (evidenceRefIdentity(a) < evidenceRefIdentity(b) ? -1 : 1));
   const rebuild: EvidenceViewRebuild = { views: [], independentVerificationIds: new Set<string>() };
 
   for (const ref of refs) {
@@ -864,7 +944,7 @@ export function resolveEvidenceBindingViews(
       scope: readScope,
       trusted_source_refs: evidenceBindingTrustedSourceSet(refs),
     });
-    appendUnitViews(rebuild, unit, binding);
+    appendUnitViews(rebuild, unit, binding, parsedPath.unitId);
   }
 
   // (S43-A-T01) The exact read + rebuild completed: the returned Planning
@@ -890,7 +970,7 @@ export function rebuildEvidenceBindingViews(
   }
   const rebuild: EvidenceViewRebuild = { views: [], independentVerificationIds: new Set<string>() };
   for (const unit of units) {
-    appendUnitViews(rebuild, unit, binding);
+    appendUnitViews(rebuild, unit, binding, projectedCarrierUnitId(unit, binding));
   }
   // (S43-A-T01 / PO-S43-A-03) Projection only: the SAME relations, but NOT
   // source-qualified — caller-supplied unit inputs prove a relation shape, never
@@ -956,7 +1036,7 @@ export function rebuildEvidenceBindingViews(
  * context the ONE materializer hands to the shared predicate for a legal
  * `execute.stage_review` non-`PASS` operational Finding.
  *
- * The owner rule (.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner
+ * The owner rule (.agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner
  * evidence_binding ④「跨源占用的适用边界」) exempts exactly that Finding from the
  * cross-source occupancy hit its own declared (already published) Review unit
  * necessarily produces: the unit is the SAME Review identity's second carrier
@@ -1085,7 +1165,12 @@ function declaredSourceRefs(blob: Buffer, relative: string): string[] {
 // Controlled archive location of published units (S39-A-T01 / PO-S39-A-01/06/07)
 // ---------------------------------------------------------------------------
 
-const ARCHIVE_LAYOUT_PREFIX = 'delivery/archive/';
+/**
+ * The controlled archive root (`delivery/archive/`, WITH its trailing slash).
+ * ONE declaration: the archive resolver and the cycle-scoped provenance discovery
+ * read (S100-A-T02) read exactly the same prefix.
+ */
+export const ARCHIVE_LAYOUT_PREFIX = 'delivery/archive/';
 const STAGE_LAYOUT_PREFIX = 'delivery/stages/';
 /** EXACTLY the artifact-archive boundary's closed cycle-key path segment rule. */
 const ARCHIVE_CYCLE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -1204,11 +1289,59 @@ function tryLsTreeMap(
   return { ok: true, map };
 }
 
+/**
+ * (S49-A-T01 / PO-S49-A-04/07) THE archive-position mapping — the single owner the
+ * three consumers share (reader, publish guard, Review-path predicate): one
+ * archive-relative path is read under EXACTLY TWO closed prefixes of its Stage,
+ *
+ *  · retained `<cycle-key>/<stage>/<stage-relative>` — readable history, and the
+ *    reading a cycle key literally equal to the Stage id resolves to;
+ *  · current  `<stage>/<stage-relative>`            — the controlled archive target.
+ *
+ * The retained prefix wins for `<stage>/<stage>/<relative>` (the collision leg),
+ * so a segment's SHAPE is never the discriminator and no layout is silently
+ * preferred. Uniqueness over the whole candidate set is `resolveArchivedUnitLocations`'
+ * job; this function only maps ONE path.
+ */
+export function mapArchivedStagePath(
+  archiveRelativePath: string,
+  stage: string,
+): { readonly prefix: string; readonly stageRelative: string } | undefined {
+  const segments = archiveRelativePath.split('/');
+  if (segments.length >= 3 && segments[1] === stage) {
+    return { prefix: `${segments[0]}/${stage}`, stageRelative: segments.slice(2).join('/') };
+  }
+  if (segments.length >= 2 && segments[0] === stage) {
+    return { prefix: stage, stageRelative: segments.slice(1).join('/') };
+  }
+  return undefined;
+}
+
+/**
+ * (S49-A-T01 / PO-S49-A-04) Does ONE candidate archive prefix carry EXACTLY the
+ * pre-image of the archive event — same suffix set, same blob, same mode? This is
+ * the uniqueness oracle the layout discrimination closes over; nothing about a
+ * path segment's shape participates.
+ */
+function archiveLayoutMatchesPreImage(
+  moved: ReadonlyMap<string, { readonly mode: string; readonly blob: string }>,
+  retained: ReadonlyMap<string, { readonly mode: string; readonly blob: string }>,
+): boolean {
+  if (moved.size !== retained.size) return false;
+  for (const [suffix, retainedEntry] of retained) {
+    const movedEntry = moved.get(suffix);
+    if (movedEntry === undefined) return false;
+    if (movedEntry.mode !== retainedEntry.mode || movedEntry.blob !== retainedEntry.blob) return false;
+  }
+  return true;
+}
+
 export function resolveArchivedUnitLocations(
   root: string,
   head: string,
   dirPrefix: string,
   retainedPaths: readonly string[],
+  options?: { readonly scope?: 'read' | 'cycle-bucket' },
 ): ArchivedUnitLocationResult {
   // A delivery-level layout (`delivery/evidence/<cycle>/project-ready`) is
   // never part of a Stage archive; the artifact-archive boundary only moves
@@ -1217,7 +1350,10 @@ export function resolveArchivedUnitLocations(
 
 
   const retained = new Set(retainedPaths);
-  const candidates = new Map<string, { readonly archivedPath: string; readonly blob: string; readonly mode: string }>();
+  const candidates = new Map<
+    string,
+    { readonly archivedPath: string; readonly blob: string; readonly mode: string; readonly prefix: string }
+  >();
   const stageSegment = dirPrefix.slice(STAGE_LAYOUT_PREFIX.length).split('/')[0];
   // A stage segment that is not a canonical Stage id names no controlled archive
   // position at all (a P5 archive always keys its Stage dir by `S<digits>`).
@@ -1232,6 +1368,19 @@ export function resolveArchivedUnitLocations(
     if (readCycle === undefined) return false;
     const cyclePrefix = `evidence/${readCycle}`;
     return stageRelative === cyclePrefix || stageRelative.startsWith(`${cyclePrefix}/`);
+  };
+  /**
+   * (S49-A-T01 / PO-S49-A-04) The TWO closed archive prefixes of this Stage, as
+   * archive-relative path prefixes: the retained `<cycle-key>/<stage>` history and
+   * the current `<stage>` target. `<key>` is NEVER guessed from a segment's SHAPE
+   * — a canonical cycle key may literally equal the Stage id — so both prefixes
+   * are enumerated as candidates and the verification below decides which one a
+   * tree really is.
+   */
+  const layoutPrefixesOf = (keyName: string): string[] => {
+    const prefixes = [`${keyName}/${stageSegment}`];
+    if (keyName === stageSegment) prefixes.push(stageSegment);
+    return prefixes;
   };
   // (SR-S39-05) RELATION-BOUNDED METADATA READ: the archive provenance log is the
   // only Stage-bounded way to learn which archive COMMITS touch this read's
@@ -1260,7 +1409,11 @@ export function resolveArchivedUnitLocations(
         '--name-only',
         head,
         '--',
+        // (S49-A-T01) BOTH closed archive prefixes are stage-bounded here: the
+        // retained `<cycle-key>/<stage>/…` history and the current `<stage>/…`
+        // target. Neither is a wildcard over `delivery/archive`.
         `${ARCHIVE_LAYOUT_PREFIX}*/${stageSegment}/*`,
+        `${ARCHIVE_LAYOUT_PREFIX}${stageSegment}`,
       ],
       { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     ).toString();
@@ -1286,14 +1439,40 @@ export function resolveArchivedUnitLocations(
   }
   const commitsByKey = new Map<string, string[]>();
   const multiKeyCommits: { readonly commit: string; readonly keys: string[] }[] = [];
+  /**
+   * (S49-A-T01) The stage-relative suffixes one commit introduced, under EVERY
+   * closed prefix reading. A path is read under `<key>/<stage>/…` (retained
+   * history) AND under `<stage>/…` (current target); `<stage>/<stage>/…` is
+   * genuinely ambiguous — a lawful cycle key may equal the Stage id — so it is
+   * kept under both readings until the candidate/uniqueness verification below
+   * decides which layout a tree really is.
+   */
+  const stageLocalsByCommit = new Map<string, string[]>();
+  /**
+   * (S49-A-T01) Commits that moved a Stage-level carrier into the CURRENT
+   * `<stage>` target. `plan.md` is a necessary carrier of EVERY cycle read of that
+   * Stage, so such a commit is reconciled by every cycle read — including one
+   * whose own bucket the commit DELETED instead of archiving (a discovery-driven
+   * add-only view would read that as "never archived").
+   */
+  const commitsTouchingStageLevelTarget = new Set<string>();
   for (const logged of archiveLog) {
     const keys = new Set<string>();
+    const stageLocals: string[] = [];
     for (const addedPath of logged.paths) {
-      const segments = addedPath.slice(ARCHIVE_LAYOUT_PREFIX.length).split('/');
-      if (segments.length < 3) continue;
-      keys.add(segments[0]);
+      const archiveRelative = addedPath.slice(ARCHIVE_LAYOUT_PREFIX.length);
+      const mapped = mapArchivedStagePath(archiveRelative, stageSegment);
+      if (mapped === undefined) continue;
+      keys.add(mapped.prefix.split('/')[0]);
+      stageLocals.push(mapped.stageRelative);
+      // A Stage-level carrier of the CURRENT `<stage>` target is a necessary
+      // carrier of every cycle read of that Stage (see below).
+      if (mapped.prefix === stageSegment && !mapped.stageRelative.startsWith('evidence/')) {
+        commitsTouchingStageLevelTarget.add(logged.commit);
+      }
     }
     if (keys.size === 0) continue;
+    stageLocalsByCommit.set(logged.commit, [...(stageLocalsByCommit.get(logged.commit) ?? []), ...stageLocals]);
     if (keys.size > 1) {
       // Reported AFTER the bounded entry checks (see below) so a damaged in-scope
       // carrier is diagnosed as what it is instead of as a generic split.
@@ -1316,22 +1495,20 @@ export function resolveArchivedUnitLocations(
   // (S39-SR-01) The archive KEY is the cycle at which the archive happened; it is
   // NOT the identity of the units the commit carries. One controlled P5 archive
   // moves the Stage's whole retained dir in ONE commit, so Evidence published in
-  // an EARLIER cycle is physically carried under the LATER cycle's key. The Plan
-  // requires the `archive_cycle_key` naming and each unit's `delivery_cycle_id`
-  // to be verified SEPARATELY and never equated without proof; selecting the
-  // commits to reconcile by key equality alone would let a damaged cross-cycle
-  // archive read as healthy (a whole bucket disappears from the checked set).
+  // an EARLIER cycle is physically carried under the LATER cycle's key. Each
+  // unit's `delivery_cycle_id` is therefore verified separately and never equated
+  // with the archive key; selecting the commits to reconcile by key equality
+  // alone would let a damaged cross-cycle archive read as healthy (a whole bucket
+  // disappears from the checked set).
   const commitsArchivingReadCycle = new Set<string>();
   if (readCycle !== undefined) {
     const cyclePrefix = `${stagePrefix}/evidence/${readCycle}`;
     for (const logged of archiveLog) {
-      const carries = logged.paths.some((addedPath) => {
-        const segments = addedPath.slice(ARCHIVE_LAYOUT_PREFIX.length).split('/');
-        if (segments.length < 3) return false;
-        const stageLocal = `${stagePrefix}/${segments.slice(2).join('/')}`;
-        return stageLocal === cyclePrefix || stageLocal.startsWith(`${cyclePrefix}/`);
+      const carries = (stageLocalsByCommit.get(logged.commit) ?? []).some((stageLocal) => {
+        const stageLocalPath = `${stagePrefix}/${stageLocal}`;
+        return stageLocalPath === cyclePrefix || stageLocalPath.startsWith(`${cyclePrefix}/`);
       });
-      if (carries) commitsArchivingReadCycle.add(logged.commit);
+      if (carries || commitsTouchingStageLevelTarget.has(logged.commit)) commitsArchivingReadCycle.add(logged.commit);
     }
   }
   // (SR-S39-05) Only the keys this relation actually reaches are enumerated: a key
@@ -1391,81 +1568,118 @@ export function resolveArchivedUnitLocations(
     if (keyName.length === 0 || keyName.includes('/') || keyMeta[1] !== 'tree') continue;
     archiveKeys.push(keyName);
   }
-  const rawArchiveParts: string[] = [];
+  /**
+   * (S49-A-T01) Every HEAD entry of a candidate archive prefix, tagged with the
+   * prefix it was read through. The tag travels with the entry instead of being
+   * re-derived from segment counts, which cannot tell a `<stage>/<stage>/…`
+   * legacy collision from `<key>/<stage>/…`.
+   */
+  const rawArchiveEntries: { readonly prefix: string; readonly entry: string }[] = [];
+  const pushEntries = (prefix: string, output: string): void => {
+    for (const entry of output.split('\u0000')) {
+      if (entry.length > 0) rawArchiveEntries.push({ prefix, entry });
+    }
+  };
   // (SR-S39-05) A key is READ only when this read's relation reaches it: it is the
   // requested cycle's own key, a key whose commit carried this cycle's Evidence, or a
   // key that no `--diff-filter=A` event introduced (a rename-built key is damage this
   // read must still judge). Every other key belongs to an unrelated archive event and is
   // neither read nor judged (PO-S39-A-07 bounded read, E2E-52 pause only the necessary
   // source).
-  const enumerableKeys =
-    readCycle === undefined
-      ? archiveKeys
-      : archiveKeys.filter((keyName) => relevantKeySet.has(keyName) || !commitsByKey.has(keyName));
+  // (S49-A-T01 / PO-S49-A-04+07 repair) A top-level key is a candidate ONLY when
+  // (i) it IS this Stage's own current target tree, or (ii) the Stage-bounded
+  // provenance log attests it (some commit introduced `<key>/<stage>/…`).
+  // A key's SHAPE is never the discriminator: a lawful cycle key may be a
+  // canonical Stage id of ANOTHER Stage (`delivery/archive/S02/S01/…` is S01's
+  // retained-layout archive, not S02's target tree), so excluding Stage-id-shaped
+  // keys loses real archives and makes the three consumers disagree. Probing
+  // arbitrary keys (`delivery/archive/<k>/<stage>`) is equally wrong: in the
+  // current layout that reads an unrelated Stage's target tree (PO-S49-A-07(b)).
+  // The provenance log is read with LITERAL, Stage-bounded pathspecs, so the
+  // enumeration stays bounded by this Stage's own positions.
+  const attestedKeys = new Set<string>([stageSegment, ...commitsByKey.keys()]);
+  // A key with NO add event is damage this read must still judge (a rename-built
+  // key) — judged only when reading it cannot name another Stage's target tree:
+  // a Stage-id-shaped key that the log does not attest is exactly that other
+  // Stage's own `<stage>` tree, and probing it (`delivery/archive/<k>/<stage>`)
+  // would read an unrelated Stage's metadata (PO-S49-A-07(b), A05aa).
+  const judgedUnattestedKeys = archiveKeys.filter(
+    (keyName) => !attestedKeys.has(keyName) && !(ARCHIVE_STAGE_DIR_RE.test(keyName) && keyName !== stageSegment),
+  );
+  const candidateKeys = new Set<string>([...attestedKeys, ...judgedUnattestedKeys]);
+  const enumerableKeys = archiveKeys.filter(
+    (keyName) =>
+      candidateKeys.has(keyName) &&
+      (readCycle === undefined || relevantKeySet.has(keyName) || !commitsByKey.has(keyName)),
+  );
   for (const keyName of enumerableKeys.sort()) {
-    // (SR-S39-05) BOUNDED per-key read: only THIS cycle's Evidence subtree and the
-    // Stage-level layout are read. Another archived cycle of the same Stage is not
-    // this read's source, so its Evidence metadata is never enumerated (PO-S39-A-07
-    // bounded read). The Stage-level layout has no closed path set of its own, so
-    // its top level is listed and only non-`evidence` trees are recursed into —
-    // never into `evidence/`, which is another cycle's bucket.
-    const keyStagePrefix = `${ARCHIVE_LAYOUT_PREFIX}${keyName}/${stageSegment}`;
-    try {
-      if (readCycle === undefined) {
-        rawArchiveParts.push(
-          execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', head, '--', keyStagePrefix], {
-            cwd: root,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-          }).toString(),
-        );
-      } else {
-        rawArchiveParts.push(
-          execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', head, '--', `${keyStagePrefix}/evidence/${readCycle}`], {
-            cwd: root,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-          }).toString(),
-        );
-        const topLevel = execFileSync('git', ['ls-tree', '-z', '--full-tree', head, '--', `${keyStagePrefix}/`], {
-          cwd: root,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }).toString();
-        for (const topEntry of topLevel.split('\u0000')) {
-          if (topEntry.length === 0) continue;
-          const topTab = topEntry.indexOf('\t');
-          if (topTab <= 0) {
-            return archiveLocationFail(`the archived tree entry ${JSON.stringify(topEntry)} is not a closed Git tree entry`);
-          }
-          const topMeta = topEntry.slice(0, topTab).split(' ');
-          if (topMeta.length !== 3) {
-            return archiveLocationFail(`the archived tree entry ${JSON.stringify(topEntry)} is not a closed Git tree entry`);
-          }
-          const topPath = topEntry.slice(topTab + 1);
-          const topName = topPath.slice(keyStagePrefix.length + 1);
-          if (topMeta[1] !== 'tree') {
-            rawArchiveParts.push(`${topEntry}\u0000`);
-            continue;
-          }
-          if (topName === 'evidence') continue;
-          rawArchiveParts.push(
-            execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', head, '--', topPath], {
+    for (const layoutPrefix of layoutPrefixesOf(keyName)) {
+      // (SR-S39-05) BOUNDED per-key read: only THIS cycle's Evidence subtree and the
+      // Stage-level layout are read. Another archived cycle of the same Stage is not
+      // this read's source, so its Evidence metadata is never enumerated (PO-S39-A-07
+      // bounded read). The Stage-level layout has no closed path set of its own, so
+      // its top level is listed and only non-`evidence` trees are recursed into —
+      // never into `evidence/`, which is another cycle's bucket.
+      const keyStagePrefix = `${ARCHIVE_LAYOUT_PREFIX}${layoutPrefix}`;
+      try {
+        if (readCycle === undefined) {
+          pushEntries(
+            layoutPrefix,
+            execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', head, '--', keyStagePrefix], {
               cwd: root,
               encoding: 'utf8',
               stdio: ['ignore', 'pipe', 'pipe'],
             }).toString(),
           );
+        } else {
+          pushEntries(
+            layoutPrefix,
+            execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', head, '--', `${keyStagePrefix}/evidence/${readCycle}`], {
+              cwd: root,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }).toString(),
+          );
+          const topLevel = execFileSync('git', ['ls-tree', '-z', '--full-tree', head, '--', `${keyStagePrefix}/`], {
+            cwd: root,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }).toString();
+          for (const topEntry of topLevel.split('\u0000')) {
+            if (topEntry.length === 0) continue;
+            const topTab = topEntry.indexOf('\t');
+            if (topTab <= 0) {
+              return archiveLocationFail(`the archived tree entry ${JSON.stringify(topEntry)} is not a closed Git tree entry`);
+            }
+            const topMeta = topEntry.slice(0, topTab).split(' ');
+            if (topMeta.length !== 3) {
+              return archiveLocationFail(`the archived tree entry ${JSON.stringify(topEntry)} is not a closed Git tree entry`);
+            }
+            const topPath = topEntry.slice(topTab + 1);
+            const topName = topPath.slice(keyStagePrefix.length + 1);
+            if (topMeta[1] !== 'tree') {
+              pushEntries(layoutPrefix, `${topEntry}\u0000`);
+              continue;
+            }
+            if (topName === 'evidence') continue;
+            pushEntries(
+              layoutPrefix,
+              execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', head, '--', topPath], {
+                cwd: root,
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+              }).toString(),
+            );
+          }
         }
+      } catch (error) {
+        return archiveLayoutUnreadable(
+          `the controlled archive layout ${JSON.stringify('delivery/archive')} at ${head} is not enumerable (git ls-tree failed: ${error instanceof Error ? error.message : String(error)}) — fail-closed, never treated as absent`,
+        );
       }
-    } catch (error) {
-      return archiveLayoutUnreadable(
-        `the controlled archive layout ${JSON.stringify('delivery/archive')} at ${head} is not enumerable (git ls-tree failed: ${error instanceof Error ? error.message : String(error)}) — fail-closed, never treated as absent`,
-      );
     }
   }
-  const rawArchive = rawArchiveParts.join('');
-  for (const entry of rawArchive.split('\u0000')) {
+  for (const { prefix, entry } of rawArchiveEntries) {
     if (entry.length === 0) continue;
     const tab = entry.indexOf('\t');
     if (tab <= 0) return archiveLocationFail(`the archived tree entry ${JSON.stringify(entry)} is not a closed Git tree entry`);
@@ -1473,18 +1687,17 @@ export function resolveArchivedUnitLocations(
     const archivedPath = entry.slice(tab + 1);
     if (meta.length !== 3) return archiveLocationFail(`the archived tree entry ${JSON.stringify(entry)} is not a closed Git tree entry`);
     const [mode, type, blob] = meta;
-    if (!archivedPath.startsWith(ARCHIVE_LAYOUT_PREFIX)) {
-      return archiveLocationFail(`the enumerable archive entry ${JSON.stringify(archivedPath)} is outside ${JSON.stringify(ARCHIVE_LAYOUT_PREFIX)}`);
+    const layoutMarker = `${ARCHIVE_LAYOUT_PREFIX}${prefix}/`;
+    if (!archivedPath.startsWith(layoutMarker)) {
+      return archiveLocationFail(`the enumerable archive entry ${JSON.stringify(archivedPath)} is outside ${JSON.stringify(layoutMarker)}`);
     }
-    const segments = archivedPath.slice(ARCHIVE_LAYOUT_PREFIX.length).split('/');
-    // `<cycle-key>/<stage>/<relative…>` — anything shallower is not a Stage
-    // archive position at all (a stray file directly under delivery/archive).
-    if (segments.length < 3) continue;
-    const [cycleKey, stage, ...suffix] = segments;
-    // Another Stage is neither read nor judged here (bounded read set).
-    if (stage !== stageSegment) continue;
-    const originalPath = `${stagePrefix}/${suffix.join('/')}`;
-    const stageRelative = suffix.join('/');
+    // `<stage>/<relative…>` and `<cycle-key>/<stage>/<relative…>` are the only two
+    // closed shapes; anything shallower is not a Stage archive position at all (a
+    // stray file directly under delivery/archive).
+    const stageRelative = archivedPath.slice(layoutMarker.length);
+    if (stageRelative.length === 0) continue;
+    const cycleKey = prefix === stageSegment ? stageSegment : prefix.slice(0, prefix.indexOf('/'));
+    const originalPath = `${stagePrefix}/${stageRelative}`;
     const inCycleBucket = inCycleBucketOf(stageRelative);
     // The Stage-level (non-Evidence) layout — `plan.md`, `evidence.md`, `slices/…`
     // — belongs to this Stage and is therefore part of this read's scope too.
@@ -1515,20 +1728,32 @@ export function resolveArchivedUnitLocations(
         `the controlled archive tree at ${head} carries a non-blob entry ${JSON.stringify(archivedPath)} (${type}) — fail-closed, never skipped`,
       );
     }
-    if (!ARCHIVE_CYCLE_KEY_RE.test(cycleKey) || !ARCHIVE_STAGE_DIR_RE.test(stage)) {
+    if (!ARCHIVE_CYCLE_KEY_RE.test(cycleKey) || !ARCHIVE_STAGE_DIR_RE.test(stageSegment)) {
       return archiveLocationFail(
-        `the archived position ${JSON.stringify(archivedPath)} carries a unit of this read scope but its archive key ${JSON.stringify(segments.slice(0, 2).join('/'))} is not a closed canonical artifact-archive key (<canonical cycle key>/<S\\d+>) — a damaged archive location is a typed no-write, never a silently skipped source`,
+        `the archived position ${JSON.stringify(archivedPath)} carries a unit of this read scope but its archive key ${JSON.stringify(prefix)} is not a closed canonical artifact-archive key (<canonical cycle key>/<S\\d+> or <S\\d+>) — a damaged archive location is a typed no-write, never a silently skipped source`,
       );
     }
     // Only this cycle's `.json` units are published Evidence carriers a read can
     // hand to the exact reader; Stage-level files are never Evidence units.
     if (!inCycleBucket) continue;
     if (!originalPath.endsWith('.json')) continue;
+    // (S73-A-T01 / PO-S73-A-03) The Review report ARTIFACT shares the stage/cycle
+    // evidence dir with the units but is not one: its basename can never be a
+    // unit identity, so an archive enumeration must skip it by name instead of
+    // failing closed on the artifact's own file name.
+    if (isReviewReportArtifactPath(originalPath)) continue;
     if (!(originalPath === dirPrefix || originalPath.startsWith(`${dirPrefix}/`))) continue;
     const prior = candidates.get(originalPath);
     if (prior !== undefined && prior.archivedPath !== archivedPath) {
+      // (S49-A-T01 / PO-S49-A-04) Two archive LAYOUTS carrying the same unit is
+      // the dual-prefix copy tree: candidate enumeration finds more than one
+      // satisfying prefix, which is a typed ambiguity — never a silent choice.
+      const ambiguity =
+        prior.prefix !== prefix
+          ? ` the two positions belong to DIFFERENT archive layouts (${JSON.stringify(prior.prefix)} and ${JSON.stringify(prefix)}) — a duplicated archive tree is a typed ambiguity, never a silent choice;`
+          : '';
       return archiveLocationFail(
-        `the same original published unit ${JSON.stringify(originalPath)} is carried by MORE THAN ONE archive position (${JSON.stringify(prior.archivedPath)} and ${JSON.stringify(archivedPath)}) — a duplicate/conflicting archive location is a typed no-write, never a silent choice`,
+        `the same original published unit ${JSON.stringify(originalPath)} is carried by MORE THAN ONE archive position (${JSON.stringify(prior.archivedPath)} and ${JSON.stringify(archivedPath)});${ambiguity} a duplicate/conflicting archive location is a typed no-write`,
       );
     }
     if (retained.has(originalPath)) {
@@ -1536,7 +1761,7 @@ export function resolveArchivedUnitLocations(
         `the published unit ${JSON.stringify(originalPath)} is carried BOTH at its retained layout and at ${JSON.stringify(archivedPath)} at ${head} — a retained/archived ambiguity is a typed no-write, never a silent choice`,
       );
     }
-    candidates.set(originalPath, { archivedPath, blob, mode });
+    candidates.set(originalPath, { archivedPath, blob, mode, prefix });
   }
   // (SR-S39-05 order) The multi-key failure is reported AFTER the bounded entry
   // checks, so a damaged in-scope carrier is diagnosed as what it is (an illegal
@@ -1686,30 +1911,29 @@ export function resolveArchivedUnitLocations(
   // (SR-S39-05) The relevance set above already decided which archive commits and
   // keys this read owns; the reconciliation below only consumes that decision.
 
-  // (S39-A-T01 F5) The "ONE artifact-archive commit" identity is a property of
-  // the (Stage, cycle) BUCKET: a controlled P5 archive moves the Stage's whole
-  // retained dir in ONE `artifact-archive` commit, so a bucket split across
-  // commits (per file, per family) is not a controlled archive. Buckets are
-  // INDEPENDENT: a LATER archive of the same Stage under another cycle key is a
-  // different bucket and never pollutes this read.
-  for (const key of relevantKeys) {
-    const commits = commitsByKey.get(key) as string[];
-    if (commits.length <= 1) continue;
-    const examples = commits.slice(0, 2).map((commit) => {
-      const logged = archiveLog.find((candidate) => candidate.commit === commit) as { paths: string[] };
-      return `${JSON.stringify(logged.paths[0])} (${commit})`;
-    });
-    return archiveLocationFail(
-      `the archived entries of Stage ${JSON.stringify(stageSegment)} for delivery cycle ${JSON.stringify(key)} at ${head} are carried by ${commits.length} different commits (${[...commits].sort().join(', ')}), e.g. ${examples.join(' and ')}; a controlled full-Stage archive must be carried by ONE artifact-archive commit — a per-file/per-family split archive is a typed no-write, never a complete Stage archive`,
-    );
-  }
-
   // (S39-A-T01 F3) Provenance SHAPE tripwire: a controlled archive is an
   // `artifact-archive: <stage>` boundary commit (git-boundary.ts). A hand-rolled
   // rename that bypasses the P5 write-side checks is not a controlled archive
   // source. This proves the commit's SHAPE only — it says nothing about the
   // authority of whoever produced it.
-  const headArchiveTrees = new Map<string, Map<string, { readonly mode: string; readonly blob: string }>>();
+  //
+  // (S49-A-T01 / PO-S49-A-04) LAYOUT DISCRIMINATION = CANDIDATE ENUMERATION +
+  // UNIQUENESS. For every archive commit of this Stage both closed prefixes
+  // (`<cycle-key>/<stage>` and `<stage>`) are enumerated and each one is compared
+  // to the commit's OWN pre-image (the parent's Stage layout): exact suffix set,
+  // blob and mode. Exactly one matching prefix ⇒ that is the layout; two ⇒ typed
+  // ambiguity; none ⇒ the commit is not an archive of this Stage layout (a
+  // segment's SHAPE is never used as the discriminator, because a lawful cycle
+  // key may literally equal the Stage id).
+  interface ArchiveLayoutEvent {
+    readonly commit: string;
+    readonly parent: string;
+    readonly prefix: string;
+    readonly retainedBySuffix: ReadonlyMap<string, { readonly path: string; readonly mode: string; readonly blob: string }>;
+    readonly movedBySuffix: ReadonlyMap<string, { readonly path: string; readonly mode: string; readonly blob: string }>;
+  }
+  const archiveLayoutEvents: ArchiveLayoutEvent[] = [];
+  const commitsByLayoutPrefix = new Map<string, Set<string>>();
   for (const key of relevantKeys) {
     for (const commit of [...(commitsByKey.get(key) as string[])].sort()) {
       let subject: string;
@@ -1746,26 +1970,37 @@ export function resolveArchivedUnitLocations(
           `the parent of the archive commit ${commit} carrying Stage ${JSON.stringify(stageSegment)} is not readable (${error instanceof Error ? error.message : String(error)}) — fail-closed, never treated as absent`,
         );
       }
-      const archiveTree = tryLsTreeMap(root, commit, `${ARCHIVE_LAYOUT_PREFIX}${key}/${stageSegment}`);
-      if (!archiveTree.ok) {
-        return archiveLocationFail(
-          `the controlled archive layout of the archive commit ${commit} is not readable (${archiveTree.reason}) — fail-closed, never treated as absent`,
-        );
-      }
-      // The archive side `D`: every entry this commit carries under the trusted
-      // cycle key of THIS Stage, keyed by the stage-relative suffix.
-      const movedBySuffix = new Map<string, { readonly path: string; readonly mode: string; readonly blob: string }>();
-      for (const [archivedPath, meta] of archiveTree.map) {
-        const segments = archivedPath.slice(ARCHIVE_LAYOUT_PREFIX.length).split('/');
-        if (segments.length < 3 || segments[1] !== stageSegment || segments[0] !== key) continue;
-        const suffix = segments.slice(2).join('/');
-        if (movedBySuffix.has(suffix)) {
+      // Per candidate prefix: what THIS commit ADDED under it (the pre-image of the
+      // same prefix at the parent is subtracted, so an INCREMENTAL archive of the
+      // same Stage — a later move of newly retained content into the same
+      // `<stage>` tree — is read as its own move instead of as a rewrite).
+      const candidateMoves: { prefix: string; movedBySuffix: Map<string, { readonly path: string; readonly mode: string; readonly blob: string }> }[] = [];
+      for (const layoutPrefix of layoutPrefixesOf(key)) {
+        const marker = `${ARCHIVE_LAYOUT_PREFIX}${layoutPrefix}/`;
+        const prefixAtCommit = tryLsTreeMap(root, commit, `${ARCHIVE_LAYOUT_PREFIX}${layoutPrefix}`);
+        if (!prefixAtCommit.ok) {
           return archiveLocationFail(
-            `the archive commit ${commit} carries more than one archived position for the single stage-local path ${JSON.stringify(`${stagePrefix}/${suffix}`)}; a duplicated archive position is a typed no-write, never a pure rename`,
+            `the controlled archive layout of the archive commit ${commit} is not readable (${prefixAtCommit.reason}) — fail-closed, never treated as absent`,
           );
         }
-        movedBySuffix.set(suffix, { path: archivedPath, mode: meta.mode, blob: meta.blob });
+        const prefixAtParent = tryLsTreeMap(root, parent, `${ARCHIVE_LAYOUT_PREFIX}${layoutPrefix}`);
+        if (!prefixAtParent.ok) {
+          return archiveLocationFail(
+            `the pre-archive archive layout of ${commit}^1 is not readable (${prefixAtParent.reason}) — fail-closed, never treated as absent`,
+          );
+        }
+        const movedBySuffix = new Map<string, { readonly path: string; readonly mode: string; readonly blob: string }>();
+        for (const [archivedPath, meta] of prefixAtCommit.map) {
+          if (!archivedPath.startsWith(marker)) continue;
+          const suffix = archivedPath.slice(marker.length);
+          if (suffix.length === 0) continue;
+          if (prefixAtParent.map.has(archivedPath)) continue;
+          movedBySuffix.set(suffix, { path: archivedPath, mode: meta.mode, blob: meta.blob });
+        }
+        if (movedBySuffix.size === 0) continue;
+        candidateMoves.push({ prefix: layoutPrefix, movedBySuffix });
       }
+      if (candidateMoves.length === 0) continue;
       const retainedTree = tryLsTreeMap(root, parent, stagePrefix);
       if (!retainedTree.ok) {
         return archiveLocationFail(
@@ -1777,92 +2012,172 @@ export function resolveArchivedUnitLocations(
         if (!entryPath.startsWith(`${stagePrefix}/`)) continue;
         retainedBySuffix.set(entryPath.slice(stagePrefix.length + 1), { path: entryPath, mode: meta.mode, blob: meta.blob });
       }
-      const stillRetainedTree = tryLsTreeMap(root, commit, stagePrefix);
-      if (!stillRetainedTree.ok) {
+      // (S49-A-T01) A candidate prefix participates only when it reproduces at
+      // least one entry of its own pre-image; a prefix whose entries are all
+      // foreign to this Stage layout is a different layout, not damage (this is
+      // what keeps the `<stage>/<stage>/…` collision leg on the legacy prefix).
+      const overlapping = candidateMoves.filter((candidateMove) =>
+        [...candidateMove.movedBySuffix.keys()].some((suffix) => retainedBySuffix.has(suffix)),
+      );
+      if (overlapping.length === 0) continue;
+      const fullMatches = overlapping.filter((candidateMove) =>
+        archiveLayoutMatchesPreImage(candidateMove.movedBySuffix, retainedBySuffix),
+      );
+      if (fullMatches.length > 1) {
         return archiveLocationFail(
-          `the Stage layout of the archive commit ${commit} is not readable (${stillRetainedTree.reason}) — fail-closed, never treated as absent`,
+          `the archive commit ${commit} of Stage ${JSON.stringify(stageSegment)} at ${head} is carried by BOTH archive layouts (${fullMatches
+            .map((match) => JSON.stringify(match.prefix))
+            .sort()
+            .join(' and ')}); a duplicated archive tree satisfies more than one closed prefix, which is a typed ambiguity — never a silent choice`,
         );
       }
-      const stillRetained = [...stillRetainedTree.map.keys()].filter((entryPath) => entryPath.startsWith(`${stagePrefix}/`)).sort();
-      // (SR-S39-06) Completeness is a property of the WHOLE Stage archive event,
-      // not of the slice this read happens to consume: a commit that carries this
-      // cycle's Evidence while DELETING another cycle's retained bucket is not a
-      // controlled full-Stage pure rename, and accepting it would let damaged
-      // archive Evidence read as a healthy source (PO-S39-A-01/06). The retained
-      // side is the parent's own Stage layout (already Stage-bounded), so this
-      // judges no unrelated archive.
-      const buckets: { readonly label: string; readonly matches: (suffix: string) => boolean }[] = [
-        { label: 'the Stage layout', matches: () => true },
-      ];
-      for (const bucket of buckets) {
-        const retainedEntries = new Map([...retainedBySuffix].filter(([suffix]) => bucket.matches(suffix)));
-        const movedEntries = new Map([...movedBySuffix].filter(([suffix]) => bucket.matches(suffix)));
-        if (retainedEntries.size === 0 && movedEntries.size === 0) continue;
-        // (F10) A bucket that is NOT EMPTY before the archive and carries NOTHING
-        // in it was DELETED, not archived. This is the gap a discovery-driven
-        // check can never see: no record at all means no comparison at all.
-        if (retainedEntries.size > 0 && movedEntries.size === 0) {
-          return archiveLocationFail(
-            `the archive commit ${commit} of Stage ${JSON.stringify(stageSegment)} under the trusted cycle key ${JSON.stringify(key)} moves NOTHING of ${bucket.label} while its parent ${parent} carries ${retainedEntries.size} entries (e.g. ${[...retainedEntries.keys()]
-              .sort()
-              .slice(0, 2)
-              .map((suffix) => JSON.stringify(`${stagePrefix}/${suffix}`))
-              .join(', ')}); a bucket that was DELETED instead of archived is a typed no-write, never a complete Stage archive — an entry that was never moved is a PARTIAL archive`,
-          );
-        }
-        for (const [suffix, moved] of movedEntries) {
-          if (!retainedEntries.has(suffix)) {
-            return archiveLocationFail(
-              `the archive commit ${commit} carries the archived entry ${JSON.stringify(moved.path)} whose stage-local path ${JSON.stringify(`${stagePrefix}/${suffix}`)} does not exist in its parent ${parent} for ${bucket.label}; an EXTRA (smuggled) archived entry is a typed no-write, never a complete archive of that layout`,
-            );
-          }
-        }
-        const leftovers = stillRetained.filter((entryPath) => bucket.matches(entryPath.slice(stagePrefix.length + 1)));
-        if (leftovers.length > 0) {
-          return archiveLocationFail(
-            `the archive commit ${commit} still carries the retained entry ${JSON.stringify(leftovers[0])}${leftovers.length > 1 ? ` (and ${leftovers.length - 1} more)` : ''} of ${bucket.label}; the whole bucket must be GONE in the archive commit itself — a copy-then-archive is a typed no-write, never a pure rename`,
-          );
-        }
-        for (const [suffix, meta] of retainedEntries) {
-          const moved = movedEntries.get(suffix);
-          if (moved === undefined) {
-            return archiveLocationFail(
-              `the retained entry ${JSON.stringify(meta.path)} of ${bucket.label} is not carried by the archive commit ${commit} — an entry that was never moved is a PARTIAL archive, a typed no-write, never a complete Stage archive`,
-            );
-          }
-          if (moved.mode !== meta.mode || moved.blob !== meta.blob) {
-            return archiveLocationFail(
-              `the archived entry ${JSON.stringify(moved.path)} of the archive commit ${commit} is ${moved.mode} ${moved.blob} but its retained pre-image ${parent}:${meta.path} is ${meta.mode} ${meta.blob} — a blob/mode difference inside the archive commit is a typed no-write, never a rewritten identity`,
-            );
-          }
-        }
-        let headArchiveTree = headArchiveTrees.get(key);
-        if (headArchiveTree === undefined) {
-          const headTree = tryLsTreeMap(root, head, `${ARCHIVE_LAYOUT_PREFIX}${key}/${stageSegment}`);
-          if (!headTree.ok) {
-            return archiveLocationFail(
-              `the controlled archive layout ${JSON.stringify(ARCHIVE_LAYOUT_PREFIX)} at ${head} is not readable (${headTree.reason}) — fail-closed, never treated as absent`,
-            );
-          }
-          headArchiveTree = headTree.map;
-          headArchiveTrees.set(key, headArchiveTree);
-        }
-        // (S39-A-T01 F4b) Every carrier the archive commit introduced must still
-        // be AT the read head, byte- and mode-identical: a carrier removed or
-        // rewritten after the archive is damaged archive Evidence, never "absent".
-        for (const [, moved] of movedEntries) {
-          const atHead = headArchiveTree.get(moved.path);
-          if (atHead === undefined) {
-            return archiveLocationFail(
-              `the archived carrier ${JSON.stringify(moved.path)} of the archive commit ${commit} is MISSING at the read head ${head}; an archived entry removed after the archive commit is damaged archive Evidence (its accepted-stage support/closure source is not readable) — a typed no-write, never treated as absent`,
-            );
-          }
-          if (atHead.mode !== moved.mode || atHead.blob !== moved.blob) {
-            return archiveLocationFail(
-              `the archived carrier ${JSON.stringify(moved.path)} is ${atHead.mode} ${atHead.blob} at ${head} but ${moved.mode} ${moved.blob} at its archive commit ${commit}; an archived entry rewritten after the archive commit is damaged archive Evidence — a typed no-write, never the same source`,
-            );
-          }
-        }
+      // Exactly one exact match ⇒ the layout. Zero ⇒ the commit moved entries of
+      // this pre-image without reproducing it (a partial / smuggled / rewritten
+      // archive) and the structural checks below diagnose it precisely.
+      const chosen =
+        fullMatches[0] ??
+        [...overlapping].sort((left, right) => {
+          const leftOverlap = [...left.movedBySuffix.keys()].filter((suffix) => retainedBySuffix.has(suffix)).length;
+          const rightOverlap = [...right.movedBySuffix.keys()].filter((suffix) => retainedBySuffix.has(suffix)).length;
+          return rightOverlap - leftOverlap || (left.prefix < right.prefix ? -1 : left.prefix > right.prefix ? 1 : 0);
+        })[0];
+      const knownCommits = commitsByLayoutPrefix.get(chosen.prefix) ?? new Set<string>();
+      knownCommits.add(commit);
+      commitsByLayoutPrefix.set(chosen.prefix, knownCommits);
+      archiveLayoutEvents.push({
+        commit,
+        parent,
+        prefix: chosen.prefix,
+        retainedBySuffix,
+        movedBySuffix: chosen.movedBySuffix,
+      });
+    }
+  }
+
+  // (S39-A-T01 F5 / S49-A-T01) BUCKET-scoped single-commit identity. A RETAINED
+  // `<cycle-key>/<stage>` prefix names exactly ONE archive event, so all of its
+  // entries must come from ONE commit. The `<stage>` target is one Stage-directory
+  // move per commit (its carriers are bounded by the per-unit add-commit check and
+  // by the exact pre-image comparison above), so incremental archives of the same
+  // Stage are separate moves, never a split of one bucket.
+  for (const [prefix, commits] of [...commitsByLayoutPrefix.entries()].sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  )) {
+    if (!prefix.includes('/')) continue;
+    if (commits.size <= 1) continue;
+    const examples = [...commits].slice(0, 2).map((commit) => {
+      const logged = archiveLog.find((candidate) => candidate.commit === commit) as { paths: string[] };
+      return `${JSON.stringify(logged.paths[0])} (${commit})`;
+    });
+    return archiveLocationFail(
+      `the archived entries of Stage ${JSON.stringify(stageSegment)} for the retained archive key ${JSON.stringify(prefix)} at ${head} are carried by ${commits.size} different commits (${[...commits].sort().join(', ')}), e.g. ${examples.join(' and ')}; a controlled full-Stage archive must be carried by ONE artifact-archive commit — a per-file/per-family split archive is a typed no-write, never a complete Stage archive`,
+    );
+  }
+
+  const headArchiveTrees = new Map<string, Map<string, { readonly mode: string; readonly blob: string }>>();
+  for (const event of archiveLayoutEvents) {
+    const { commit, parent, prefix, retainedBySuffix, movedBySuffix } = event;
+    const stillRetainedTree = tryLsTreeMap(root, commit, stagePrefix);
+    if (!stillRetainedTree.ok) {
+      return archiveLocationFail(
+        `the Stage layout of the archive commit ${commit} is not readable (${stillRetainedTree.reason}) — fail-closed, never treated as absent`,
+      );
+    }
+    const stillRetained = [...stillRetainedTree.map.keys()].filter((entryPath) => entryPath.startsWith(`${stagePrefix}/`)).sort();
+    // (SR-S39-06) Completeness is a property of the WHOLE Stage archive event,
+    // not of the slice this read happens to consume: a commit that carries this
+    // cycle's Evidence while DELETING another cycle's retained bucket is not a
+    // controlled full-Stage pure rename, and accepting it would let damaged
+    // archive Evidence read as a healthy source (PO-S39-A-01/06). The retained
+    // side is the parent's own Stage layout (already Stage-bounded), so this
+    // judges no unrelated archive.
+    const bucketLabel = 'the Stage layout';
+    // (F10) A bucket that is NOT EMPTY before the archive and carries NOTHING
+    // in it was DELETED, not archived.
+    if (retainedBySuffix.size > 0 && movedBySuffix.size === 0) {
+      return archiveLocationFail(
+        `the archive commit ${commit} of Stage ${JSON.stringify(stageSegment)} under the archive layout ${JSON.stringify(prefix)} moves NOTHING of ${bucketLabel} while its parent ${parent} carries ${retainedBySuffix.size} entries; a bucket that was DELETED instead of archived is a typed no-write, never a complete Stage archive — an entry that was never moved is a PARTIAL archive`,
+      );
+    }
+    for (const [suffix, moved] of movedBySuffix) {
+      if (!retainedBySuffix.has(suffix)) {
+        return archiveLocationFail(
+          `the archive commit ${commit} carries the archived entry ${JSON.stringify(moved.path)} whose stage-local path ${JSON.stringify(`${stagePrefix}/${suffix}`)} does not exist in its parent ${parent} for ${bucketLabel}; an EXTRA (smuggled) archived entry is a typed no-write, never a complete archive of that layout`,
+        );
+      }
+    }
+    const stillRetainedSuffixes = new Set(stillRetained.map((entryPath) => entryPath.slice(stagePrefix.length + 1)));
+    const leftovers = [...retainedBySuffix.keys()].filter((suffix) => stillRetainedSuffixes.has(suffix));
+    if (leftovers.length > 0) {
+      return archiveLocationFail(
+        `the archive commit ${commit} still carries the retained entry ${JSON.stringify(`${stagePrefix}/${leftovers[0]}`)}${leftovers.length > 1 ? ` (and ${leftovers.length - 1} more)` : ''} of ${bucketLabel}; the whole bucket must be GONE in the archive commit itself — a copy-then-archive is a typed no-write, never a pure rename`,
+      );
+    }
+    for (const [suffix, meta] of retainedBySuffix) {
+      const moved = movedBySuffix.get(suffix);
+      if (moved === undefined) {
+        return archiveLocationFail(
+          `the retained entry ${JSON.stringify(meta.path)} of ${bucketLabel} is not carried by the archive commit ${commit} — an entry that was never moved is a PARTIAL archive, a typed no-write, never a complete Stage archive`,
+        );
+      }
+      if (moved.mode !== meta.mode || moved.blob !== meta.blob) {
+        return archiveLocationFail(
+          `the archived entry ${JSON.stringify(moved.path)} of the archive commit ${commit} is ${moved.mode} ${moved.blob} but its retained pre-image ${parent}:${meta.path} is ${meta.mode} ${meta.blob} — a blob/mode difference inside the archive commit is a typed no-write, never a rewritten identity`,
+        );
+      }
+    }
+    let headArchiveTree = headArchiveTrees.get(prefix);
+    if (headArchiveTree === undefined) {
+      const headTree = tryLsTreeMap(root, head, `${ARCHIVE_LAYOUT_PREFIX}${prefix}`);
+      if (!headTree.ok) {
+        return archiveLocationFail(
+          `the controlled archive layout ${JSON.stringify(ARCHIVE_LAYOUT_PREFIX)} at ${head} is not readable (${headTree.reason}) — fail-closed, never treated as absent`,
+        );
+      }
+      headArchiveTree = headTree.map;
+      headArchiveTrees.set(prefix, headArchiveTree);
+    }
+    // (S39-A-T01 F4b) Every carrier the archive commit introduced must still
+    // be AT the read head, byte- and mode-identical: a carrier removed or
+    // rewritten after the archive is damaged archive Evidence, never "absent".
+    for (const [suffix, moved] of movedBySuffix) {
+      // (S49-A-T01 / PO-S39-A-07 bounded read) A cycle-scoped read owns its own
+      // Evidence bucket: one controlled Stage-directory move can carry several
+      // cycles, and damage inside one cycle's bucket refuses THAT cycle's read
+      // only, never its neighbours'. Stage-level carriers (`plan.md`, …) belong to
+      // EVERY cycle of the Stage — a later cycle legitimately re-creates them, and
+      // their move was already judged by the archive COMMIT's own completeness and
+      // pre-image checks above — so they are not this read's head-level question.
+      // … but when the SAME archive event carried THIS cycle's Evidence, its
+      // Stage-level carriers are that cycle's own support source, so damage there
+      // is this read's damage (A05x) — the bound is the read's own cycle, not the
+      // directory name.
+      const carriedReadCycle =
+        readCycle !== undefined &&
+        (stageLocalsByCommit.get(commit) ?? []).some((stageLocal) =>
+          stageLocal === `evidence/${readCycle}` || stageLocal.startsWith(`evidence/${readCycle}/`),
+        );
+      // (rule 1) ANOTHER cycle's Evidence carriers are never this read's source.
+      if (readCycle !== undefined && suffix.startsWith('evidence/') && !inCycleBucketOf(suffix)) continue;
+      // (rule 2) Stage-level carriers are judged only when this event carried this
+      // cycle's own Evidence (see above).
+      if (readCycle !== undefined && !suffix.startsWith('evidence/') && !carriedReadCycle) continue;
+      // `scope: 'cycle-bucket'` asks ONLY about this cycle's Evidence bucket (the
+      // write-side guard's question: "is this (Stage, cycle) already archived?").
+      // The Stage-level layout (`plan.md`, an evidence-external carrier) is a
+      // carrier of EVERY cycle of the Stage, so a later cycle legitimately
+      // re-creates it; it must therefore not decide a cycle-scoped question.
+      if (options?.scope === 'cycle-bucket' && !inCycleBucketOf(suffix)) continue;
+      const atHead = headArchiveTree.get(moved.path);
+      if (atHead === undefined) {
+        return archiveLocationFail(
+          `the archived carrier ${JSON.stringify(moved.path)} of the archive commit ${commit} is MISSING at the read head ${head}; an archived entry removed after the archive commit is damaged archive Evidence (its accepted-stage support/closure source is not readable) — a typed no-write, never treated as absent`,
+        );
+      }
+      if (atHead.mode !== moved.mode || atHead.blob !== moved.blob) {
+        return archiveLocationFail(
+          `the archived carrier ${JSON.stringify(moved.path)} is ${atHead.mode} ${atHead.blob} at ${head} but ${moved.mode} ${moved.blob} at its archive commit ${commit}; an archived entry rewritten after the archive commit is damaged archive Evidence — a typed no-write, never the same source`,
+        );
       }
     }
   }
@@ -1883,7 +2198,13 @@ function scanScopeFacts(root: string, head: string, scopeEntry: OccupancyScope):
       reason: `the controlled Evidence layout ${JSON.stringify(scopeEntry.dirPrefix)} at ${head} is not enumerable (git ls-tree failed: ${error instanceof Error ? error.message : String(error)}) — fail-closed, never treated as an empty store`,
     };
   }
-  const paths = rawPaths.split('\n').map((line) => line.trim()).filter((line) => line.length > 0 && line.endsWith('.json'));
+  // The Review PASS report artifact shares the stage/cycle Evidence dir with the
+  // units (runtime.md review-result-contract) but is not a unit: the occupancy
+  // scan reads units only.
+  const paths = rawPaths
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && line.endsWith('.json') && !isReviewReportArtifactPath(line));
   // (S39-A-T01) A controlled Stage archive moves the retained layout away; the
   // archived position of a unit is the SAME source and is read through the
   // original stage-local ref, so an archived carrier can never be mistaken for

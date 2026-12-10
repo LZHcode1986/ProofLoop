@@ -14,7 +14,9 @@
  *
  * Closed set (template "Result envelope" canonical, term by term):
  *   - always-present: `execution_mode` (NORMAL | RECOVERY_REBASELINE),
- *     `actionToken` (opaque), `verdict` (PLAN_READY | FINDINGS | BLOCKED),
+ *     `actionToken` (opaque), `verdict` (branch-closed: Plan branch
+ *     PLAN_READY | FINDINGS | BLOCKED, Map-only branch
+ *     MAP_READY | FINDINGS | BLOCKED),
  *     `stage_id`, `candidate_plan_ref`, `project_stage_map_ref`,
  *     `accepted_plan_ref` (required and exactly `null` — pre-accept evidence),
  *     `prd_refs` (PRD handoff refs, read-only), `authority_refs`
@@ -36,6 +38,18 @@
  *     `claimed_route_code` value; a raw finding is only evidence — Brain
  *     arbitrates (FINDING_DISPOSITION) and replan/route; SPV never creates a
  *     durable finding and never dispatches.
+ *
+ * Map-only branch (template "Map-only 分支" / "Map-only Result"; PO-S67-A-01):
+ * the SAME dispatch packet and the SAME Result envelope carry a Map review —
+ * discriminated by `expected_result: MAP_READY` on the dispatch and by
+ * `candidate_plan_ref: null` on the Result, with no candidate Plan in
+ * existence. The Map-only packet keeps the §调度包 closed set and adds no
+ * field: `candidate_plan_ref` is exactly `null` and `scope.stage` names the
+ * same Stage as `stage_id` (coverage is NOT narrowed to that Stage). The
+ * Map-only Result keeps the always-present set minus `resultRef` (forbidden:
+ * evidence-only, no durable output), closes `verdict` to
+ * MAP_READY | FINDINGS | BLOCKED (never `PLAN_READY`), and keeps the
+ * FINDINGS/BLOCKED conditional set plus the `claimed_route_code` linkage.
  *
  * No MES writing, no routing, no dispatch: the module only declares a schema
  * and executes it (S15 Stage default discipline; entry no-write / no-route;
@@ -62,8 +76,23 @@ import { isCanonicalStageId } from '@proofloop/kernel';
 /** Closed `execution_mode` value set (template). */
 export const SPV_EXECUTION_MODES = ['NORMAL', 'RECOVERY_REBASELINE'] as const;
 
-/** Closed `verdict` value set (template "允许的结果"). */
+/** Closed Plan-branch `verdict` value set (template "允许的结果"). */
 export const SPV_VERDICTS = ['PLAN_READY', 'FINDINGS', 'BLOCKED'] as const;
+
+/**
+ * Closed Map-only `verdict` value set (template "Map-only Result"): the Plan
+ * branch's PASS verdict `PLAN_READY` is forbidden — a Map review never claims
+ * a Plan verdict; FINDINGS / BLOCKED keep the Plan branch values. The branch
+ * discriminant (`candidate_plan_ref` null vs. a root-relative candidate Plan
+ * ref) selects exactly one of the two closed sets.
+ */
+export const SPV_MAP_VERDICTS = ['MAP_READY', 'FINDINGS', 'BLOCKED'] as const;
+
+/**
+ * Union the Result schema DECLARES; `assertSpvResultClosedSet` narrows it to
+ * exactly one branch set above (declaration + linkage, one schema source).
+ */
+const SPV_RESULT_VERDICTS = ['PLAN_READY', 'MAP_READY', 'FINDINGS', 'BLOCKED'] as const;
 
 /** Closed `claimed_route_code` route-code set (template "claimed_route_code 语义"; null = PASS). */
 export const SPV_CLAIMED_ROUTE_CODES = ['PLAN_GAP', 'AUTHORITY_GAP', 'TECHNICAL_UNKNOWN', 'RUNTIME_BLOCKER'] as const;
@@ -89,6 +118,18 @@ function isGitHead(value: unknown): string | null {
 
 function isRootRelativeRef(value: unknown): string | null {
   return isCanonicalRootRelativeRef(value) ? null : 'Expected a canonical root-relative ref';
+}
+
+/**
+ * `candidate_plan_ref` value rule: the branch DISCRIMINANT (template
+ * "Map-only 分支" / "Map-only Result"). Presence stays required on both
+ * branches; only the VALUE tells them apart — exactly `null` on the Map-only
+ * branch (no candidate Plan exists yet), a root-relative candidate Thin Plan
+ * ref on the Plan branch. The branch/verdict linkage is enforced by the
+ * family executors (never derived, never reinterpreted).
+ */
+function isCandidatePlanRefOrNull(value: unknown): string | null {
+  return value === null ? null : isRootRelativeRef(value);
 }
 
 /** Reuse the repo-wide canonical Stage ID predicate (kernel validators; ^S\d+$). */
@@ -153,15 +194,27 @@ function isClosedRouteOrNull(value: unknown): string | null {
 // ---------------------------------------------------------------------------
 
 /**
- * `resultRef` presence by execution_mode (template "Result envelope"): NORMAL
- * is optional (omitted on the first legal submission — a durable ref is only
- * materialized later), RECOVERY_REBASELINE must be omitted before baseline —
- * a present `resultRef` on RECOVERY_REBASELINE fails closed.
+ * `resultRef` presence (template "Result envelope" / "Map-only Result"):
+ *   - NORMAL is optional (omitted on the first legal submission — a durable
+ *     ref is only materialized later);
+ *   - RECOVERY_REBASELINE must omit it before baseline;
+ *   - a Map-only result (`candidate_plan_ref: null`) FORBIDS it outright: the
+ *     Map Result is evidence-only and never pre-builds a durable output.
+ * A present `resultRef` in either forbidden case fails closed.
  */
 const resultRefPresence: EnvelopePresenceCondition = (received) =>
-  received.execution_mode === 'RECOVERY_REBASELINE' ? 'forbidden' : 'optional';
+  received.candidate_plan_ref === null || received.execution_mode === 'RECOVERY_REBASELINE'
+    ? 'forbidden'
+    : 'optional';
+
+/**
+ * The two PASS verdicts carry no non-success field (template "Result envelope"
+ * PLAN_READY / "Map-only Result" MAP_READY: the conditional set is forbidden);
+ * FINDINGS / BLOCKED REQUIRE the full set.
+ */
+const SPV_PASS_VERDICTS: readonly string[] = ['PLAN_READY', 'MAP_READY'];
 const nonSuccessConditionalPresence: EnvelopePresenceCondition = (received) =>
-  received.verdict === 'PLAN_READY' ? 'forbidden' : 'required';
+  typeof received.verdict === 'string' && SPV_PASS_VERDICTS.includes(received.verdict) ? 'forbidden' : 'required';
 
 // ---------------------------------------------------------------------------
 // SPV Result schema — one declaration, one executor.
@@ -174,9 +227,9 @@ const nonSuccessConditionalPresence: EnvelopePresenceCondition = (received) =>
 const SPV_RESULT_ALWAYS_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
   { name: 'execution_mode', presence: 'required', kind: { kind: 'enum', values: [...SPV_EXECUTION_MODES] } },
   { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
-  { name: 'verdict', presence: 'required', kind: { kind: 'enum', values: [...SPV_VERDICTS] } },
+  { name: 'verdict', presence: 'required', kind: { kind: 'enum', values: [...SPV_RESULT_VERDICTS] } },
   { name: 'stage_id', presence: 'required', kind: { kind: 'check', check: isCanonicalStageIdField } },
-  { name: 'candidate_plan_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'candidate_plan_ref', presence: 'required', kind: { kind: 'check', check: isCandidatePlanRefOrNull } },
   { name: 'project_stage_map_ref', presence: 'required', kind: { kind: 'check', check: isProjectStageMapRef } },
   { name: 'accepted_plan_ref', presence: 'required', kind: { kind: 'check', check: isNullAcceptedPlanRef } },
   {
@@ -262,12 +315,16 @@ export const SPV_RESUME_TARGET_FIELDS = declaredFieldNames(SPV_RESULT_SCHEMA, 'r
 
 /**
  * Same-source closed-set executor for the SPV Result kind: the T01 mechanism
- * declaration + the verdict ↔ claimed_route_code linkage rule (template
- * "claimed_route_code 语义"). BOTH construct (send-side self-check) and
- * validate (receive-side check) use this SAME executor, so SPV can never emit
- * nor Brain accept a result that the family validator rejects:
- *   - PLAN_READY → claimed_route_code must be null (a route code on PASS
- *     fails closed);
+ * declaration + the branch and verdict linkage rules (template "Map-only
+ * Result" / "claimed_route_code 语义"). BOTH construct (send-side self-check)
+ * and validate (receive-side check) use this SAME executor, so SPV can never
+ * emit nor Brain accept a result that the family validator rejects:
+ *   - the branch discriminant is `candidate_plan_ref`: `null` = Map-only
+ *     (verdict closed to MAP_READY | FINDINGS | BLOCKED), a root-relative ref
+ *     = Plan branch (verdict closed to PLAN_READY | FINDINGS | BLOCKED) — a
+ *     mixed result fails closed and is never reinterpreted;
+ *   - PLAN_READY / MAP_READY (the PASS verdicts) → claimed_route_code must be
+ *     null (a route code on PASS fails closed);
  *   - FINDINGS / BLOCKED → claimed_route_code must be a closed route code
  *     (null on non-PASS fails closed).
  *
@@ -277,22 +334,36 @@ function assertSpvResultClosedSet(value: unknown): EnvelopePayload {
   const envelope = SPV_RESULT_SCHEMA.validate(value);
   const verdict = envelope.verdict;
   const route = envelope.claimed_route_code;
-  if (verdict === 'PLAN_READY') {
+  const mapOnly = envelope.candidate_plan_ref === null;
+  const allowedVerdicts: readonly string[] = mapOnly ? SPV_MAP_VERDICTS : SPV_VERDICTS;
+  if (typeof verdict !== 'string' || !allowedVerdicts.includes(verdict)) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      `spv_result verdict ${JSON.stringify(verdict)} is not legal on the ${mapOnly ? 'Map-only (candidate_plan_ref: null)' : 'Plan'} branch`,
+      [
+        {
+          path: 'spv_result.verdict',
+          message: mapOnly
+            ? 'Map-only results accept only MAP_READY | FINDINGS | BLOCKED'
+            : 'Plan results accept only PLAN_READY | FINDINGS | BLOCKED',
+        },
+      ],
+    );
+  }
+  if (verdict === 'PLAN_READY' || verdict === 'MAP_READY') {
     if (route !== null) {
       throw new EnvelopeValidationError(
         'RESULT_INVALID',
-        `spv_result verdict PLAN_READY must carry claimed_route_code null, got ${JSON.stringify(route)}`,
-        [{ path: 'spv_result.claimed_route_code', message: 'PLAN_READY must not carry a claimed route code' }],
+        `spv_result verdict ${verdict} must carry claimed_route_code null, got ${JSON.stringify(route)}`,
+        [{ path: 'spv_result.claimed_route_code', message: `${verdict} must not carry a claimed route code` }],
       );
     }
-  } else {
-    if (typeof route !== 'string' || !(SPV_CLAIMED_ROUTE_CODES as readonly string[]).includes(route)) {
-      throw new EnvelopeValidationError(
-        'RESULT_INVALID',
-        `spv_result verdict ${JSON.stringify(verdict)} requires a closed claimed_route_code, got ${JSON.stringify(route)}`,
-        [{ path: 'spv_result.claimed_route_code', message: 'FINDINGS/BLOCKED require a closed claimed route code' }],
-      );
-    }
+  } else if (typeof route !== 'string' || !(SPV_CLAIMED_ROUTE_CODES as readonly string[]).includes(route)) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      `spv_result verdict ${JSON.stringify(verdict)} requires a closed claimed_route_code, got ${JSON.stringify(route)}`,
+      [{ path: 'spv_result.claimed_route_code', message: 'FINDINGS/BLOCKED require a closed claimed route code' }],
+    );
   }
   return envelope;
 }
@@ -336,8 +407,12 @@ const SPV_DISPATCH_TARGET_AGENTS = ['stage-plan-verifier'] as const;
 /** Closed SPV dispatch `caller` value (template §调度包). */
 const SPV_DISPATCH_CALLERS = ['brain'] as const;
 
-/** Closed SPV dispatch `expected_result` value (template §调度包). */
-const SPV_DISPATCH_EXPECTED_RESULTS = ['PLAN_READY'] as const;
+/**
+ * Closed SPV dispatch `expected_result` value (template §调度包 + "Map-only
+ * 分支"): the dispatch BRANCH discriminant — `PLAN_READY` is the existing Plan
+ * branch, `MAP_READY` is the Map-only branch (`candidate_plan_ref: null`).
+ */
+export const SPV_DISPATCH_EXPECTED_RESULTS = ['PLAN_READY', 'MAP_READY'] as const;
 
 /** `scope.candidate_only` is the literal `true` (template §调度包). */
 function isLiteralTrue(value: unknown): string | null {
@@ -353,7 +428,7 @@ export const SPV_DISPATCH_SCHEMA = defineEnvelopeSchema({
     { name: 'stage_id', presence: 'required', kind: { kind: 'check', check: isCanonicalStageIdField } },
     { name: 'project_root', presence: 'required', kind: { kind: 'string' } },
     { name: 'project_stage_map_ref', presence: 'required', kind: { kind: 'check', check: isProjectStageMapRef } },
-    { name: 'candidate_plan_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+    { name: 'candidate_plan_ref', presence: 'required', kind: { kind: 'check', check: isCandidatePlanRefOrNull } },
     { name: 'prd_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'check', check: isPrdRef } } },
     {
       name: 'authority_refs',
@@ -407,16 +482,60 @@ export const SPV_DISPATCH_GIT_BASIS_FIELDS = declaredFieldNames(SPV_DISPATCH_SCH
 export const SPV_DISPATCH_SCOPE_FIELDS = declaredFieldNames(SPV_DISPATCH_SCHEMA, 'scope');
 
 /**
+ * Same-source closed-set executor for the SPV dispatch kind: the T01 mechanism
+ * declaration + the dispatch branch linkage (template "Map-only 分支"). BOTH
+ * construct (Brain send side) and validate (SPV receive side) use this SAME
+ * executor:
+ *   - `expected_result: MAP_READY` is the Map-only branch: `candidate_plan_ref`
+ *     is exactly `null` (no candidate Plan exists yet) and `scope.stage` names
+ *     the same Stage as `stage_id` — coverage is NOT narrowed to that Stage;
+ *   - `expected_result: PLAN_READY` is the existing Plan branch: a
+ *     root-relative candidate Thin Plan ref is required.
+ * A mixed packet fails closed and is never reinterpreted.
+ *
+ * @throws {EnvelopeValidationError} on any closed-set violation.
+ */
+function assertSpvDispatchClosedSet(value: unknown): EnvelopePayload {
+  const envelope = SPV_DISPATCH_SCHEMA.validate(value);
+  const mapOnly = envelope.expected_result === 'MAP_READY';
+  const planRef = envelope.candidate_plan_ref;
+  if (mapOnly) {
+    if (planRef !== null) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `spv_dispatch expected_result MAP_READY requires candidate_plan_ref null, got ${JSON.stringify(planRef)}`,
+        [{ path: 'spv_dispatch.candidate_plan_ref', message: 'The Map-only branch reviews a Map, not a candidate Plan' }],
+      );
+    }
+    const scope = envelope.scope as { stage?: unknown } | null;
+    if (scope === null || typeof scope !== 'object' || scope.stage !== envelope.stage_id) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `spv_dispatch expected_result MAP_READY requires scope.stage === stage_id, got ${JSON.stringify(scope?.stage)} vs ${JSON.stringify(envelope.stage_id)}`,
+        [{ path: 'spv_dispatch.scope.stage', message: 'scope.stage must name the same Stage as stage_id' }],
+      );
+    }
+  } else if (planRef === null) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'spv_dispatch expected_result PLAN_READY requires a root-relative candidate_plan_ref',
+      [{ path: 'spv_dispatch.candidate_plan_ref', message: 'The Plan branch verifies a candidate Thin Plan' }],
+    );
+  }
+  return envelope;
+}
+
+/**
  * Fail-closed produce of the SEND content: validates the Brain's declared
  * §调度包 dispatch input through the single template declaration and returns
  * it UNTOUCHED — construct output always passes `validateSpvDispatchEnvelope`
  * and preserves every binding value byte for byte.
  */
 export function constructSpvDispatchEnvelope(input: unknown): EnvelopePayload {
-  return SPV_DISPATCH_SCHEMA.construct(input);
+  return assertSpvDispatchClosedSet(input);
 }
 
 /** Receive-side check: the same template declaration is the sole schema source. */
 export function validateSpvDispatchEnvelope(value: unknown): EnvelopePayload {
-  return SPV_DISPATCH_SCHEMA.validate(value);
+  return assertSpvDispatchClosedSet(value);
 }

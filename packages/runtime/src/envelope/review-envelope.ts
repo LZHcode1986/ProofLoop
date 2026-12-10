@@ -4,7 +4,7 @@
  *
  * The `review_result_envelope` (Reviewer → Brain structured verdict) is the
  * unique message kind of the Stage Review Contract:
- * `.agents/contracts/brain/stage-review.md`「Envelope schema」(STATIC-29 /
+ * `.agents/contracts/brain/automation/stage-review.md`「Envelope schema」(STATIC-29 /
  * tech-spec contracts §2.1.1). This module declares its closed field set
  * through the S15-A-T01 envelope mechanism — ONE declaration executed by the
  * SAME code path for both `construct` (Reviewer send side) and `validate`
@@ -167,6 +167,124 @@ function isPositiveFactCount(value: unknown): string | null {
     : 'Expected a positive integer fact count';
 }
 
+/**
+ * ONE per-Slice evidence ref of the composition input (stage-review.md「Required
+ * fields」): `<slice-id>:<evidence-ref>` — the Slice attribution is the Plan's
+ * own Slice identity grammar (`S<digits>-<GROUPS>`, with the MES_MAINTENANCE
+ * extra group) and the ref is a single non-empty token. A ref without an
+ * attribution (or an empty evidence ref) can never be composed back onto a
+ * planned Slice and fails closed.
+ */
+const SLICE_EVIDENCE_REF_RE = /^(S\d+-[A-Z]+(?:-[A-Z]+)?):(\S+)$/;
+
+function isSliceEvidenceRef(value: unknown): string | null {
+  return typeof value === 'string' && SLICE_EVIDENCE_REF_RE.test(value)
+    ? null
+    : 'Expected a `<slice-id>:<evidence-ref>` per-Slice evidence ref';
+}
+
+// ---------------------------------------------------------------------------
+// B2 / B3 carrier value rules (S73-A-T01 / PO-S73-A-01 / PO-S73-A-02).
+//
+// Owner: `.agents/contracts/brain/automation/stage-review.md`「Envelope schema」—
+// `enforcement_points: # required on PASS`（本轮新增 / 变更的每条验收义务一条）
+// and `non_blocking_observations: # required（可为空）`. The shapes below are the
+// CLOSED reading of those entries: a carrier entry that cannot name a real
+// obligation / enforcement point / carrying target is not a carrier at all, so
+// it fails closed here (the SAME declaration drives construct and validate).
+// RESOLVABILITY of a well-formed ref against a real Git tree is the artifact
+// leg's job (`evidence/review-report.ts`), because an envelope is produced
+// before any review commit exists.
+// ---------------------------------------------------------------------------
+
+/**
+ * Closed `non_blocking_observations[].binding` set (S112-A-T01 / PO-S112-A-01;
+ * `tech-spec/contracts.md#2.1.1` Review PASS 非阻断观察): an observation either
+ * binds a re-readable carrying obligation, or explicitly does not carry (with
+ * its reason). A retired `backlog` value is NOT a binding — a note that only
+ * points at a later-Stage backlog carries no obligation and closes nothing.
+ */
+export const REVIEW_OBSERVATION_BINDINGS = ['obligation', 'not_carried'] as const;
+export type ReviewObservationBinding = (typeof REVIEW_OBSERVATION_BINDINGS)[number];
+
+/** Closed `enforcement_points[]` entry fields (stage-review.md). */
+export const REVIEW_ENFORCEMENT_POINT_FIELDS: readonly string[] = ['obligation_ref', 'enforcement_point'];
+
+/** Closed `non_blocking_observations[]` entry fields (stage-review.md). */
+export const REVIEW_NON_BLOCKING_OBSERVATION_FIELDS: readonly string[] = [
+  'observation',
+  'source_ref',
+  'binding',
+  'target_ref',
+  'owner',
+  'stage',
+  'reason',
+];
+
+/**
+ * Split a `<root-relative path>#<anchor>` ref at its FIRST `#`.
+ */
+function splitRootRelativeRef(value: string): { readonly path: string; readonly anchor: string } | null {
+  const index = value.indexOf('#');
+  if (index < 0) return null;
+  const pathPart = value.slice(0, index);
+  const anchorPart = value.slice(index + 1);
+  if (pathPart.length === 0 || anchorPart.length === 0) return null;
+  return { path: pathPart, anchor: anchorPart };
+}
+
+/**
+ * A canonical accepted-Plan PO / Seam address: `<root-relative path>#<anchor>`.
+ *
+ * The envelope judges the ADDRESS SHAPE only — whether the ref really is an
+ * address of the CURRENT ACCEPTED PLAN is the publisher's membership judgment
+ * against the exact Plan blob (`OBLIGATION_COVERAGE`). A technical-authority
+ * entity ref is not an obligation address and is refused THERE, never here.
+ */
+function isCanonicalObligationRef(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return 'Expected a `<root-relative path>#<anchor>` obligation ref (the current accepted Plan PO/Seam address)';
+  }
+  const split = splitRootRelativeRef(value);
+  if (split === null || !isCanonicalRootRelativeRef(split.path)) {
+    return 'Expected a `<root-relative path>#<anchor>` obligation ref (the current accepted Plan PO/Seam address; membership is checked by the publisher against the exact Plan blob)';
+  }
+  return null;
+}
+
+/**
+ * An enforcement point: the root-relative file that enforces the obligation
+ * plus the symbol inside it (validator entry / static leg / inline assertion).
+ * A path-only string names no enforcement point and fails closed.
+ */
+function isCanonicalEnforcementPoint(value: unknown): string | null {
+  if (typeof value !== 'string') return 'Expected a `<root-relative path>#<symbol>` enforcement point';
+  const split = splitRootRelativeRef(value);
+  if (split === null || !isCanonicalRootRelativeRef(split.path)) {
+    return 'Expected a `<root-relative path>#<symbol>` enforcement point';
+  }
+  if (!/^\S+$/.test(split.anchor)) {
+    return 'Expected the enforcement-point symbol to be one non-empty token (validator entry / static leg / inline assertion)';
+  }
+  return null;
+}
+
+/**
+ * The observation source is THIS Stage Reviewer envelope, never a durable MES
+ * operational fact: CV has no observation channel (`runtime.md`
+ * review-result-contract), so a `mes:fact:*` identity can never be a Reviewer
+ * observation source and fails closed as a forged source.
+ */
+function isReviewerObservationSource(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0) {
+    return 'Expected the reviewer envelope source ref of this observation';
+  }
+  if (value.startsWith('mes:fact:')) {
+    return 'A MES operational fact identity is never an observation source (CV PASS observations have no observation channel; `result_ref` never stands in for a Reviewer observation)';
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Conditional presence (stage-review.md conditions, executed by the mechanism
 // for BOTH construct and validate).
@@ -183,6 +301,26 @@ const blockedReasonPresence: EnvelopePresenceCondition = (received) =>
 /** `maintenanceBinding` is required exactly under `MES_MAINTENANCE`. */
 const maintenanceBindingPresence: EnvelopePresenceCondition = (received) =>
   received.execution_mode === 'MES_MAINTENANCE' ? 'required' : 'forbidden';
+
+/**
+ * B2 carrier presence (stage-review.md: `enforcement_points: # required on
+ * PASS`): a PASS without the obligation→enforcement-point table is exactly the
+ * "机制建好、没人调用" shape the Stage Review must block; a non-PASS verdict may
+ * omit it (its evidence handoff is `finding_evidence_refs`).
+ */
+const enforcementPointsPresence: EnvelopePresenceCondition = (received) =>
+  received.verdict === 'PASS' ? 'required' : 'optional';
+
+/**
+ * B3 carrier entry presence (stage-review.md observation shape): `obligation`
+ * carries a resolvable `target_ref`; `not_carried` omits it and states
+ * its `reason` instead (an empty "不承接" without a basis is never accepted).
+ */
+const observationTargetPresence: EnvelopePresenceCondition = (received) =>
+  received.binding === 'not_carried' ? 'forbidden' : 'required';
+
+const observationReasonPresence: EnvelopePresenceCondition = (received) =>
+  received.binding === 'not_carried' ? 'required' : 'forbidden';
 
 // ---------------------------------------------------------------------------
 // ONE declaration (single schema source) — the following rules are executed
@@ -260,6 +398,50 @@ export const REVIEW_SCHEMA = defineEnvelopeSchema({
       kind: { kind: 'list', element: { kind: 'check', check: isRootRelativeRef } },
     },
     { name: 'evidence', presence: 'required', kind: { kind: 'string' } },
+    // (B2 / B3 carriers; owner: .agents/contracts/brain/automation/stage-review.md#Envelope schema)
+    // `enforcement_points` is required on PASS and `non_blocking_observations` is
+    // required (empty allowed) on every verdict: Brain transcribes the two arrays
+    // verbatim into the same-commit `review-report.json` artifact (see
+    // .agents/contracts/brain/automation/runtime.md#/entities/review-result-contract);
+    // they are NOT an Evidence basis entry and never a MES fact on the PASS path.
+    {
+      name: 'enforcement_points',
+      presence: enforcementPointsPresence,
+      kind: {
+        kind: 'list',
+        nonEmpty: true,
+        element: {
+          kind: 'object',
+          fields: [
+            // obligation_ref is a canonical accepted-Plan PO / Seam address
+            // (`<plan-ref>#<anchor>`); this envelope checks the address SHAPE
+            // only, while membership against the exact Plan blob belongs to the
+            // publisher (`OBLIGATION_COVERAGE`).
+            { name: 'obligation_ref', presence: 'required', kind: { kind: 'check', check: isCanonicalObligationRef } },
+            { name: 'enforcement_point', presence: 'required', kind: { kind: 'check', check: isCanonicalEnforcementPoint } },
+          ],
+        },
+      },
+    },
+    {
+      name: 'non_blocking_observations',
+      presence: 'required',
+      kind: {
+        kind: 'list',
+        element: {
+          kind: 'object',
+          fields: [
+            { name: 'observation', presence: 'required', kind: { kind: 'string' } },
+            { name: 'source_ref', presence: 'required', kind: { kind: 'check', check: isReviewerObservationSource } },
+            { name: 'binding', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_OBSERVATION_BINDINGS] } },
+            { name: 'target_ref', presence: observationTargetPresence, kind: { kind: 'check', check: isCanonicalObligationRef } },
+            { name: 'owner', presence: 'required', kind: { kind: 'string' } },
+            { name: 'stage', presence: 'required', kind: { kind: 'string' } },
+            { name: 'reason', presence: observationReasonPresence, kind: { kind: 'string' } },
+          ],
+        },
+      },
+    },
     { name: 'suggested_solution', presence: 'optional', kind: { kind: 'string' } },
     { name: 'reason', presence: blockedReasonPresence, kind: { kind: 'string' } },
     { name: 'suggested_owner', presence: 'required', kind: { kind: 'string' } },
@@ -343,8 +525,8 @@ function assertScopeModePairing(envelope: EnvelopePayload): void {
 /**
  * Cross-field closure (same-shape logic used by BOTH construct and validate —
  * single source): overall `verdict` ↔ three-axis closure, strictly per the
- * owner text (runtime.md review-result-contract; .agents/contracts/framework/
- * runtime.md「review-result-contract」)「overall verdict 遵守 no-masking：任一
+ * owner text (runtime.md review-result-contract;
+ * .agents/contracts/brain/automation/runtime.md「review-result-contract」)「overall verdict 遵守 no-masking：任一
  * BLOCKED → BLOCKED，否则任一 FINDINGS → FINDINGS，仅全 PASS → PASS」：
  *   - 任一轴 BLOCKED ⇒ overall 必须 BLOCKED；
  *   - 无 BLOCKED 且任一轴 FINDINGS ⇒ overall 必须 FINDINGS；
@@ -368,12 +550,44 @@ function assertVerdictAxisClosure(envelope: EnvelopePayload): void {
   }
 }
 
+/**
+ * Cross-field closure (same-shape logic used by BOTH construct and validate —
+ * single source): the B2 obligation table names each obligation at most once.
+ * The table is per-obligation (`本轮新增 / 变更的每条验收义务一条`), so a repeated
+ * `obligation_ref` would let one obligation pose as several and hides which
+ * obligation has no enforcement point.
+ */
+function assertEnforcementPointClosure(envelope: EnvelopePayload): void {
+  const points = envelope.enforcement_points;
+  if (!Array.isArray(points)) return; // presence/absence is the schema's business
+  const seen = new Set<string>();
+  for (const [index, entry] of points.entries()) {
+    const record = entry as Record<string, unknown>;
+    const obligationRef = record.obligation_ref;
+    if (typeof obligationRef !== 'string') continue; // schema already failed closed
+    if (seen.has(obligationRef)) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `enforcement_points repeats obligation_ref ${JSON.stringify(obligationRef)} — each newly added / changed acceptance obligation is reported exactly once`,
+        [
+          {
+            path: `review_result_envelope.enforcement_points[${index}].obligation_ref`,
+            message: 'Duplicate obligation_ref in the same PASS report',
+          },
+        ],
+      );
+    }
+    seen.add(obligationRef);
+  }
+}
+
 /** The single closed-set executor shared by construct and validate. */
 function assertReviewClosedSet(value: unknown): EnvelopePayload {
   const envelope = REVIEW_SCHEMA.validate(value);
   assertFindingEvidenceRefsClosure(envelope);
   assertScopeModePairing(envelope);
   assertVerdictAxisClosure(envelope);
+  assertEnforcementPointClosure(envelope);
   return envelope;
 }
 
@@ -410,6 +624,12 @@ export function validateReviewEnvelope(value: unknown): EnvelopePayload {
 // deliberately absent). `review_scope` / `execution_mode` /
 // `verification_type` reuse the existing review closed sets; the scope↔mode
 // pairing is the same rule the review envelope already enforces.
+//
+// The composition input is `slice_evidence_refs` (S62-E-T01 / PO-S62-E-02):
+// ONE `<slice-id>:<evidence-ref>` per PLANNED Slice, so the Reviewer can compose
+// the accepted Plan's Slice `interface` with each Slice's evidence and the Stage
+// risk / NFR obligations (both carried by `plan_ref`) instead of a retired
+// task-list pointer that never existed in this model.
 // ---------------------------------------------------------------------------
 
 /** Closed `clean_room_requirement` value set (stage-review.md: yes / no). */
@@ -429,7 +649,11 @@ export const STAGE_REVIEWER_DISPATCH_SCHEMA = defineEnvelopeSchema({
       kind: { kind: 'list', element: { kind: 'check', check: isCanonicalTechSpecRef } },
     },
     { name: 'branch_ref', presence: 'required', kind: { kind: 'string' } },
-    { name: 'tasks_ref', presence: 'required', kind: { kind: 'string' } },
+    {
+      name: 'slice_evidence_refs',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'check', check: isSliceEvidenceRef }, nonEmpty: true },
+    },
     { name: 'review_snapshot_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
     { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
     { name: 'verification_type', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERIFICATION_TYPES] } },
@@ -475,9 +699,36 @@ function assertDispatchScopeModePairing(envelope: EnvelopePayload): EnvelopePayl
   return envelope;
 }
 
+/**
+ * Cross-field closure (same-shape logic used by BOTH construct and validate —
+ * single source): each PLANNED Slice contributes exactly ONE evidence ref, so a
+ * Slice attribution is never duplicated (stage-review.md「Required fields」: the
+ * composition input is `各 Slice evidence`).
+ *
+ * @throws {EnvelopeValidationError} on a duplicated Slice attribution.
+ */
+function assertSliceEvidenceAttribution(envelope: EnvelopePayload): EnvelopePayload {
+  const refs = envelope.slice_evidence_refs as readonly string[];
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    const slice = ref.slice(0, ref.indexOf(':'));
+    if (seen.has(slice)) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `stage_reviewer_dispatch.slice_evidence_refs repeats the Slice attribution ${JSON.stringify(slice)} (one evidence ref per planned Slice)`,
+        [{ path: 'stage_reviewer_dispatch.slice_evidence_refs', message: 'Duplicate Slice attribution' }],
+      );
+    }
+    seen.add(slice);
+  }
+  return envelope;
+}
+
 /** The single closed-set executor shared by construct and validate. */
 function assertStageReviewerDispatchClosedSet(value: unknown): EnvelopePayload {
-  return assertDispatchScopeModePairing(STAGE_REVIEWER_DISPATCH_SCHEMA.validate(value));
+  return assertSliceEvidenceAttribution(
+    assertDispatchScopeModePairing(STAGE_REVIEWER_DISPATCH_SCHEMA.validate(value)),
+  );
 }
 
 /**

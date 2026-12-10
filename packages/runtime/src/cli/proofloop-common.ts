@@ -23,7 +23,12 @@ import { canonicalPathWithinRoot } from '../path-guard';
 import { readRootBoundFile } from '../vnext';
 import { BOUNDARY_TYPES } from '../git-boundary';
 import { EVIDENCE_FAMILY_KEYS } from '../evidence/flow-evidence';
+import {
+  collectEvidencePublishRequestShapeFindings,
+  type EvidencePublishRequest,
+} from '../evidence/flow-evidence-publish';
 import { canonicalStringify } from '../canonical';
+import { WOL_OPERATIONS, WOL_REQUEST_KEYS_BY_OPERATION } from '../wol';
 
 // ============================================================
 // Version / schema
@@ -72,8 +77,10 @@ export const CANONICAL_DOMAINS = [
   // Git boundary adapter, the dedicated mechanical Integration adapter, the
   // mechanical Git worktree seam (create/list/remove), the mechanical MES
   // persistence adapter (`mes materialize`; high-level semantic events only —
-  // never routing, dispatch or next action) and the controlled Flow Evidence
-  // mechanical entry (`evidence publish|read`; the ONLY public entry that can
+  // never routing, dispatch or next action), the WOL cross-owner coordination
+  // shell (`wol cleanup|stage-rotation`; two-phase, two-column — never a next
+  // action, never a route) and the controlled Flow Evidence mechanical entry
+  // (`evidence publish|read`; the ONLY public entry that can
   // select the controlled `evidence-publish` purpose — public `boundary close`
   // can never choose that purpose or a destination).
   'boundary',
@@ -82,6 +89,29 @@ export const CANONICAL_DOMAINS = [
   'mes',
   'evidence',
   'envelope',
+  // (S57-B-T02 / contracts §1.1) the read-only CLI shape visibility query
+  // face: ONE closed domain with ONE `query` operation. It renders the closed
+  // shape of a `(surface, kind)` pair from the surface owner constants only —
+  // no MES/Git/file access, no route, no next action, no dispatch.
+  'shape',
+  // (S61-A-T01 / contracts §1.2 `wol-coordination-contract`; runtime.md
+  // `public-mechanical-cli` target registration) the WOL cross-owner
+  // coordination shell: exactly TWO operations, `cleanup` and `stage-rotation`.
+  // Each operation forwards the EXISTING owner closed sets verbatim (the
+  // `execute.git_cleanup` semantic event / the controlled archive request) and
+  // reports its own two-column outcome — no third operation, no generic
+  // dispatcher, no operation-registration extension point.
+  'wol',
+  // (S94-A-T01 / contracts §1.9; runtime.md `public-mechanical-cli`) the two
+  // read-only queries Brain uses to pick up the current work item and the Stage
+  // readiness answer are DECLARED here so the closed registry — not a prose list
+  // — is what makes them discoverable. Both are bare top-level entries (no
+  // `<operation>`), so their registry `operations` stay EMPTY: the empty list
+  // means "no subcommand", never a dispatch rule (the generic dispatcher still
+  // requires exactly `<domain> <operation>`; each bare command keeps its own
+  // explicit read-only branch BEFORE that check).
+  'work-item',
+  'stage-readiness',
 ] as const;
 
 export type CanonicalDomain = (typeof CANONICAL_DOMAINS)[number];
@@ -94,10 +124,29 @@ export interface DomainRegistryEntry {
 export const DOMAIN_REGISTRY: Readonly<Record<CanonicalDomain, DomainRegistryEntry>> = {
   boundary: { domain: 'boundary', operations: ['close'] },
   integration: { domain: 'integration', operations: ['apply'] },
-  worktree: { domain: 'worktree', operations: ['create', 'list', 'remove'] },
+  // (S95-C-T01 / PO-S95-C-02, PO-S95-C-03; contracts §4.7「同 lane 重建」) ONE
+  // more readable operation: the controlled rebuild of a conflicting candidate
+  // INSIDE its original canonical lane. It is a worktree operation (not a second
+  // integration entry): the raw `git rebase`/`reset` sequence is unreachable
+  // outside this sealed seam.
+  worktree: { domain: 'worktree', operations: ['create', 'list', 'remove', 'rebuild'] },
+  // `mes` exposes EXACTLY the low-level materialization primitive: the former
+  // Stage-transition operation is retired, so its kinds are unknown operations
+  // here (typed refusal before any request input / state read), never a
+  // fallback to a second dispatcher.
   mes: { domain: 'mes', operations: ['materialize'] },
   evidence: { domain: 'evidence', operations: ['publish', 'read'] },
   envelope: { domain: 'envelope', operations: ['construct', 'validate'] },
+  // Read-only shape visibility query (S57-B-T02): one operation, no mutation.
+  shape: { domain: 'shape', operations: ['query'] },
+  // WOL cross-owner coordination shell (S61-A-T01): the closed operation set is
+  // the ONE owner constant `WOL_OPERATIONS` — no second copy lives here.
+  wol: { domain: 'wol', operations: [...WOL_OPERATIONS] },
+  // S94-A-T01: the two read-only queries are declared (discoverable) and own
+  // ZERO operations. The empty `operations` array records that neither command
+  // has a subcommand; it is NOT an extension point and never routes anything.
+  'work-item': { domain: 'work-item', operations: [] },
+  'stage-readiness': { domain: 'stage-readiness', operations: [] },
 };
 
 export function isCanonicalDomain(value: string): value is CanonicalDomain {
@@ -188,6 +237,89 @@ export function errorEnvelope(
       },
     ],
   };
+}
+
+/**
+ * Reported typed outcome envelope: `ok: false` (the call did not convert) WHILE
+ * the canonical `result` carries the faithful multi-column report of the same
+ * call. Used by the WOL two-column outcome (`wol cleanup` / `wol stage-rotation`),
+ * where a rejected column is
+ * a typed no-write — the failure is never collapsed into a bare error and the
+ * columns are never synthesised into a mixed state.
+ */
+export function outcomeEnvelope(
+  command: CliCommand,
+  result: unknown,
+  code: string,
+  message: string,
+): CliEnvelope {
+  return {
+    ...baseEnvelope(command),
+    ok: false,
+    result,
+    findings: [{ code, message }],
+  };
+}
+
+// ============================================================
+// Ordered rejection assembly (single owner of the CLI exit code)
+// ============================================================
+
+/**
+ * (S94-E-T01 / PO-S94-E-01; contracts §1.1「同一对象报全」) The EXISTING CLI
+ * rejection levels. `USAGE` (1) is the lower one; every other typed family the
+ * mechanical CLI already emits (`RUNTIME.*`, `RESULT_*`, `MES.*`, ...) is the
+ * blocked level (2).
+ */
+export type CliRejectionLevel = 'USAGE' | 'BLOCKED';
+
+/**
+ * The HIGHEST rejection level among the findings that actually enter the
+ * response. An empty finding set is never a `USAGE`-only refusal: a refusal
+ * always keeps the blocked level.
+ */
+export function cliRejectionLevel(findings: readonly CliFinding[]): CliRejectionLevel {
+  if (findings.length === 0) return 'BLOCKED';
+  return findings.every((finding) => finding.code === 'USAGE') ? 'USAGE' : 'BLOCKED';
+}
+
+/** The existing exit code of one rejection level. */
+export function cliExitForRejectionLevel(level: CliRejectionLevel): number {
+  return level === 'USAGE' ? CLI_EXIT.USAGE : CLI_EXIT.BLOCKED;
+}
+
+/**
+ * The exit code of ONE emitted envelope — the single owner of that choice.
+ * Success ⇒ 0; a refusal whose every finding is `USAGE` ⇒ 1; any other
+ * refusal ⇒ 2 (the same mapping the dispatcher used per finding, applied once
+ * to the assembled response).
+ */
+export function cliExitForEnvelope(envelope: CliEnvelope): number {
+  return envelope.ok ? CLI_EXIT.OK : cliExitForRejectionLevel(cliRejectionLevel(envelope.findings));
+}
+
+export interface CliRejection {
+  readonly envelope: CliEnvelope;
+  readonly exitCode: number;
+}
+
+/**
+ * (S94-E-T01 / PO-S94-E-01) Build ONE typed refusal from the ordered
+ * layer findings of the SAME request object and pick its existing exit code by
+ * the highest rejection level included. The layer order and each layer's
+ * short-circuit condition belong to the collectors (request root first, then
+ * the entry's own owner layers); this component only assembles the answer.
+ */
+export function assembleRejection(command: CliCommand, findings: readonly CliFinding[]): CliRejection {
+  return {
+    envelope: { ...baseEnvelope(command), ok: false, result: null, findings },
+    exitCode: cliExitForRejectionLevel(cliRejectionLevel(findings)),
+  };
+}
+
+/** True for a closed JSON object value (never an array / null / scalar). */
+export function isClosedJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -548,7 +680,15 @@ export interface CliRequestInput {
   readonly expected_worktree?: string | undefined;
   readonly maintenance_binding?: Record<string, unknown> | undefined;
   /** Worktree create field: durable/plan-derived base ref for the detached lane. */
+  /** Worktree create field: durable/plan-derived base ref for the detached lane. */
   readonly base_ref?: string | undefined;
+  /**
+   * (S95-C-T01 / PO-S95-C-02, PO-S95-C-03) `worktree rebuild` field: the exact
+   * durable conflict Finding the same-lane rebuild continues. It is the ONLY
+   * source of that conflict's tuple (recorded Stage HEAD / merge base / frozen
+   * candidate ref / candidate commit); none of those is a request field.
+   */
+  readonly conflict_finding_ref?: string | undefined;
   /**
    * MES semantic-event adapter fields (ADR-026 / E2E-33 / STATIC-41): the
    * high-level event kind + its closed caller-owned payload + the NORMAL
@@ -558,6 +698,24 @@ export interface CliRequestInput {
   readonly event_kind?: string | undefined;
   readonly payload?: Record<string, unknown> | undefined;
   readonly binding?: Record<string, unknown> | undefined;
+  /**
+   * WOL `stage-rotation` request fields (`wol stage-rotation`; S61-A-T01): the
+   * controlled archive request FORWARDED VERBATIM — the six-field exit pair
+   * (`stage` / `delivery_cycle_id` / `accepted_review_refs` /
+   * `trusted_source_refs` / `acceptance_basis` / `legacy_acceptance_ref`), the
+   * calling-context canonical root and the §2.6.1 exact authorization
+   * artifacts (`execution_authorization` / `opening`). Their closed sets and
+   * value rules belong to the archive / exit owner; the CLI never re-declares
+   * them.
+   */
+  readonly delivery_cycle_id?: string | undefined;
+  readonly accepted_review_refs?: readonly Record<string, unknown>[] | undefined;
+  readonly trusted_source_refs?: readonly string[] | undefined;
+  readonly acceptance_basis?: string | undefined;
+  readonly legacy_acceptance_ref?: string | undefined;
+  readonly canonical_root?: string | undefined;
+  readonly execution_authorization?: Record<string, unknown> | undefined;
+  readonly opening?: Record<string, unknown> | undefined;
   /** Flow Evidence closed request fields (PO-S11-A-14..16): `family` +
    * `subject` + exact `basis` source refs (publish) or the owner-declared
    * closed `evidence_basis` observation input (read). There is NO destination
@@ -570,11 +728,30 @@ export interface CliRequestInput {
   readonly evidence_basis?: Record<string, unknown> | undefined;
   readonly expected_git_basis?: Record<string, unknown> | undefined;
   /**
+   * S68-B-T01 (§9.1 U16/O-S5): the REAL Role Result carried as its own family's
+   * construct output — the source carrier of a planning VERIFICATION publish.
+   * The independent source witness and the Link dispatch binding are no longer
+   * preconditions; without this carrier the existing on-demand Host transcript
+   * cross-check still applies. Only the publisher judges it (closed Result
+   * schema + correspondence + exact basis); the CLI adapter forwards it
+   * untouched and never re-declares the Result's field set.
+   */
+  readonly role_result?: Record<string, unknown> | undefined;
+  /** S73-A-T01 / PO-S73-A-03: the closed Review PASS report artifact. */
+  readonly review_report?: Record<string, unknown> | undefined;
+  /**
    * Envelope domain request fields (S15-E-T01): the closed message kind plus
    * the envelope content (`payload`). The entry only constructs/validates
    * through the registry — no MES/Git/file write, no route, no dispatch.
    */
   readonly kind?: string | undefined;
+  /**
+   * Shape visibility query request field (S57-B-T02 / contracts §1.1): the
+   * closed `surface` the caller addresses. The renderer owns the surface closed
+   * set; this adapter only carries the value (a non-empty string here) and
+   * leaves the surface/kind typed refusal to the ONE renderer.
+   */
+  readonly surface?: string | undefined;
 }
 
 /**
@@ -584,11 +761,47 @@ export interface CliRequestInput {
  */
 
 export type CliRequestValidation =
-  | { readonly ok: true; readonly request: CliRequestInput }
-  | { readonly ok: false; readonly code: string; readonly message: string };
+  | {
+      readonly ok: true;
+      readonly request: CliRequestInput;
+      /**
+       * The raw (already accepted) request object — the entry-level layers that
+       * consume it are collected from the SAME shape they read.
+       */
+      readonly record?: Record<string, unknown>;
+    }
+  | {
+      readonly ok: false;
+      /**
+       * (S94-E-T01 / PO-S94-E-01) The ordered, independently judgeable shape
+       * findings of the request root layer (collect-all: unknown fields, each
+       * field's own type/value rule, and each existing closed nested object).
+       */
+      readonly findings: readonly CliFinding[];
+      /**
+       * The raw request object, present only when the input WAS a closed JSON
+       * object — exactly then the entry-level layers that consume it stay
+       * addressable. Absent for input-mode / JSON / path failures (there is no
+       * object to inspect).
+       */
+      readonly record?: Record<string, unknown>;
+      /**
+       * The best-effort typed request view (same construction the command path
+       * consumes). Present with `record`: an entry-level layer may still need
+       * to ask its OWN adapter for a required-field refusal.
+       */
+      readonly request?: CliRequestInput;
+      /**
+       * (S94-E-T01 / PO-S94-E-01) The request fields the root layer already
+       * refused — the entry layers must not judge them again (one owner per
+       * field). Absent on the input-mode / JSON / path failures (no object was
+       * inspected, so no field was judged).
+       */
+      readonly rejectedFields?: readonly string[];
+    };
 
 /** Closed request field set per domain; other domains stay closed to {domain, operation}. */
-const REQUEST_KNOWN_FIELDS_BY_DOMAIN: Readonly<Record<string, ReadonlySet<string>>> = {
+export const REQUEST_KNOWN_FIELDS_BY_DOMAIN: Readonly<Record<string, ReadonlySet<string>>> = {
   boundary: new Set([
     'domain',
     'operation',
@@ -645,12 +858,26 @@ const REQUEST_KNOWN_FIELDS_BY_DOMAIN: Readonly<Record<string, ReadonlySet<string
     'event_kind',
     'payload',
     'binding',
+    'role_result',
+    // S73-A-T01 / PO-S73-A-03: the Review PASS report carrier (the B2 / B3
+    // artifact published in the SAME controlled commit as the Review unit). The
+    // destination path is still never a request field: the path is derived from
+    // the closed stage/cycle subject by the artifact owner.
+    'review_report',
   ]),
   // Envelope mechanical entry (S15-E-T01): the closed request carries only
   // the closed message kind and the envelope content (`payload`); the entry
   // constructs/validates through the registry and never writes/routes.
   envelope: new Set(['domain', 'operation', 'kind', 'payload']),
+  // Shape visibility query (S57-B-T02 / contracts §1.1): the closed request
+  // carries ONLY the addressed `surface` + `kind`. The renderer (not this
+  // parser) owns the surface/kind closed sets, so their values are NOT
+  // re-enumerated here — the entry's typed refusal is the single owner.
+  shape: new Set(['domain', 'operation', 'surface', 'kind']),
 };
+
+/** The CLI base request fields every closed request carries. */
+export const REQUEST_BASE_FIELDS: ReadonlySet<string> = new Set(['domain', 'operation']);
 
 /**
  * Operation-scoped closed field sets: `worktree` create/list/remove each
@@ -660,24 +887,40 @@ const REQUEST_KNOWN_FIELDS_BY_DOMAIN: Readonly<Record<string, ReadonlySet<string
  * target-path/branch field; `remove` accepts only `stage`/`slice` or
  * `hard_part_id`; `list` takes no mutation request body.
  */
-const REQUEST_KNOWN_FIELDS_BY_OPERATION: Readonly<Record<string, ReadonlySet<string>>> = {
+export const REQUEST_KNOWN_FIELDS_BY_OPERATION: Readonly<Record<string, ReadonlySet<string>>> = {
   'worktree:create': new Set(['domain', 'operation', 'stage', 'slice', 'hard_part_id', 'base_ref']),
   'worktree:remove': new Set(['domain', 'operation', 'stage', 'slice', 'hard_part_id']),
   'worktree:list': new Set(['domain', 'operation']),
+  // (S95-C-T01 / PO-S95-C-02, PO-S95-C-03) Same-lane rebuild: the lane identity
+  // plus the ONE durable conflict Finding it continues. The conflict tuple
+  // (recorded HEAD / merge base / candidate ref / candidate commit) is NEVER a
+  // request field — Runtime re-reads it from that finding, so a caller can
+  // neither forge nor drift the rebuild target.
+  'worktree:rebuild': new Set(['domain', 'operation', 'stage', 'slice', 'conflict_finding_ref']),
   // Flow Evidence publish: family + closed stage subject + exact source refs +
   // the closed semantic event (event_kind/payload/binding) + expected basis.
   // The unit destination path, durable facts, snapshot and current chain
   // pointer are NEVER request fields (PO-S11-A-15).
   'evidence:publish': new Set([
     'domain', 'operation', 'family', 'subject', 'basis',
-    'event_kind', 'payload', 'binding', 'expected_git_basis',
+    'event_kind', 'payload', 'binding', 'expected_git_basis', 'role_result',
+    'review_report',
   ]),
   // Flow Evidence read: only the owner-declared closed `evidence_basis`
   // observation input (exact-ref shape, PO-S11-A-14).
   'evidence:read': new Set(['domain', 'operation', 'evidence_basis']),
+  // WOL coordination shell (S61-A-T01 / contracts §1.2): each operation's
+  // request root IS the existing owner closed set, forwarded verbatim — no
+  // second field list, no `caller` / `role` / `agent` / `actor` identity field.
+  //  - `cleanup` = the `execute.git_cleanup` semantic event request;
+  //  - `stage-rotation` = the controlled archive request (exit pair + context
+  //    root + §2.6.1 exact authorization artifacts).
+  'wol:cleanup': new Set([...REQUEST_BASE_FIELDS, ...WOL_REQUEST_KEYS_BY_OPERATION.cleanup]),
+  'wol:stage-rotation': new Set([
+    ...REQUEST_BASE_FIELDS,
+    ...WOL_REQUEST_KEYS_BY_OPERATION['stage-rotation'],
+  ]),
 };
-
-const REQUEST_BASE_FIELDS = new Set(['domain', 'operation']);
 
 /** Closed Integration execution modes (integration.md D.1). */
 export const INTEGRATION_EXECUTION_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
@@ -689,28 +932,35 @@ function isCanonicalRootRelativeRequestPath(value: unknown): value is string {
   const parts = value.split('/');
   return parts.every((part) => part.length > 0 && part !== '..');
 }
-
-/** Closed shape of the Integration MES_MAINTENANCE binding tuple. */
-function validateMaintenanceBindingShape(value: unknown): string | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'must be a closed object';
+/**
+ * (S94-E-T01 / PO-S94-E-01) The Integration MES_MAINTENANCE binding tuple's
+ * OWN closed shape, collect-all: every independently judgeable member finding
+ * is returned in the pre-existing judgement order (unknown members first, then
+ * the exact-ref refs, then the sha256s, then the fact count). Each entry is
+ * the pre-patch single-finding text for that member, so the closed object
+ * reports through its own rule source — never a second copy.
+ */
+function collectMaintenanceBindingShapeFindings(value: unknown): readonly string[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return ['must be a closed object'];
   const known = new Set([
     'frozen_snapshot_ref', 'frozen_snapshot_sha256', 'frozen_fact_count',
     'forensic_ref', 'forensic_sha256', 'audit_ref', 'audit_sha256',
   ]);
   const record = value as Record<string, unknown>;
+  const findings: string[] = [];
   for (const key of Object.keys(record)) {
-    if (!known.has(key)) return `unknown field "${key}"`;
+    if (!known.has(key)) findings.push(`unknown field "${key}"`);
   }
   for (const field of ['frozen_snapshot_ref', 'forensic_ref', 'audit_ref'] as const) {
-    if (!isCanonicalRootRelativeRequestPath(record[field])) return `${field} must be a canonical root-relative ref`;
+    if (!isCanonicalRootRelativeRequestPath(record[field])) findings.push(`${field} must be a canonical root-relative ref`);
   }
   for (const field of ['frozen_snapshot_sha256', 'forensic_sha256', 'audit_sha256'] as const) {
     const digest = record[field];
-    if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) return `${field} must be a 64-char lowercase hex sha256`;
+    if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) findings.push(`${field} must be a 64-char lowercase hex sha256`);
   }
   const count = record.frozen_fact_count;
-  if (typeof count !== 'number' || !Number.isInteger(count) || count <= 0) return 'frozen_fact_count must be a positive integer';
-  return undefined;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count <= 0) findings.push('frozen_fact_count must be a positive integer');
+  return findings;
 }
 /** Closed shape of the observation-surface `evidence_basis` input
  * (PO-S11-A-14, runtime.md#/entities/flow-evidence-owner): the SAME closed
@@ -728,79 +978,127 @@ const EVIDENCE_BASIS_SHA256_RE = /^[a-f0-9]{64}$/;
 const EVIDENCE_BASIS_STAGE_RE = /^S\d+$/;
 const EVIDENCE_BASIS_CONTROL_RE = /[\u0000-\u001f\u007f]/;
 
-export function validateEvidenceBasisShape(value: unknown): string | undefined {
+/**
+ * (S94-E-T01 / PO-S94-E-01) The observation basis's OWN closed shape,
+ * collect-all: every independently judgeable finding is returned in the
+ * pre-existing judgement order, each with its exact-ref position prefix. Each
+ * entry is the pre-patch single-finding text for that member, so the shape
+ * still comes from this ONE owner.
+ */
+function collectEvidenceBasisShapeFindings(value: unknown, prefix = ''): readonly string[] {
   // (S30-A-T02 / PO-S30-A-08) The observation basis is EITHER one exact-ref
   // basis OR a NON-EMPTY list of them: a terminal observation names its
   // terminal unit plus the exact Stage carriers it relates to, each keeping its
   // OWN scope / trust check (a wide merged scope is never pretended). An empty
   // list is a typed no-write.
   if (Array.isArray(value)) {
-    if (value.length === 0) return 'must be a non-empty list of closed exact-ref bases';
-    for (let index = 0; index < value.length; index += 1) {
-      const entryError = validateEvidenceBasisShape(value[index]);
-      if (entryError !== undefined) return `[${index}]: ${entryError}`;
-    }
-    return undefined;
+    if (value.length === 0) return [`${prefix}must be a non-empty list of closed exact-ref bases`];
+    const findings: string[] = [];
+    value.forEach((entry, index) => {
+      findings.push(...collectEvidenceBasisShapeFindings(entry, `${prefix}[${index}]: `));
+    });
+    return findings;
   }
   if (typeof value !== 'object' || value === null) {
-    return 'must be a closed object';
+    return [`${prefix}must be a closed object`];
   }
   const record = value as Record<string, unknown>;
+  const findings: string[] = [];
   for (const key of Object.keys(record)) {
-    if (!EVIDENCE_BASIS_FIELDS.has(key)) return `unknown field "${key}"`;
+    if (!EVIDENCE_BASIS_FIELDS.has(key)) findings.push(`${prefix}unknown field "${key}"`);
   }
   if (typeof record.commit !== 'string' || !EVIDENCE_BASIS_SHA1_RE.test(record.commit)) {
-    return 'commit must be a 40-char lowercase hex SHA-1';
+    findings.push(`${prefix}commit must be a 40-char lowercase hex SHA-1`);
   }
   if (typeof record.sha256 !== 'string' || !EVIDENCE_BASIS_SHA256_RE.test(record.sha256)) {
-    return 'sha256 must be a 64-char lowercase hex SHA-256';
+    findings.push(`${prefix}sha256 must be a 64-char lowercase hex SHA-256`);
   }
   if (!isCanonicalRootRelativeRequestPath(record.path)) {
-    return 'path must be a canonical root-relative ref';
+    findings.push(`${prefix}path must be a canonical root-relative ref`);
   }
   const scope = record.scope;
   if (typeof scope !== 'object' || scope === null || Array.isArray(scope)) {
-    return 'scope must be a closed object';
-  }
-  const scopeRecord = scope as Record<string, unknown>;
-  for (const key of Object.keys(scopeRecord)) {
-    if (!EVIDENCE_SCOPE_FIELDS.has(key)) return `scope unknown field "${key}"`;
-  }
-  if (scopeRecord.kind !== 'stage' && scopeRecord.kind !== 'delivery') {
-    return 'scope.kind must be one of stage | delivery';
-  }
-  if (typeof scopeRecord.delivery_cycle_id !== 'string' || scopeRecord.delivery_cycle_id.length === 0) {
-    return 'scope.delivery_cycle_id must be a non-empty string';
-  }
-  // Kind-specific closure (shared with the exact reader, PO-S11-A-02/01a/14):
-  // a stage scope requires the canonical stage_id; a delivery scope must NEVER
-  // carry a stage_id (cycle-bound scope only) — an extra stage_id on a
-  // delivery scope is an ambiguous/malformed scope, typed no-write before any
-  // read, never silently ignored.
-  if (scopeRecord.kind === 'stage') {
-    if (typeof scopeRecord.stage_id !== 'string' || !EVIDENCE_BASIS_STAGE_RE.test(scopeRecord.stage_id)) {
-      return 'stage scope requires a canonical stage id (S<digits>)';
+    findings.push(`${prefix}scope must be a closed object`);
+  } else {
+    const scopeRecord = scope as Record<string, unknown>;
+    for (const key of Object.keys(scopeRecord)) {
+      if (!EVIDENCE_SCOPE_FIELDS.has(key)) findings.push(`${prefix}scope unknown field "${key}"`);
     }
-  } else if (scopeRecord.stage_id !== undefined) {
-    return 'delivery scope must not carry a stage_id (cycle-bound scope only)';
+    if (scopeRecord.kind !== 'stage' && scopeRecord.kind !== 'delivery') {
+      findings.push(`${prefix}scope.kind must be one of stage | delivery`);
+    }
+    if (typeof scopeRecord.delivery_cycle_id !== 'string' || scopeRecord.delivery_cycle_id.length === 0) {
+      findings.push(`${prefix}scope.delivery_cycle_id must be a non-empty string`);
+    }
+    // Kind-specific closure (shared with the exact reader, PO-S11-A-02/01a/14):
+    // a stage scope requires the canonical stage_id; a delivery scope must NEVER
+    // carry a stage_id (cycle-bound scope only) — an extra stage_id on a
+    // delivery scope is an ambiguous/malformed scope, typed no-write before any
+    // read, never silently ignored.
+    if (scopeRecord.kind === 'stage') {
+      if (typeof scopeRecord.stage_id !== 'string' || !EVIDENCE_BASIS_STAGE_RE.test(scopeRecord.stage_id)) {
+        findings.push(`${prefix}stage scope requires a canonical stage id (S<digits>)`);
+      }
+    } else if (scopeRecord.stage_id !== undefined) {
+      findings.push(`${prefix}delivery scope must not carry a stage_id (cycle-bound scope only)`);
+    }
   }
   if (!Array.isArray(record.trusted_source_refs) || record.trusted_source_refs.length === 0) {
-    return 'trusted_source_refs must be a non-empty array';
-  }
-  for (const ref of record.trusted_source_refs as unknown[]) {
-    if (typeof ref !== 'string' || ref.length === 0 || EVIDENCE_BASIS_CONTROL_RE.test(ref)) {
-      return 'trusted_source_refs entries must be non-empty control-free strings';
+    findings.push(`${prefix}trusted_source_refs must be a non-empty array`);
+  } else {
+    for (const ref of record.trusted_source_refs as unknown[]) {
+      if (typeof ref !== 'string' || ref.length === 0 || EVIDENCE_BASIS_CONTROL_RE.test(ref)) {
+        findings.push(`${prefix}trusted_source_refs entries must be non-empty control-free strings`);
+        break;
+      }
     }
   }
-  return undefined;
+  return findings;
 }
 
-function parseClosedRequestObject(value: unknown, domain: string, operation: string): CliRequestValidation {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+/** The pre-patch first-fail projection of this owner (`--evidence-basis` flags). */
+export function validateEvidenceBasisShape(value: unknown): string | undefined {
+  return collectEvidenceBasisShapeFindings(value)[0];
+}
+
+/** The request-root layer's own refusal code (unchanged typed family). */
+function shapeFinding(message: string): CliFinding {
+  return { code: 'RUNTIME.INPUT_INVALID', message };
+}
+
+/**
+ * (S94-E-T01 / PO-S94-E-01) The request-root layer: ONE ordered collection of
+ * every independently judgeable finding of the SAME request object — the
+ * unknown-field finding (with this layer's closed schema), each field's own
+ * type / value / closed-set rule, and each existing closed nested object's own
+ * findings. An unknown field NEVER short-circuits the other fields of the same
+ * object, and the parsed request is still returned so the entry-level layers
+ * that consume it stay addressable. A parent value that is not an object is
+ * only reported as that parent's own type (its members are never guessed).
+ */
+interface ClosedRequestParse {
+  readonly request: CliRequestInput;
+  readonly findings: readonly CliFinding[];
+  readonly record?: Record<string, unknown>;
+  /**
+   * (S94-E-T01 / PO-S94-E-01) The request fields THIS layer already refused, in
+   * first-rejection order: the field whose own judgement produced a finding,
+   * plus every key named by the unknown-field finding. This is the ONE hand-off
+   * that makes "one owner per request field" enforceable at the entry layers —
+   * a field this layer refused is never judged a second time by an entry owner
+   * (`RequestShapeContext.rootRejectedFields`), because the value it would judge
+   * is not the caller's value any more (a non-string is not a lane id, an
+   * invalid enum is not a mode).
+   */
+  readonly rejectedFields: readonly string[];
+}
+
+export function parseClosedRequestObject(value: unknown, domain: string, operation: string): ClosedRequestParse {
+  if (!isClosedJsonObject(value)) {
     return {
-      ok: false,
-      code: 'RUNTIME.INPUT_INVALID',
-      message: 'request input must be a closed JSON object',
+      request: { domain: undefined, operation: undefined },
+      findings: [shapeFinding('request input must be a closed JSON object')],
+      rejectedFields: [],
     };
   }
   const record = value as Record<string, unknown>;
@@ -808,68 +1106,98 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
     REQUEST_KNOWN_FIELDS_BY_OPERATION[`${domain}:${operation}`] ??
     REQUEST_KNOWN_FIELDS_BY_DOMAIN[domain] ??
     REQUEST_BASE_FIELDS;
+  const findings: CliFinding[] = [];
+  // Every rejected field, in first-rejection order (see `rejectedFields` above).
+  const rejectedFields: string[] = [];
+  const rejectField = (field: string): void => {
+    if (!rejectedFields.includes(field)) rejectedFields.push(field);
+  };
   const unknownFields = Object.keys(record).filter((key) => !known.has(key));
   if (unknownFields.length > 0) {
-    return {
-      ok: false,
-      code: 'RUNTIME.INPUT_INVALID',
-      message: `unknown field(s) in request input for domain "${domain}": ${unknownFields.join(', ')} (closed schema: ${[...known].join(', ')})`,
-    };
+    for (const key of unknownFields) rejectField(key);
+    findings.push(
+      shapeFinding(
+        `unknown field(s) in request input for domain "${domain}": ${unknownFields.join(', ')} (closed schema: ${[...known].join(', ')})`,
+      ),
+    );
   }
-  for (const key of Object.keys(record)) {
-    if (record[key] === undefined) continue;
+  /**
+   * ONE known field of this request object, judged ONCE. Every branch below is
+   * `key`-scoped, so the loop attributes this call's findings to that field (see
+   * `rejectedFields`) — no per-branch bookkeeping to forget.
+   */
+  const judgeRootField = (key: string): void => {
+    if (!known.has(key)) return;
     if (key === 'paths' || key === 'other_slice_declared_files' || key === 'tolerated_paths') {
       if (!Array.isArray(record[key]) || record[key].some((entry) => typeof entry !== 'string' || entry.length === 0)) {
-        return {
-          ok: false,
-          code: 'RUNTIME.INPUT_INVALID',
-          message: `request field "${key}" must be an array of non-empty root-relative path strings`,
-        };
+        findings.push(shapeFinding(`request field "${key}" must be an array of non-empty root-relative path strings`));
       }
-      continue;
+      return;
     }
     if (key === 'boundary_type') {
       if (typeof record[key] !== 'string' || !(BOUNDARY_TYPES as readonly string[]).includes(record[key])) {
-        return {
-          ok: false,
-          code: 'RUNTIME.INPUT_INVALID',
-          message: `request field "boundary_type" must be one of ${BOUNDARY_TYPES.join('|')}`,
-        };
+        findings.push(shapeFinding(`request field "boundary_type" must be one of ${BOUNDARY_TYPES.join('|')}`));
       }
-      continue;
+      return;
     }
     // Integration Contract (D.1): execution_mode is a closed enum.
     if (key === 'execution_mode') {
       if (typeof record[key] !== 'string' || !(INTEGRATION_EXECUTION_MODES as readonly string[]).includes(record[key] as string)) {
-        return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "execution_mode" must be one of NORMAL | MES_MAINTENANCE' };
+        findings.push(shapeFinding('request field "execution_mode" must be one of NORMAL | MES_MAINTENANCE'));
       }
-      continue;
+      return;
     }
     if (key === 'expected_worktree') {
       if (!isCanonicalRootRelativeRequestPath(record[key])) {
-        return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "expected_worktree" must be a canonical root-relative path' };
+        findings.push(shapeFinding('request field "expected_worktree" must be a canonical root-relative path'));
       }
-      continue;
+      return;
     }
     if (key === 'maintenance_binding') {
-      const bindingError = validateMaintenanceBindingShape(record[key]);
-      if (bindingError !== undefined) {
-        return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: `request field "maintenance_binding" is not a closed maintenance tuple: ${bindingError}` };
+      for (const memberError of collectMaintenanceBindingShapeFindings(record[key])) {
+        findings.push(shapeFinding(`request field "maintenance_binding" is not a closed maintenance tuple: ${memberError}`));
       }
-      continue;
+      return;
     }
     // MES semantic-event adapter: the high-level payload and the NORMAL
     // execution binding are closed objects, never raw strings.
-    if (key === 'payload' || key === 'binding') {
-      const value = record[key];
-      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-        return {
-          ok: false,
-          code: 'RUNTIME.INPUT_INVALID',
-          message: `request field "${key}" must be a closed JSON object`,
-        };
+    if (key === 'payload' || key === 'binding' || key === 'request') {
+      if (!isClosedJsonObject(record[key])) {
+        findings.push(shapeFinding(`request field "${key}" must be a closed JSON object`));
       }
-      continue;
+      return;
+    }
+    // WOL coordination shell (S61-A-T01 / contracts §1.2 `wol-coordination-
+    // contract`): both operations forward the EXISTING owner request closed
+    // sets VERBATIM, so this parser only checks that the nested carriers keep
+    // the owner's container shapes. Every value-level rule (exact-ref digests,
+    // review/cycle identity, basis mutual exclusion) stays with the archive /
+    // exit owner validators — no second schema and no caller identity field.
+    if (domain === 'wol') {
+      if (key === 'accepted_review_refs') {
+        const refs = record[key];
+        if (
+          !Array.isArray(refs) ||
+          refs.length === 0 ||
+          refs.some((entry) => typeof entry !== 'object' || entry === null || Array.isArray(entry))
+        ) {
+          findings.push(shapeFinding('request field "accepted_review_refs" must be a non-empty array of closed exact-ref objects'));
+        }
+        return;
+      }
+      if (key === 'trusted_source_refs') {
+        const refs = record[key];
+        if (!Array.isArray(refs) || refs.some((entry) => typeof entry !== 'string' || entry.length === 0)) {
+          findings.push(shapeFinding('request field "trusted_source_refs" must be an array of non-empty trusted source refs'));
+        }
+        return;
+      }
+      if (key === 'execution_authorization' || key === 'opening') {
+        if (!isClosedJsonObject(record[key])) {
+          findings.push(shapeFinding(`request field "${key}" must be a closed {commit, path, sha256} exact-ref object`));
+        }
+        return;
+      }
     }
     // Flow Evidence (PO-S11-A-14..16): the closed request shape for the
     // controlled mechanical entry — family/subject/basis (publish) and the
@@ -878,56 +1206,71 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
     if (domain === 'evidence') {
       if (key === 'family') {
         if (typeof record[key] !== 'string' || record[key].length === 0 || !(EVIDENCE_FAMILY_KEYS as readonly string[]).includes(record[key] as string)) {
-          return {
-            ok: false,
-            code: 'RUNTIME.INPUT_INVALID',
-            message: `request field "family" must be one of the closed evidence family set (${EVIDENCE_FAMILY_KEYS.join('|')})`,
-          };
+          findings.push(shapeFinding(`request field "family" must be one of the closed evidence family set (${EVIDENCE_FAMILY_KEYS.join('|')})`));
         }
-        continue;
+        return;
       }
       if (key === 'subject') {
-        if (typeof record[key] !== 'object' || record[key] === null || Array.isArray(record[key])) {
-          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "subject" must be a closed stage/delivery subject object' };
+        if (!isClosedJsonObject(record[key])) {
+          findings.push(shapeFinding('request field "subject" must be a closed stage/delivery subject object'));
         }
-        continue;
+        return;
       }
       if (key === 'basis') {
         if (!Array.isArray(record[key]) || record[key].length === 0 || record[key].some((entry) => typeof entry !== 'object' || entry === null || Array.isArray(entry))) {
-          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "basis" must be a non-empty array of closed exact-ref source objects' };
+          findings.push(shapeFinding('request field "basis" must be a non-empty array of closed exact-ref source objects'));
         }
-        continue;
+        return;
       }
       if (key === 'evidence_basis') {
-        const basisError = validateEvidenceBasisShape(record[key]);
-        if (basisError !== undefined) {
-          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: `request field "evidence_basis" is not the owner-declared closed exact-ref shape: ${basisError}` };
+        for (const memberError of collectEvidenceBasisShapeFindings(record[key])) {
+          findings.push(shapeFinding(`request field "evidence_basis" is not the owner-declared closed exact-ref shape: ${memberError}`));
         }
-        continue;
+        return;
       }
       if (key === 'expected_git_basis') {
-        if (typeof record[key] !== 'object' || record[key] === null || Array.isArray(record[key])) {
-          return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'request field "expected_git_basis" must be a closed {head, branch, worktree} object' };
+        if (!isClosedJsonObject(record[key])) {
+          findings.push(shapeFinding('request field "expected_git_basis" must be a closed {head, branch, worktree} object'));
         }
-        continue;
+        return;
+      }
+      if (key === 'role_result') {
+        if (!isClosedJsonObject(record[key])) {
+          findings.push(shapeFinding('request field "role_result" must be the real Role Result envelope object (its own family construct output), never an array or a scalar'));
+        }
+        return;
+      }
+      if (key === 'review_report') {
+        // S73-A-T01 / PO-S73-A-03: the Review PASS report carrier is a closed
+        // object of the two envelope arrays; its deeper shape is owned by
+        // `evidence/review-report.ts` (single source), never by this parser.
+        if (!isClosedJsonObject(record[key])) {
+          findings.push(shapeFinding('request field "review_report" must be the closed Review report artifact object (enforcement_points / non_blocking_observations), never an array or a scalar'));
+        }
+        return;
       }
     }
     if (typeof record[key] !== 'string') {
-      return {
-        ok: false,
-        code: 'RUNTIME.INPUT_INVALID',
-        message: `request field "${key}" must be a string`,
-      };
+      findings.push(shapeFinding(`request field "${key}" must be a string`));
     }
+  };
+  for (const key of Object.keys(record)) {
+    if (record[key] === undefined) continue;
+    const findingsBeforeThisField = findings.length;
+    judgeRootField(key);
+    if (findings.length > findingsBeforeThisField) rejectField(key);
   }
-  // Integration Contract (D.1): mode-specific fields are required/forbidden as a closed set.
   if (domain === 'integration') {
     const mode = record.execution_mode as string | undefined;
     const hasBinding = record.maintenance_binding !== undefined;
-    if (mode === undefined) return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'integration request requires "execution_mode"' };
-    if (record.expected_worktree === undefined) return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'integration request requires "expected_worktree"' };
-    if (mode === 'MES_MAINTENANCE' && !hasBinding) return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: 'MES_MAINTENANCE integration request requires "maintenance_binding"' };
-    if (mode !== 'MES_MAINTENANCE' && hasBinding) return { ok: false, code: 'RUNTIME.INPUT_INVALID', message: '"maintenance_binding" is only valid under execution_mode MES_MAINTENANCE' };
+    const rejectIntegrationField = (field: string, message: string): void => {
+      findings.push(shapeFinding(message));
+      rejectField(field);
+    };
+    if (mode === undefined) rejectIntegrationField('execution_mode', 'integration request requires "execution_mode"');
+    if (record.expected_worktree === undefined) rejectIntegrationField('expected_worktree', 'integration request requires "expected_worktree"');
+    if (mode === 'MES_MAINTENANCE' && !hasBinding) rejectIntegrationField('maintenance_binding', 'MES_MAINTENANCE integration request requires "maintenance_binding"');
+    if (mode !== 'MES_MAINTENANCE' && hasBinding) rejectIntegrationField('maintenance_binding', '"maintenance_binding" is only valid under execution_mode MES_MAINTENANCE');
   }
   const request: CliRequestInput = {
     domain: record.domain as string | undefined,
@@ -959,6 +1302,12 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
       ? undefined
       : record.maintenance_binding as Record<string, unknown>,
     base_ref: record.base_ref as string | undefined,
+    // (S95-H-T01 / PO-S95-C-04) The public `worktree rebuild` request carries
+    // the EXACT durable conflict Finding it continues. It is a KNOWN field of
+    // `worktree:rebuild`, so the closed-request projection MUST keep it —
+    // otherwise the field is validated as present and then silently dropped,
+    // and the public chain dies as a false "missing field" USAGE refusal.
+    conflict_finding_ref: record.conflict_finding_ref as string | undefined,
     event_kind: record.event_kind as string | undefined,
     payload: record.payload === undefined ? undefined : (record.payload as Record<string, unknown>),
     binding: record.binding === undefined ? undefined : (record.binding as Record<string, unknown>),
@@ -969,9 +1318,26 @@ function parseClosedRequestObject(value: unknown, domain: string, operation: str
       : undefined,
     evidence_basis: record.evidence_basis === undefined ? undefined : (record.evidence_basis as Record<string, unknown>),
     expected_git_basis: record.expected_git_basis === undefined ? undefined : (record.expected_git_basis as Record<string, unknown>),
+    role_result: record.role_result === undefined ? undefined : (record.role_result as Record<string, unknown>),
+    review_report: record.review_report === undefined ? undefined : (record.review_report as Record<string, unknown>),
     kind: record.kind as string | undefined,
+    surface: record.surface as string | undefined,
+    delivery_cycle_id: record.delivery_cycle_id as string | undefined,
+    accepted_review_refs: Array.isArray(record.accepted_review_refs)
+      ? (record.accepted_review_refs as Record<string, unknown>[])
+      : undefined,
+    trusted_source_refs: Array.isArray(record.trusted_source_refs)
+      ? (record.trusted_source_refs as string[])
+      : undefined,
+    acceptance_basis: record.acceptance_basis as string | undefined,
+    legacy_acceptance_ref: record.legacy_acceptance_ref as string | undefined,
+    canonical_root: record.canonical_root as string | undefined,
+    execution_authorization: record.execution_authorization === undefined
+      ? undefined
+      : (record.execution_authorization as Record<string, unknown>),
+    opening: record.opening === undefined ? undefined : (record.opening as Record<string, unknown>),
   };
-  return { ok: true, request };
+  return { request, findings, record, rejectedFields };
 }
 
 /**
@@ -994,8 +1360,7 @@ export function resolveRequestInput(
   if (parsed.requestPath !== undefined && parsed.jsonInput !== undefined) {
     return {
       ok: false,
-      code: 'RUNTIME.INPUT_INVALID',
-      message: '--request and --json are mutually exclusive input modes',
+      findings: [{ code: 'RUNTIME.INPUT_INVALID', message: '--request and --json are mutually exclusive input modes' }],
     };
   }
 
@@ -1006,15 +1371,15 @@ export function resolveRequestInput(
     if (path.isAbsolute(parsed.requestPath)) {
       return {
         ok: false,
-        code: 'RUNTIME.INPUT_INVALID',
-        message: `--request path must be root-relative (absolute path refused): "${parsed.requestPath}"`,
+        findings: [
+          { code: 'RUNTIME.INPUT_INVALID', message: `--request path must be root-relative (absolute path refused): "${parsed.requestPath}"` },
+        ],
       };
     }
     if (canonicalPathWithinRoot(root, parsed.requestPath) === null) {
       return {
         ok: false,
-        code: 'RUNTIME.PATH_OUTSIDE_ROOT',
-        message: `--request path escapes the project root: "${parsed.requestPath}"`,
+        findings: [{ code: 'RUNTIME.PATH_OUTSIDE_ROOT', message: `--request path escapes the project root: "${parsed.requestPath}"` }],
       };
     }
     try {
@@ -1022,8 +1387,12 @@ export function resolveRequestInput(
     } catch (error) {
       return {
         ok: false,
-        code: 'RUNTIME.INPUT_INVALID',
-        message: `--request file is not readable: "${parsed.requestPath}" (${error instanceof Error ? error.message : String(error)})`,
+        findings: [
+          {
+            code: 'RUNTIME.INPUT_INVALID',
+            message: `--request file is not readable: "${parsed.requestPath}" (${error instanceof Error ? error.message : String(error)})`,
+          },
+        ],
       };
     }
   } else if (parsed.jsonInput !== undefined) {
@@ -1044,30 +1413,40 @@ export function resolveRequestInput(
   } catch {
     return {
       ok: false,
-      code: 'RUNTIME.INPUT_INVALID',
-      message: 'request input is not valid JSON',
+      findings: [{ code: 'RUNTIME.INPUT_INVALID', message: 'request input is not valid JSON' }],
     };
   }
   const domain = command.domain as string;
   const parsedRequest = parseClosedRequestObject(value, domain, command.operation as string);
-  if (!parsedRequest.ok) return parsedRequest;
-
-  if (parsedRequest.request.domain !== undefined && parsedRequest.request.domain !== command.domain) {
+  if (parsedRequest.findings.length > 0) {
+    // (S94-E-T01 / PO-S94-E-01) The request-root layer's own findings leave
+    // through ONE assembled refusal; `record` keeps the entry-level layers
+    // addressable so the same request object's other layers are still reached.
     return {
       ok: false,
-      code: 'RUNTIME.INPUT_INVALID',
-      message: `request domain "${parsedRequest.request.domain}" does not match command domain "${command.domain}"`,
+      findings: parsedRequest.findings,
+      rejectedFields: parsedRequest.rejectedFields,
+      ...(parsedRequest.record !== undefined ? { record: parsedRequest.record } : {}),
+      ...(parsedRequest.record !== undefined ? { request: parsedRequest.request } : {}),
     };
+  }
+
+  const consistencyRejection = (message: string): CliRequestValidation => ({
+    ok: false,
+    findings: [shapeFinding(message)],
+  });
+  if (parsedRequest.request.domain !== undefined && parsedRequest.request.domain !== command.domain) {
+    return consistencyRejection(
+      `request domain "${parsedRequest.request.domain}" does not match command domain "${command.domain}"`,
+    );
   }
   if (
     parsedRequest.request.operation !== undefined &&
     parsedRequest.request.operation !== command.operation
   ) {
-    return {
-      ok: false,
-      code: 'RUNTIME.INPUT_INVALID',
-      message: `request operation "${parsedRequest.request.operation}" does not match command operation "${command.operation}"`,
-    };
+    return consistencyRejection(
+      `request operation "${parsedRequest.request.operation}" does not match command operation "${command.operation}"`,
+    );
   }
   // `--stage` flag and an inline/file request `stage` must agree when both
   // are present (same consistency rule as domain/operation).
@@ -1076,11 +1455,104 @@ export function resolveRequestInput(
     parsedRequest.request.stage !== undefined &&
     parsed.stage !== parsedRequest.request.stage
   ) {
-    return {
-      ok: false,
-      code: 'RUNTIME.INPUT_INVALID',
-      message: `request stage "${parsedRequest.request.stage}" does not match --stage "${parsed.stage}"`,
-    };
+    return consistencyRejection(
+      `request stage "${parsedRequest.request.stage}" does not match --stage "${parsed.stage}"`,
+    );
   }
-  return parsedRequest;
+  return { ok: true, request: parsedRequest.request, record: parsedRequest.record };
+}
+/**
+ * The `evidence` entry's OWN request-shape layers, shared by the ONE public
+ * write path (`proofloop-evidence.ts#runEvidenceDomain`) and the CLI's common
+ * rejection assembly (S94-E-T01 / PO-S94-E-01; contracts §1.1「同一对象报全」).
+ *
+ * Why they live here and not in the adapter: that adapter's public surface is
+ * sealed item for item by PO-S53-A-01 (its exports are exactly the three locator
+ * env keys plus `runEvidenceDomain`), so the entry's shape layer and the
+ * request mapping it needs are owned by this CLI seam and imported by the
+ * adapter — never the other way round and never as a second copy. This module
+ * already depends on the evidence layer for the same reason
+ * (`EVIDENCE_FAMILY_KEYS`), so no new dependency direction is introduced.
+ *
+ * The RULES stay with their owner
+ * (`evidence/flow-evidence-publish.ts#collectEvidencePublishRequestShapeFindings`);
+ * this seam only maps the CLI request onto the owner's request object and the
+ * owner's findings onto the CLI's typed codes.
+ */
+export function evidenceRequestFailureCode(code: string): string {
+  const base = code.startsWith('EVIDENCE.') ? code.slice('EVIDENCE.'.length) : code;
+  return `EVIDENCE.${base.toUpperCase().replace(/-/g, '_')}`;
+}
+
+/**
+ * The ONE CLI-request ⇒ publish-request mapping: the write path and the
+ * request-shape collector below consume the SAME object, so the owner's
+ * judgement is never fed a second, re-shaped copy. The caller's real Role
+ * Result / Review report carriers are forwarded UNTOUCHED — the publisher owns
+ * their closed schema, correspondence and same-commit placement.
+ */
+export function publishRequestFromCli(request: CliRequestInput): EvidencePublishRequest {
+  return {
+    family: request.family as EvidencePublishRequest['family'],
+    subject: request.subject as EvidencePublishRequest['subject'],
+    basis: request.basis as EvidencePublishRequest['basis'],
+    event: {
+      event_kind: request.event_kind as string,
+      payload: request.payload ?? {},
+      binding: (request.binding ?? {}) as EvidencePublishRequest['event']['binding'],
+    },
+    expected_git_basis: (request.expected_git_basis ?? {}) as unknown as EvidencePublishRequest['expected_git_basis'],
+    ...(request.role_result === undefined ? {} : { role_result: request.role_result }),
+    ...(request.review_report === undefined ? {} : { review_report: request.review_report }),
+  };
+}
+
+/**
+ * The `evidence` entry's OWN request layer for the common rejection assembly.
+ * It runs the SAME owner judgement the publish transaction runs — never a
+ * second implementation of a rule:
+ *
+ *  - `publish`: the entry's own USAGE requirement (family / subject / basis /
+ *    event_kind — the pre-existing short-circuit, which the write path prints
+ *    with the very same text) and then EVERY independent closed-shape finding of
+ *    the request, mapped onto the code that same command path prints. A member
+ *    the request-root layer already refused (object-ness / family enum) is not
+ *    reported twice: the root layer owns it.
+ *  - `read`: nothing beyond the request-root layer — the `evidence_basis`
+ *    exact-ref closure IS that layer's own collected shape, and every other
+ *    read refusal is target-root admission (identity/admission), which can only
+ *    be judged against the real root and therefore keeps its own first-fail
+ *    position inside the handler.
+ */
+export function collectEvidenceRequestShapeFindings(
+  command: CliCommand,
+  request: CliRequestInput,
+  rootRejectedFields: ReadonlySet<string> = new Set(),
+): readonly CliFinding[] {
+  if (command.operation !== 'publish') return [];
+  // (S94-E-T01 / PO-S94-E-01, round-3 CV) A field the request-root layer already
+  // refused is NOT a missing field: its own finding stands (one owner per field),
+  // so it does not re-trigger this entry's requirement below.
+  const trulyMissing = (field: keyof CliRequestInput): boolean =>
+    request[field] === undefined && !rootRejectedFields.has(field);
+  if (
+    trulyMissing('family') ||
+    trulyMissing('event_kind') ||
+    trulyMissing('subject') ||
+    trulyMissing('basis')
+  ) {
+    // The pre-existing entry requirement: NOTHING below is judgeable without
+    // these four (the write path short-circuits with the very same finding).
+    return [
+      {
+        code: 'USAGE',
+        message: 'evidence publish requires --json or --request with family, subject, basis and the closed event',
+      },
+    ];
+  }
+  const code = evidenceRequestFailureCode('REQUEST_INVALID');
+  return collectEvidencePublishRequestShapeFindings(publishRequestFromCli(request), {
+    rootLayerJudged: true,
+    rootRejectedFields,
+  }).map((message) => ({ code, message }));
 }

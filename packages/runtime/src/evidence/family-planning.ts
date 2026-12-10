@@ -40,6 +40,7 @@
  * fails closed rather than being silently treated as a clean candidate.
  */
 import { canonicalStringify } from '../canonical';
+import { planningDurableGitBasis } from '../mes/git-basis';
 import {
   EvidenceError,
   deriveEvidenceUnitPath,
@@ -195,7 +196,7 @@ function buildPlanningEnvelopes(unit: EvidenceUnit): readonly MesFactEnvelope[] 
       result_ref: candidatePvrRef,
       verifier_role: MES_SPV_VERIFIER_ROLE,
       plan_binding: candidateBinding,
-      git_basis: { head: planBasis.ref, branch: 'HEAD', worktree: '' },
+      git_basis: planningDurableGitBasis(planBasis.ref),
     }) as MesFactEnvelope);
   }
   const paRef = paRefs[0];
@@ -203,6 +204,9 @@ function buildPlanningEnvelopes(unit: EvidenceUnit): readonly MesFactEnvelope[] 
   // the unit must originate at the declared PA; exactly ONE such edge exists
   // and its target is a declared PVR fact. Missing / duplicate / conflicting /
   // dangling support is NEVER ignored (PO-S11-A-17).
+  // A HISTORICAL two-carrier PA unit keeps its ORIGINAL support edge to the
+  // real PVR carrier: its embedded PVR declaration never self-proves, so a unit
+  // with no support edge is not a readable acceptance at all.
   const supportEdges = unit.relations.filter((relation) => relation.kind === 'plan-acceptance-support');
   if (supportEdges.length !== 1) {
     throw new EvidenceError(
@@ -269,7 +273,7 @@ function buildPlanningEnvelopes(unit: EvidenceUnit): readonly MesFactEnvelope[] 
       result_ref: pvrRef,
       verifier_role: MES_SPV_VERIFIER_ROLE,
       plan_binding: candidateBinding,
-      git_basis: { head: planBasis.ref, branch: 'HEAD', worktree: '' },
+      git_basis: planningDurableGitBasis(planBasis.ref),
     } as MesFactEnvelope,
     {
       schema_version: 2,
@@ -281,7 +285,7 @@ function buildPlanningEnvelopes(unit: EvidenceUnit): readonly MesFactEnvelope[] 
       supersedes_plan_acceptance_ref:
         successionEdges.length === 1 && successionEdges[0].target_ref !== undefined ? successionEdges[0].target_ref : null,
       plan_binding: acceptedBinding,
-      git_basis: { head: planBasis.ref, branch: 'HEAD', worktree: '' },
+      git_basis: planningDurableGitBasis(planBasis.ref),
     } as MesFactEnvelope,
   ];
 }

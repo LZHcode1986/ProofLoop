@@ -45,11 +45,19 @@ export const RUNTIME_STALE_DIST_CODE = 'RUNTIME.STALE_DIST';
 const SOURCE_EXTENSION = '.ts';
 /** The executable artifact `tsc -b` emits for each source input. */
 const OUTPUT_EXTENSION = '.js';
+/**
+ * The ONE expression of the supported build command in this module
+ * (`tech-spec/architecture.md#5`): every hint below references it, so the
+ * command can never drift into a second spelling here. It is already a FORCED
+ * build (`--force`), which is exactly what resolves an mtime-only change the
+ * incremental build would report as up to date.
+ */
+const SUPPORTED_BUILD_COMMAND = 'npx tsc -b --force packages/kernel packages/runtime';
 /** The hint the refusal carries (the preflight itself NEVER builds). */
-const REBUILD_HINT = 'run `npm run build` (tsc -b packages/kernel packages/runtime)';
-/** The fallback for an mtime-only change the incremental build reports as
- * up-to-date (a forced build rewrites the outputs; the CLI still never does). */
-const FORCED_REBUILD_HINT = 'force it with `npx tsc -b --force packages/kernel packages/runtime`';
+const REBUILD_HINT = `run \`${SUPPORTED_BUILD_COMMAND}\``;
+/** The extra note for an mtime-only change: the supported command above is
+ * already forced, so a rerun rewrites the outputs (the CLI still never does). */
+const MTIME_ONLY_NOTE = 'the supported build is already forced, so a rerun rewrites the outputs';
 /** The hint for a NON-REGULAR artifact: a rebuild alone does not fix a link or
  * a special file, and the preflight never inspects through one. */
 const NON_REGULAR_OUTPUT_HINT =
@@ -204,7 +212,7 @@ function inspectPackage(packageRoot: FreshnessPackageRoot): string | null {
       return (
         `${packageRoot.label} build output dist/${outputRelative} is older than its source src/${relative} ` +
         `(output ${new Date(output.mtimeMs).toISOString()} < source ${new Date(source.mtimeMs).toISOString()}) ` +
-        `— ${REBUILD_HINT}; if the build reports the project up to date (mtime-only change), ${FORCED_REBUILD_HINT}`
+        `— ${REBUILD_HINT}; if that build reports the project up to date (mtime-only change), ${MTIME_ONLY_NOTE}`
       );
     }
   }

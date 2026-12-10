@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — bounded accepted-Plan execution-graph reader
- * (ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity / §2.2.2,
- * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession).
+ * (ADR-026 / E2E-33 / STATIC-41, .agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity / §2.2.2,
+ * .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession).
  *
  * R2-B lane-start machinery: the Runtime must NOT ask Brain to supply the
  * accepted-Plan task/dependency graph, a graph digest, or parse Plan Markdown.
@@ -68,6 +68,11 @@ import {
   validateJitReadSetEnvelope,
   type JitReadSet,
 } from '../envelope/work-packet-family';
+import {
+  PLAN_PROOF_ENTITY_FIELDS,
+  type PlanProofEntityField,
+  type PlanProofEntityKind,
+} from './plan-entity-fields';
 
 const GIT_MAX_BLOB_BYTES = 8 * 1024 * 1024;
 
@@ -81,7 +86,7 @@ const GIT_MAX_BLOB_BYTES = 8 * 1024 * 1024;
  * `readAcceptedPlanExecutionGraph` (the actual accepted-reader seam) can seal a
  * capability. This is deliberately NOT part of the frozen graph shapes: the
  * public `buildAcceptedPlanTaskGraph` surface mints a pure task/dependency graph
- * and never proves the exact accepted Plan blob (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §4.3 /
+ * and never proves the exact accepted Plan blob (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read / §4.3 /
  * §5.1, FM C3).
  */
 interface AcceptedPlanReaderProvenance {
@@ -136,6 +141,18 @@ interface ExecGraphSlice {
    * the accepted Plan really declares it — never synthesized.
    */
   readonly authority_refs?: readonly string[];
+  /**
+   * Slice-declared `goal` text, folded exactly as the grammar declares it
+   * (S93-H-T01). Consumed by the narrow carry leg's obligation fingerprint; an
+   * undeclared goal stays absent and is never synthesized.
+   */
+  readonly goal?: string;
+  /**
+   * Slice-declared `depends_on` entries in declaration order, duplicates kept
+   * (S93-H-T01). Consumed by the narrow carry leg's obligation fingerprint; the
+   * execution graph itself never derives Slice-level scheduling from it.
+   */
+  readonly depends_on?: readonly string[];
 }
 /**
  * Canonical per-Task write-scope classification as DECLARED by the selected
@@ -150,6 +167,12 @@ interface ExecGraphSlice {
  * copied in here (the JIT validator owns that rule and is never relaxed).
  */
 interface ExecGraphTaskExecutionScope {
+  /**
+   * Declared `execution_scope.kind` (S93-H-T01), retained verbatim so the
+   * narrow carry leg's obligation fingerprint covers it. Undeclared stays
+   * absent — never back-filled with a guess.
+   */
+  readonly kind?: string;
   readonly code_paths: readonly string[];
   readonly test_paths: readonly string[];
   readonly forbidden_paths?: readonly string[];
@@ -184,7 +207,7 @@ interface ExecGraphTask {
 /** The closed per-marker vocabulary is what the reader understands; see module doc. */
 const EXECUTION_SEMANTIC_KEY_RE = /depend|block|order|parallel|sequen|successor|edge|graph|run/i;
 
-/** Closed Task-level obligation state set (.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract / §4.1.1). */
+/** Closed Task-level obligation state set (.agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract / §4.1.1). */
 const PLAN_TASK_OBLIGATION_STATES: readonly PlanTaskObligationState[] = ['IMPLEMENTATION_MISSING', 'EXISTING_SEAM'];
 
 /**
@@ -220,7 +243,7 @@ function validateVerificationRefs(refs: readonly string[], acceptedPlanRef: stri
  * Strip ONE surrounding Markdown code-span pair (`` `X` `` → `X`) and trim. The
  * retained legacy grammar quotes a closed enum value (`- `obligation_state`：`EXISTING_SEAM``)
  * and seam refs as inline code; the machine value is the span content, never the
- * backticks (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read). An unquoted value is returned trimmed as-is.
+ * backticks (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read). An unquoted value is returned trimmed as-is.
  */
 function stripCodeSpan(value: string): string {
   const trimmed = value.trim();
@@ -232,7 +255,7 @@ function stripCodeSpan(value: string): string {
 
 /**
  * Collect the machine seam refs of ONE retained-legacy `verification_refs` block
- * item (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read). A block entry carries its root-bound seam ref(s)
+ * item (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read). A block entry carries its root-bound seam ref(s)
  * as Markdown code spans and its human-readable expected-result annotation as
  * parenthesised prose; only code spans OUTSIDE the parenthetical annotation are
  * seam refs, so an oracle / prose code span quoted inside the annotation is
@@ -321,6 +344,9 @@ function finalizeTask(
     // dropping it would silently lose a declared machine prohibition. Absent
     // stays absent — the runtime protected-path rule is never copied in.
     executionScope = {
+      // The declared `kind` is retained VERBATIM (S93-H-T01) for the narrow
+      // carry leg's obligation fingerprint; an absent declaration stays absent.
+      ...(rawScope.kind !== undefined ? { kind: rawScope.kind } : {}),
       code_paths: rawScope.code_paths,
       test_paths: rawScope.test_paths,
       ...(rawScope.forbidden_paths !== undefined ? { forbidden_paths: rawScope.forbidden_paths } : {}),
@@ -439,7 +465,7 @@ function stripTrailingYamlComment(value: string): string {
 function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly ExecGraphSlice[] {
   const lines = block.split('\n');
   const slices: ExecGraphSlice[] = [];
-  let currentSlice: { slice: string; authority_refs?: string[] } | null = null;
+  let currentSlice: { slice: string; authority_refs?: string[]; goal?: string; depends_on?: string[] } | null = null;
   let sliceTasks: ExecGraphTask[] = [];
   let currentTask: {
     task: string;
@@ -459,7 +485,18 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
   let expectingTaskBlockedBlock = false;
   let expectingTaskVerificationBlock = false;
   let seenSlicesKey = false;
-
+  // S91-D-T01 (PO-S91-D-01): the structural level of a line is decided by its
+  // ACTUAL indent against the open Slice / Task declaration — never by "a Task
+  // happens to be open". A Slice-level field written after `tasks:` (4-space
+  // indent in the canonical grammar) is still Slice-level.
+  let currentSliceIndent: number | null = null;
+  let currentTaskIndent: number | null = null;
+  // Open Slice-level `depends_on` block list (S93-H-T01: retained in
+  // declaration order for the narrow carry leg's obligation fingerprint; the
+  // reader still derives no Slice-level scheduling from it) and the open
+  // Slice-level `goal` plain-scalar folding block.
+  let sliceDependsOnIndent: number | null = null;
+  let sliceGoalIndent: number | null = null;
 
   // Closed children of a Task-level `execution_scope` block.
   const EXEC_SCOPE_CHILD_KEYS = new Set(['kind', 'code_paths', 'test_paths', 'forbidden_paths']);
@@ -488,6 +525,39 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
   const TASK_EXEC_KEYS = new Set(['dependencies', 'blocked_by', 'obligation_state', 'verification_refs', 'execution_scope']);
   const SLICE_EXEC_KEYS = new Set(['depends_on']);
 
+  /** Declared indentation of the open Slice's own mapping keys (`- slice:` + 2). */
+  const sliceFieldIndent = (): number | null => (currentSliceIndent === null ? null : currentSliceIndent + 2);
+  /** Whether one line's indent places it in the open Slice's structural level. */
+  const sliceOwnsLine = (lineIndent: number): boolean => {
+    if (currentTask === null) return true;
+    const fieldIndent = sliceFieldIndent();
+    return fieldIndent !== null && lineIndent <= fieldIndent;
+  };
+  /**
+   * S91-D-T01 (PO-S91-D-01 / contracts §4.1 + §4.1.1): the closed framework
+   * grammar NEVER silently drops a structural line. An unconsumed field / list
+   * item at (or shallower than) the open Task's own declaring indent is a typed
+   * no-write naming the line, its indent and its Slice/Task range. Lines DEEPER
+   * than the Task declaration stay tolerated: they belong to that Task's
+   * structural range, which is also where retained accepted Plans carry
+   * annotations this reader does not project (fields §4.1 already declares
+   * dead / non-schema by name in its own owner text).
+   */
+  const rejectUnconsumedStructuralLine = (lineTrimmed: string, lineIndent: number): void => {
+    const keyMatch = /^([A-Za-z0-9_]+):/.exec(lineTrimmed);
+    const isListItem = /^-\s/.test(lineTrimmed);
+    if (keyMatch === null && !isListItem) return;
+    if (currentTask !== null && currentTaskIndent !== null && lineIndent > currentTaskIndent) return;
+    const sliceForLine = currentSlice === null ? '(none)' : currentSlice.slice;
+    const subject =
+      keyMatch === null
+        ? `structural list item ${JSON.stringify(lineTrimmed)}`
+        : `structural field ${JSON.stringify(keyMatch[1])}`;
+    materializeFail(
+      'invalid-derived-fact',
+      `accepted Plan ${subject} at indent ${lineIndent} inside slice ${JSON.stringify(sliceForLine)}${currentTask !== null ? ` after task ${JSON.stringify(currentTask.task)}` : ''} is not consumed by any framework-grammar structural level (${acceptedPlanRef}) — a misindented / unconsumed semantic line is never dropped silently, no-write`
+    );
+  };
   const resetTaskStaticState = (): void => {
     taskStaticIndent = null;
     taskStaticScalarKey = null;
@@ -510,10 +580,16 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
         slice: currentSlice.slice,
         tasks: sliceTasks,
         ...(currentSlice.authority_refs !== undefined ? { authority_refs: currentSlice.authority_refs } : {}),
+        ...(currentSlice.goal !== undefined ? { goal: currentSlice.goal } : {}),
+        ...(currentSlice.depends_on !== undefined ? { depends_on: currentSlice.depends_on } : {}),
       });
     }
     sliceTasks = [];
     sliceAuthorityRefsIndent = null;
+    currentSliceIndent = null;
+    currentTaskIndent = null;
+    sliceDependsOnIndent = null;
+    sliceGoalIndent = null;
   };
 
   for (const raw of lines) {
@@ -529,7 +605,13 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       (EXECUTION_SEMANTIC_KEY_RE.test(execKey) || TASK_EXEC_KEYS.has(execKey) || SLICE_EXEC_KEYS.has(execKey))
     ) {
       const knownExecKeys =
-        currentTask !== null ? TASK_EXEC_KEYS : currentSlice !== null ? SLICE_EXEC_KEYS : new Set<string>();
+        currentSlice === null
+          ? new Set<string>()
+          : sliceOwnsLine(indent)
+            ? SLICE_EXEC_KEYS
+            : currentTask !== null
+              ? TASK_EXEC_KEYS
+              : new Set<string>();
       if (!knownExecKeys.has(execKey)) {
         materializeFail(
           'invalid-derived-fact',
@@ -556,7 +638,11 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       }
       pushSlice();
       currentSlice = { slice: match[1] };
+      currentSliceIndent = indent;
       currentTask = null;
+      currentTaskIndent = null;
+      sliceDependsOnIndent = null;
+      sliceGoalIndent = null;
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
       expectingTaskVerificationBlock = false;
@@ -564,11 +650,82 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
     }
     if (currentSlice === null) continue;
 
+    // S91-D-T01 (PO-S91-D-01): decide this line's structural level from its
+    // ACTUAL indent against the open Slice, not from whether a Task is open.
+    const sliceOwned = sliceOwnsLine(indent);
+
+    // The canonical Slice `goal` is a declared Slice key (S93-H-T01): its exact
+    // text is retained for the narrow carry leg's obligation fingerprint, so a
+    // closed grammar line is neither silently dropped nor misread by the
+    // catch-all below. A plain scalar folds MORE-INDENTED continuation lines
+    // into ONE value (YAML plain-scalar folding); a second declaration does not
+    // open another folding block (the first declared value stays authoritative).
+    const sliceGoalMatch = /^goal:\s*(.*)$/.exec(trimmed);
+    if (sliceOwned && sliceGoalMatch !== null) {
+      if (currentSlice.goal === undefined) {
+        currentSlice.goal = sliceGoalMatch[1].trim();
+        sliceGoalIndent = indent;
+      } else {
+        sliceGoalIndent = null;
+      }
+      continue;
+    }
+    if (sliceGoalIndent !== null) {
+      if (
+        indent > sliceGoalIndent &&
+        !/^[A-Za-z0-9_]+:/.test(trimmed) &&
+        !/^-\s/.test(trimmed) &&
+        (currentTask === null || (currentTaskIndent !== null && indent <= currentTaskIndent))
+      ) {
+        currentSlice.goal = `${currentSlice.goal ?? ''} ${trimmed}`.trim();
+        continue;
+      }
+      sliceGoalIndent = null;
+    }
+    // The canonical Slice `depends_on` is a declared Slice key this reader
+    // retains in DECLARATION ORDER with duplicates kept (S93-H-T01 narrow carry
+    // leg obligation fingerprint; the execution graph never derives Slice-level
+    // scheduling from it). Consuming it at the Slice level regardless of
+    // position is what converges the former position-dependent outcome
+    // ("silently ignored before `tasks:` / hard rejected after it") onto ONE
+    // predictable result. An empty value opens a block list.
+    const sliceDependencyMatch = /^depends_on:\s*(.*)$/.exec(trimmed);
+    if (sliceOwned && sliceDependencyMatch !== null) {
+      const sliceDependencyRaw = stripTrailingYamlComment(sliceDependencyMatch[1].trim());
+      if (sliceDependencyRaw.length === 0) {
+        currentSlice.depends_on = currentSlice.depends_on ?? [];
+        sliceDependsOnIndent = indent;
+      } else {
+        const sliceDependencyInline = parseInlineArray(sliceDependencyRaw);
+        if (sliceDependencyInline !== undefined) {
+          currentSlice.depends_on = currentSlice.depends_on ?? [];
+          currentSlice.depends_on.push(...sliceDependencyInline);
+        }
+        sliceDependsOnIndent = null;
+      }
+      continue;
+    }
+    if (sliceDependsOnIndent !== null) {
+      if (
+        indent > sliceDependsOnIndent &&
+        /^-\s+/.test(trimmed) &&
+        !/^-\s+(?:task|slice):/.test(trimmed) &&
+        (currentTask === null || (currentTaskIndent !== null && indent <= currentTaskIndent))
+      ) {
+        const sliceDependencyItem = stripTrailingYamlComment(trimmed.replace(/^-\s+/, '')).trim();
+        if (sliceDependencyItem.length > 0) {
+          currentSlice.depends_on = currentSlice.depends_on ?? [];
+          currentSlice.depends_on.push(sliceDependencyItem);
+        }
+        continue;
+      }
+      sliceDependsOnIndent = null;
+    }
     // (S20-A-T01) Slice-level declared stable authority refs: declared ONCE per
     // Slice and inherited verbatim by every Task of that Slice (the Task-range
     // Authority source). A duplicate declaration / malformed value fails closed.
     const sliceAuthorityMatch = /^authority_refs:\s*(.*)$/.exec(trimmed);
-    if (currentTask === null && sliceAuthorityMatch !== null) {
+    if (sliceOwned && sliceAuthorityMatch !== null) {
       if (currentSlice.authority_refs !== undefined) {
         materializeFail(
           'invalid-derived-fact',
@@ -592,8 +749,13 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       }
       continue;
     }
-    if (currentTask === null && sliceAuthorityRefsIndent !== null) {
-      if (indent > sliceAuthorityRefsIndent && /^-\s+/.test(trimmed)) {
+    if (sliceAuthorityRefsIndent !== null) {
+      if (
+        indent > sliceAuthorityRefsIndent &&
+        /^-\s+/.test(trimmed) &&
+        !/^-\s+(?:task|slice):/.test(trimmed) &&
+        (currentTask === null || (currentTaskIndent !== null && indent <= currentTaskIndent))
+      ) {
         const sliceItem = stripTrailingYamlComment(trimmed.replace(/^-\s+/, '')).trim();
         if (sliceItem.length === 0) {
           materializeFail(
@@ -618,12 +780,16 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       }
       pushTask();
       currentTask = { task: match[1], dependencies: [], blocked_by: [] };
+      currentTaskIndent = indent;
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
       expectingTaskVerificationBlock = false;
       continue;
     }
-    if (currentTask === null) continue;
+    if (currentTask === null) {
+      rejectUnconsumedStructuralLine(trimmed, indent);
+      continue;
+    }
 
     // (S20-A-T01) Continue an open Task structural-range static block: a plain
     // scalar folds MORE-INDENTED continuation lines into ONE value (YAML plain
@@ -891,6 +1057,10 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       expectingTaskVerificationBlock = false;
       continue;
     }
+    // S91-D-T01 (PO-S91-D-01): the Task-level catch-all. A structural line in an
+    // open Task's range that no branch consumed and that sits at/above the Task
+    // declaring indent is misplaced evidence — never a silent drop.
+    rejectUnconsumedStructuralLine(trimmed, indent);
   }
 
   pushSlice();
@@ -916,7 +1086,7 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
   let pendingTasks: ExecGraphTask[] = [];
 
   // Indentation of the Task-level `verification_refs` field that opened an
-  // indented bullet block, or null when no such block is open (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read).
+  // indented bullet block, or null when no such block is open (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read).
   let verificationBlockIndent: number | null = null;
 
   const pushTask = (): void => {
@@ -988,7 +1158,7 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
     if (heading.kind === 'task') {
       if (currentSlice === null) {
         // A valid structural Task outside any active Slice is invalid input,
-        // not silently dropped (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read: typed no-write).
+        // not silently dropped (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read: typed no-write).
         materializeFail('invalid-derived-fact', `accepted Plan legacy grammar declares task ${JSON.stringify(heading.id)} outside an active Slice (${acceptedPlanRef}) — no-write`);
       }
       pushTask();
@@ -997,7 +1167,7 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
     }
 
     // Ordinary Markdown heading → Markdown hierarchy scope transition
-    // (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read): ordinary `#`/`##`/`###` exit the Task scope AND the
+    // (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read): ordinary `#`/`##`/`###` exit the Task scope AND the
     // Slice scope; ordinary `####` exits the Task scope but keeps the Slice
     // scope; ordinary `#####`/`######` keep both.
     if (heading.kind === 'heading') {
@@ -1076,7 +1246,7 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
       }
       const value = verificationField[1].trim();
       if (value.length === 0) {
-        // Retained legacy indented bullet block (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read): the field
+        // Retained legacy indented bullet block (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read): the field
         // owns a deeper-indented list of seam entries, collected below until the
         // indentation returns to the Task level.
         currentTask.verification_refs = [];
@@ -1209,7 +1379,7 @@ function readAcceptedPlanBlob(gitRoot: string, gitBasisHead: string, acceptedPla
  * shared by the graph capability and the per-Task execution-scope exposure
  * (S17-A-T02 / PO-S17-A-03): no second parser, no second digest verification.
  */
-function readVerifiedAcceptedPlanSlices(input: AcceptedPlanGraphReadInput): readonly ExecGraphSlice[] {
+function readVerifiedAcceptedPlan(input: AcceptedPlanGraphReadInput): VerifiedAcceptedPlanBlob {
   const { gitRoot, acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
   if (typeof acceptedPlanRef !== 'string' || !isCanonicalRootRelativeRef(acceptedPlanRef)) {
     materializeFail('invalid-derived-fact', `accepted_plan_ref ${JSON.stringify(acceptedPlanRef)} is not a canonical root-relative ref — no-write`);
@@ -1227,7 +1397,410 @@ function readVerifiedAcceptedPlanSlices(input: AcceptedPlanGraphReadInput): read
     );
   }
 
-  return normalizeExecGraph(blob.toString('utf8'), acceptedPlanRef).slices;
+  // ONE exact-blob read, ONE digest verification, ONE grammar parse: the graph,
+  // the per-Task scope exposure AND the proof-entity read all consume this.
+  const text = blob.toString('utf8');
+const slices = normalizeExecGraph(text, acceptedPlanRef).slices;
+  // P10: the same exact-blob read also shape-validates a DECLARED `impact_trace`
+  // block (absent ⇒ `undefined`, the existing grammar of older generations is
+  // untouched; presence for the current generation is asserted by the static
+  // leg on `delivery/stages/<stage>/plan.md`). Hit-path existence is checked
+  // against THIS generation's Git basis, never the worktree.
+  readPlanImpactTrace({
+    planText: text,
+    acceptedPlanRef,
+    existingPaths: gitBasisPathsExist(gitRoot, gitBasisHead, acceptedPlanRef),
+  });
+  return { text, slices };
+}
+
+/** The exact digest-verified accepted Plan text plus its parsed execution graph. */
+interface VerifiedAcceptedPlanBlob {
+  readonly text: string;
+  readonly slices: readonly ExecGraphSlice[];
+}
+
+/** Digest-verified execution-graph slices of one accepted Plan (the graph / scope readers' input). */
+function readVerifiedAcceptedPlanSlices(input: AcceptedPlanGraphReadInput): readonly ExecGraphSlice[] {
+  return readVerifiedAcceptedPlan(input).slices;
+}
+// ---------------------------------------------------------------------------
+// P10 — the machine-readable `impact_trace` block of a Thin Plan
+// (`.agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract`
+// "existing verification impact trace 的机器形态"). This is NOT the execution
+// graph: it is a DEDICATED fenced-yaml block OUTSIDE the graph, declared once.
+//
+// Scope of this reader seam, honest boundary:
+//   - it validates the SHAPE + COUNTS + DECLARED-REFERENCE existence of the
+//     block (commands non-empty, each command's declared_hits equals its hits,
+//     every hit names a declared command + an existing root-relative path + a
+//     disposition that is declared in `dispositions`, dispositions unique and
+//     used);
+//   - it does NOT rerun any command and makes NO claim that the recorded hit
+//     set is TRUE — that recomputation stays the SPV's (`.agents/skills/
+//     stage-plan-verifier`); the reader never invents a second judging surface;
+//   - a Plan with NO such block keeps the existing grammar (retained / older
+//     canonical generations are not retro-refused); PRESENCE for the current
+//     generation is enforced by `tests/impact-trace-static.test.mjs` over the
+//     ACTIVE Stage Plan face (`delivery/stages/<stage>/plan.md`), not by a new
+//     cycle/generation flag.
+// ---------------------------------------------------------------------------
+
+/** One declared search command of the impact trace, with its declared hit count. */
+export interface PlanImpactTraceCommand {
+  readonly command: string;
+  readonly declared_hits: number;
+}
+
+/** One recorded hit: the command that produced it, the path and its disposition. */
+export interface PlanImpactTraceHit {
+  readonly command: string;
+  readonly path: string;
+  readonly disposition: string;
+}
+
+/** The parsed, shape-validated `impact_trace` block (three closed keys). */
+export interface PlanImpactTrace {
+  readonly commands: readonly PlanImpactTraceCommand[];
+  readonly hits: readonly PlanImpactTraceHit[];
+  /** The Plan's declared disposition vocabulary (exactly the used set). */
+  readonly dispositions: readonly string[];
+}
+
+export interface PlanImpactTraceReadInput {
+  readonly planText: string;
+  /** Root-relative accepted-Plan ref, used only in typed failure messages. */
+  readonly acceptedPlanRef: string;
+  /**
+   * The root-relative paths that really exist in the basis this text is read
+   * at. The reader passes the accepted generation's exact Git basis (one
+   * `git cat-file --batch-check`); the static leg passes the worktree. The
+   * function is called at most once, with every hit path.
+   */
+  readonly existingPaths: (rootRelativePaths: readonly string[]) => readonly string[];
+}
+
+const IMPACT_TRACE_KEY = 'impact_trace:';
+const IMPACT_TRACE_SECTION_KEYS = Object.freeze(['commands', 'hits', 'dispositions']);
+const IMPACT_TRACE_COMMAND_FIELDS = Object.freeze(['command', 'declared_hits']);
+const IMPACT_TRACE_HIT_FIELDS = Object.freeze(['command', 'path', 'disposition']);
+
+function impactTraceFail(acceptedPlanRef: string, detail: string): never {
+  return materializeFail(
+    'invalid-derived-fact',
+    `accepted Plan ${acceptedPlanRef} impact_trace ${detail} — no-write`,
+  );
+}
+
+/** Leading-space indent of one line (tabs are rejected by the closed grammar). */
+function impactTraceIndent(line: string): number {
+  return line.match(/^ */)?.[0].length ?? 0;
+}
+
+/** Every fenced-yaml block body of one Plan text (fence markers excluded). */
+function fencedYamlBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  let inBlock = false;
+  let current = '';
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (!inBlock) {
+      if (isFencedYamlStart(line)) {
+        inBlock = true;
+        current = '';
+      }
+      continue;
+    }
+    if (isFenceEnd(line)) {
+      inBlock = false;
+      blocks.push(current);
+      continue;
+    }
+    current += line + '\n';
+  }
+  return blocks;
+}
+
+/** Strip ONE wrapping quote pair and a trailing YAML comment; empty stays empty. */
+function impactTraceScalar(raw: string): string {
+  const value = stripTrailingYamlComment(raw.trim());
+  const quoted = /^"([^"]*)"$/.exec(value) ?? /^'([^']*)'$/.exec(value);
+  return (quoted === null ? value : quoted[1]).trim();
+}
+
+/** A root-relative, non-escaping, dot-segment-free path (never absolute / `../`). */
+function isImpactTraceRootRelativePath(value: string): boolean {
+  if (value.length === 0) return false;
+  if (value.startsWith('/') || value.startsWith('~') || value.startsWith('\\')) return false;
+  if (/^[A-Za-z]:[\\/]/.test(value)) return false;
+  if (value.includes('\\')) return false;
+  return value.split('/').every((segment) => segment.length > 0 && segment !== '.' && segment !== '..');
+}
+
+function traceFieldAssigned(
+  item: Record<string, string>,
+  field: string,
+  value: string,
+  acceptedPlanRef: string,
+  subject: string,
+): void {
+  if (item[field] !== undefined) {
+    impactTraceFail(acceptedPlanRef, `${subject} repeats the field ${JSON.stringify(field)}`);
+  }
+  if (value.length === 0) {
+    impactTraceFail(acceptedPlanRef, `${subject} declares an empty ${JSON.stringify(field)}`);
+  }
+  item[field] = value;
+}
+
+/**
+ * Parse + shape-validate the ONE dedicated `impact_trace` block of a Plan text.
+ *
+ * @returns `undefined` when the text declares no such block (the existing
+ *   grammar for older accepted generations), otherwise the closed structure.
+ * @throws {MesMaterializationError} `invalid-derived-fact` on a duplicate block
+ *   or any shape / count / declared-reference violation.
+ */
+export function readPlanImpactTrace(input: PlanImpactTraceReadInput): PlanImpactTrace | undefined {
+  const { acceptedPlanRef } = input;
+  const blocks = fencedYamlBlocks(input.planText).filter((block) =>
+    block
+      .split('\n')
+      .some((line) => line.trim() === IMPACT_TRACE_KEY && impactTraceIndent(line) === 0),
+  );
+  if (blocks.length === 0) return undefined;
+  if (blocks.length > 1) {
+    impactTraceFail(acceptedPlanRef, `is declared in ${blocks.length} fenced-yaml blocks — exactly one dedicated block is required`);
+  }
+  const lines = blocks[0]
+    .split('\n')
+    .filter((line) => line.trim().length > 0 && !line.trim().startsWith('#'));
+  if (lines.length === 0 || lines[0].trim() !== IMPACT_TRACE_KEY || impactTraceIndent(lines[0]) !== 0) {
+    impactTraceFail(acceptedPlanRef, 'must be the first line of its dedicated fenced-yaml block at indent 0');
+  }
+
+  const commandItems: Record<string, string>[] = [];
+  const hitItems: Record<string, string>[] = [];
+  const dispositions: string[] = [];
+  const seenSections = new Set<string>();
+  let section: 'commands' | 'hits' | 'dispositions' | null = null;
+
+
+  for (const raw of lines.slice(1)) {
+    const indent = impactTraceIndent(raw);
+    const trimmed = raw.trim();
+    if (raw.includes('\t')) {
+      impactTraceFail(acceptedPlanRef, 'must be indented with spaces only');
+    }
+    if (indent === 0) {
+      impactTraceFail(acceptedPlanRef, `carries a second top-level key (${JSON.stringify(trimmed)}) — the block is dedicated to impact_trace`);
+    }
+    if (indent === 2) {
+      const at = trimmed.indexOf(':');
+      if (at < 0) impactTraceFail(acceptedPlanRef, `carries a non-mapping structural line ${JSON.stringify(trimmed)}`);
+      const key = trimmed.slice(0, at).trim();
+      const rest = trimmed.slice(at + 1).trim();
+      if (!IMPACT_TRACE_SECTION_KEYS.includes(key)) {
+        impactTraceFail(acceptedPlanRef, `carries unknown key ${JSON.stringify(key)} (closed set: ${IMPACT_TRACE_SECTION_KEYS.join(', ')})`);
+      }
+      if (seenSections.has(key)) impactTraceFail(acceptedPlanRef, `repeats the ${key} section`);
+      if (rest.length > 0) impactTraceFail(acceptedPlanRef, `opens the ${key} section with an inline value — a block list is required`);
+      seenSections.add(key);
+      section = key as 'commands' | 'hits' | 'dispositions';
+      continue;
+    }
+    if (indent === 4) {
+      if (section === null) impactTraceFail(acceptedPlanRef, 'declares a list item before any section');
+      if (!trimmed.startsWith('- ')) {
+        impactTraceFail(acceptedPlanRef, `carries an unrecognized line ${JSON.stringify(trimmed)} at indent 4 (list item expected)`);
+      }
+      const itemText = trimmed.slice(2);
+      if (section === 'dispositions') {
+        const token = impactTraceScalar(itemText);
+        if (token.length === 0) impactTraceFail(acceptedPlanRef, 'declares an empty dispositions entry');
+        if (/\s|\|/.test(token)) impactTraceFail(acceptedPlanRef, `declares a malformed disposition token ${JSON.stringify(token)}`);
+        dispositions.push(token);
+        continue;
+      }
+      const at = itemText.indexOf(':');
+      if (at < 0) impactTraceFail(acceptedPlanRef, `carries a list item without a mapping field: ${JSON.stringify(itemText)}`);
+      const field = itemText.slice(0, at).trim();
+      const value = itemText.slice(at + 1).trim();
+      const record: Record<string, string> = {};
+      if (section === 'commands') {
+        if (!IMPACT_TRACE_COMMAND_FIELDS.includes(field)) {
+          impactTraceFail(acceptedPlanRef, `command entry carries unknown field ${JSON.stringify(field)} (closed set: ${IMPACT_TRACE_COMMAND_FIELDS.join(', ')})`);
+        }
+        commandItems.push(record);
+      } else {
+        if (!IMPACT_TRACE_HIT_FIELDS.includes(field)) {
+          impactTraceFail(acceptedPlanRef, `hit entry carries unknown field ${JSON.stringify(field)} (closed set: ${IMPACT_TRACE_HIT_FIELDS.join(', ')})`);
+        }
+        hitItems.push(record);
+      }
+      traceFieldAssigned(record, field, impactTraceScalar(value), acceptedPlanRef, section === 'commands' ? 'a command entry' : 'a hit entry');
+      continue;
+    }
+    if (indent === 6) {
+      if (section === 'dispositions' || section === null) {
+        impactTraceFail(acceptedPlanRef, `carries an unrecognized field line ${JSON.stringify(trimmed)} at indent 6`);
+      }
+      const at = trimmed.indexOf(':');
+      if (at < 0) impactTraceFail(acceptedPlanRef, `carries a non-mapping line ${JSON.stringify(trimmed)} at indent 6`);
+      const field = trimmed.slice(0, at).trim();
+      const value = trimmed.slice(at + 1).trim();
+      if (section === 'commands') {
+        const record = commandItems[commandItems.length - 1];
+        if (record === undefined) impactTraceFail(acceptedPlanRef, 'declares a command field before any `- command:` item');
+        if (!IMPACT_TRACE_COMMAND_FIELDS.includes(field)) {
+          impactTraceFail(acceptedPlanRef, `command entry carries unknown field ${JSON.stringify(field)} (closed set: ${IMPACT_TRACE_COMMAND_FIELDS.join(', ')})`);
+        }
+        traceFieldAssigned(record, field, impactTraceScalar(value), acceptedPlanRef, 'a command entry');
+      } else {
+        const record = hitItems[hitItems.length - 1];
+        if (record === undefined) impactTraceFail(acceptedPlanRef, 'declares a hit field before any `- command:` item');
+        if (!IMPACT_TRACE_HIT_FIELDS.includes(field)) {
+          impactTraceFail(acceptedPlanRef, `hit entry carries unknown field ${JSON.stringify(field)} (closed set: ${IMPACT_TRACE_HIT_FIELDS.join(', ')})`);
+        }
+        traceFieldAssigned(record, field, impactTraceScalar(value), acceptedPlanRef, 'a hit entry');
+      }
+      continue;
+    }
+    impactTraceFail(acceptedPlanRef, `carries a line at indent ${indent}, outside the closed impact_trace grammar`);
+  }
+  // (No open-item flush: every field line already filled the record started by
+  // its `- ` item; a section change cannot leave a pending field behind.)
+
+  for (const key of IMPACT_TRACE_SECTION_KEYS) {
+    if (!seenSections.has(key)) impactTraceFail(acceptedPlanRef, `does not declare the ${key} section (all three keys are required)`);
+  }
+  if (commandItems.length === 0) impactTraceFail(acceptedPlanRef, 'declares no command (commands must be non-empty)');
+
+  const commands: PlanImpactTraceCommand[] = [];
+  const declared = new Set<string>();
+  for (const item of commandItems) {
+    for (const field of IMPACT_TRACE_COMMAND_FIELDS) {
+      if (item[field] === undefined) impactTraceFail(acceptedPlanRef, `a command entry does not declare ${JSON.stringify(field)}`);
+    }
+    const command = item.command as string;
+    if (declared.has(command)) impactTraceFail(acceptedPlanRef, `declares the command ${JSON.stringify(command)} twice`);
+    declared.add(command);
+    const countText = item.declared_hits as string;
+    if (!/^(0|[1-9][0-9]*)$/.test(countText)) {
+      impactTraceFail(acceptedPlanRef, `declares a malformed declared_hits ${JSON.stringify(countText)} for command ${JSON.stringify(command)} (a non-negative integer is required)`);
+    }
+    commands.push({ command, declared_hits: Number(countText) });
+  }
+
+  const hits: PlanImpactTraceHit[] = [];
+  const seenHitPaths = new Set<string>();
+  for (const item of hitItems) {
+    for (const field of IMPACT_TRACE_HIT_FIELDS) {
+      if (item[field] === undefined) impactTraceFail(acceptedPlanRef, `a hit entry does not declare ${JSON.stringify(field)}`);
+    }
+    const command = item.command as string;
+    const hitPath = item.path as string;
+    const disposition = item.disposition as string;
+    if (!declared.has(command)) {
+      impactTraceFail(acceptedPlanRef, `records a hit of the undeclared command ${JSON.stringify(command)}`);
+    }
+    if (!isImpactTraceRootRelativePath(hitPath)) {
+      impactTraceFail(acceptedPlanRef, `records a non-root-relative / escaping hit path ${JSON.stringify(hitPath)}`);
+    }
+    if (/\s|\|/.test(disposition)) {
+      impactTraceFail(acceptedPlanRef, `records a malformed disposition ${JSON.stringify(disposition)} for hit ${JSON.stringify(hitPath)}`);
+    }
+    const hitKey = JSON.stringify([command, hitPath]);
+    if (seenHitPaths.has(hitKey)) {
+      impactTraceFail(acceptedPlanRef, `records the hit ${JSON.stringify(hitPath)} twice for command ${JSON.stringify(command)}`);
+    }
+    seenHitPaths.add(hitKey);
+    hits.push({ command, path: hitPath, disposition });
+  }
+
+  for (const entry of commands) {
+    const recorded = hits.filter((hit) => hit.command === entry.command).length;
+    if (recorded !== entry.declared_hits) {
+      impactTraceFail(
+        acceptedPlanRef,
+        `declares declared_hits=${entry.declared_hits} for command ${JSON.stringify(entry.command)} but records ${recorded} hits — the declared count must equal the hits length`,
+      );
+    }
+  }
+
+  if (new Set(dispositions).size !== dispositions.length) {
+    impactTraceFail(acceptedPlanRef, 'repeats a dispositions entry');
+  }
+  const declaredDispositions = new Set(dispositions);
+  for (const hit of hits) {
+    if (!declaredDispositions.has(hit.disposition)) {
+      impactTraceFail(acceptedPlanRef, `records the disposition ${JSON.stringify(hit.disposition)} that dispositions does not declare`);
+    }
+  }
+  for (const disposition of dispositions) {
+    if (!hits.some((hit) => hit.disposition === disposition)) {
+      impactTraceFail(acceptedPlanRef, `declares the unused disposition ${JSON.stringify(disposition)}`);
+    }
+  }
+  if (hits.length === 0 && dispositions.length > 0) {
+    impactTraceFail(acceptedPlanRef, 'declares dispositions while recording no hit');
+  }
+  if (hits.length > 0 && dispositions.length === 0) {
+    impactTraceFail(acceptedPlanRef, 'records hits without declaring any disposition');
+  }
+
+  if (hits.length > 0) {
+    const existing = new Set(input.existingPaths(hits.map((hit) => hit.path)));
+    for (const hit of hits) {
+      if (!existing.has(hit.path)) {
+        impactTraceFail(acceptedPlanRef, `records the hit path ${JSON.stringify(hit.path)} that does not exist in the read basis`);
+      }
+    }
+  }
+
+  return { commands, hits, dispositions };
+}
+
+/**
+ * The ONE batched existence oracle of an accepted generation's Git basis: any
+ * object (blob / tree) present at `<git_basis_head>:<path>` exists; a missing
+ * path is simply absent (the shape gate above turns it into the typed failure).
+ * One `git cat-file --batch-check` process for every hit path, read-only.
+ */
+function gitBasisPathsExist(
+  gitRoot: string,
+  gitBasisHead: string,
+  acceptedPlanRef: string,
+): (rootRelativePaths: readonly string[]) => readonly string[] {
+  return (rootRelativePaths) => {
+    const unique = [...new Set(rootRelativePaths)];
+    if (unique.length === 0) return [];
+    let output: string;
+    try {
+      output = String(
+        execFileSync('git', ['cat-file', '--batch-check'], {
+          cwd: gitRoot,
+          input: `${unique.map((ref) => `${gitBasisHead}:${ref}`).join('\n')}\n`,
+          encoding: 'utf8',
+          maxBuffer: GIT_MAX_BLOB_BYTES,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }),
+      );
+    } catch {
+      return materializeFail(
+        'invalid-derived-fact',
+        `accepted Plan ${acceptedPlanRef} impact_trace hit paths are not readable at Git basis ${JSON.stringify(gitBasisHead)} — no-write`,
+      );
+    }
+    const lines = output.split('\n').filter((line) => line.length > 0);
+    if (lines.length !== unique.length) {
+      return materializeFail(
+        'invalid-derived-fact',
+        `accepted Plan ${acceptedPlanRef} impact_trace existence read returned ${lines.length} records for ${unique.length} hit paths — no-write`,
+      );
+    }
+    return unique.filter((ref, index) => !/\smissing$/.test(lines[index]));
+  };
 }
 
 export interface AcceptedPlanGraphReadInput {
@@ -1362,153 +1935,768 @@ export function readAcceptedPlanExecutionScopes(input: AcceptedPlanExecutionScop
   };
 }
 
-/** Element-wise list equality: the accepted Plan order + classification is the authority. */
-function sameStringList(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((entry, index) => entry === right[index]);
+/** The EXACT digest-verified accepted Plan text plus its durable identity (S97 H-1). */
+export interface AcceptedPlanExactText {
+  readonly accepted_plan_ref: string;
+  readonly accepted_plan_digest: string;
+  readonly git_basis_head: string;
+  /** The verified blob text (UTF-8); never the worktree file. */
+  readonly text: string;
 }
 
-/** Closed single-input field set of `projectAcceptedPlanJitReadSet`. */
-const ACCEPTED_PLAN_JIT_PROJECTION_FIELDS: readonly string[] = [
-  'gitRoot',
-  'acceptedPlanRef',
-  'expectedPlanDigest',
-  'gitBasisHead',
-  'taskId',
-  'candidateJitReadSet',
-];
+/**
+ * `tech-spec/contracts.md#/entities/slice-proof-projection-input-contract` 第 1 条 (H-1):
+ * expose the EXACT digest-verified accepted Plan text of one generation, read
+ * at that generation's own `plan_acceptance` Git basis through the module's
+ * SINGLE blob read + digest verification. The worktree file is never a
+ * substitute, and no second reader/parser is introduced.
+ *
+ * @throws {MesMaterializationError} unreadable blob / digest mismatch / malformed
+ *   canonical plan ref (the reader's existing typed no-write).
+ */
+export function readAcceptedPlanExactText(input: AcceptedPlanGraphReadInput): AcceptedPlanExactText {
+  const { acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
+  const verified = readVerifiedAcceptedPlan(input);
+  return {
+    accepted_plan_ref: acceptedPlanRef,
+    accepted_plan_digest: expectedPlanDigest,
+    git_basis_head: gitBasisHead,
+    text: verified.text,
+  };
+}
 
-/** Closed input of the accepted-Plan → JIT exact scope projection. */
-export interface AcceptedPlanJitProjectionInput {
+/** Stage-level optional declarations of one accepted Plan (S97 H-6). */
+export interface AcceptedPlanStageDeclarations {
+  readonly accepted_plan_ref: string;
+  readonly accepted_plan_digest: string;
+  readonly git_basis_head: string;
+  readonly stage_id: string;
+  readonly project_stage_map_ref: string;
+  /** Declared Stage-global forbidden paths, in declaration order (absent ⇒ []). */
+  readonly shared_forbidden_paths: readonly string[];
+  /** Declared Stage-global default required skills, in declaration order (absent ⇒ []). */
+  readonly default_required_skills: readonly string[];
+}
+
+/** The one fenced-YAML execution-graph block of a canonical Plan text. */
+function canonicalGraphBlock(text: string, acceptedPlanRef: string): string {
+  const blocks: string[] = [];
+  let inBlock = false;
+  let current = '';
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (!inBlock) {
+      if (isFencedYamlStart(line)) {
+        inBlock = true;
+        current = '';
+      }
+      continue;
+    }
+    if (isFenceEnd(line)) {
+      inBlock = false;
+      blocks.push(current);
+      continue;
+    }
+    current += line + '\n';
+  }
+  const graphBlocks = blocks.filter(
+    (block) => block.split('\n').some((line) => /^\s*slices:\s*$/.test(line)) && /(^|\n)\s*-\s+slice\s*:/m.test(block),
+  );
+  if (graphBlocks.length !== 1) {
+    materializeFail(
+      'invalid-derived-fact',
+      `accepted Plan ${acceptedPlanRef} carries ${graphBlocks.length} canonical fenced-YAML execution-graph blocks — exactly one is required to read the Stage-level declarations (retained legacy Markdown Plans carry none), no-write`,
+    );
+  }
+  return graphBlocks[0];
+}
+
+/**
+ * (S97 H-6 / `tech-spec/contracts.md#/entities/slice-proof-projection-input-contract` 第 6 条)
+ * Read the canonical Plan's Stage-level optional declarations
+ * (`shared_forbidden_paths` / `default_required_skills`) from the SAME
+ * digest-verified exact blob as the execution graph. The declaration is the ONE
+ * re-readable Plan-side source; an undeclared field is the EMPTY array (absent
+ * ⇒ []), never synthesized from the worker-template / Runtime protected paths /
+ * remembered output. A duplicate declaration, a malformed value or an empty
+ * entry fails closed instead of being silently preferred.
+ */
+export function readAcceptedPlanStageDeclarations(
+  input: AcceptedPlanGraphReadInput,
+): AcceptedPlanStageDeclarations {
+  const { acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
+  const text = readAcceptedPlanExactText(input).text;
+  const block = canonicalGraphBlock(text, acceptedPlanRef);
+  const lines = block.split('\n');
+  const scalars = new Map<string, string>();
+  const lists = new Map<string, string[]>();
+  const openList = new Map<string, number>();
+  for (const raw of lines) {
+    const line = raw.replace(/\r$/, '');
+    if (line.trim().length === 0) continue;
+    const indent = line.match(/^\s*/)?.[0].length ?? 0;
+    const trimmed = line.trim();
+    // Continue an open block list (indent > the declaring key).
+    for (const [key, keyIndent] of [...openList.entries()]) {
+      if (indent > keyIndent && /^-\s+/.test(trimmed)) {
+        const item = stripTrailingYamlComment(trimmed.replace(/^-\s+/, '')).trim();
+        if (item.length === 0) {
+          materializeFail('invalid-derived-fact', `accepted Plan Stage-level ${key} carries an empty entry (${acceptedPlanRef}) — no-write`);
+        }
+        lists.get(key)!.push(item);
+        break;
+      }
+      if (indent <= keyIndent) openList.delete(key);
+    }
+    if (indent !== 0) continue;
+    const match = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(trimmed);
+    if (match === null) continue;
+    const key = match[1];
+    if (key !== 'stage' && key !== 'project_stage_map_ref' && key !== 'shared_forbidden_paths' && key !== 'default_required_skills') {
+      continue;
+    }
+    const rawValue = stripTrailingYamlComment(match[2].trim());
+    if (key === 'stage' || key === 'project_stage_map_ref') {
+      if (scalars.has(key)) {
+        materializeFail('invalid-derived-fact', `accepted Plan Stage-level ${key} is declared more than once (${acceptedPlanRef}) — no-write`);
+      }
+      if (rawValue.length === 0) {
+        materializeFail('invalid-derived-fact', `accepted Plan Stage-level ${key} must be a scalar value (${acceptedPlanRef}) — no-write`);
+      }
+      scalars.set(key, rawValue);
+      continue;
+    }
+    if (lists.has(key)) {
+      materializeFail('invalid-derived-fact', `accepted Plan Stage-level ${key} is declared more than once (${acceptedPlanRef}) — no-write`);
+    }
+    if (rawValue.length === 0) {
+      lists.set(key, []);
+      openList.set(key, indent);
+      continue;
+    }
+    const inline = parseInlineArray(rawValue);
+    if (inline === undefined) {
+      materializeFail('invalid-derived-fact', `accepted Plan Stage-level ${key} must be a block list or an inline array (${acceptedPlanRef}) — no-write`);
+    }
+    lists.set(key, inline);
+  }
+  const stageId = scalars.get('stage');
+  const mapRef = scalars.get('project_stage_map_ref');
+  if (stageId === undefined || !/^S\d+$/.test(stageId)) {
+    materializeFail('invalid-derived-fact', `accepted Plan carries no canonical Stage-level stage: <S<digits>> declaration (${acceptedPlanRef}) — no-write`);
+  }
+  if (mapRef === undefined || mapRef.indexOf('#') <= 0) {
+    materializeFail('invalid-derived-fact', `accepted Plan carries no canonical Stage-level project_stage_map_ref: declaration (${acceptedPlanRef}) — no-write`);
+  }
+  return {
+    accepted_plan_ref: acceptedPlanRef,
+    accepted_plan_digest: expectedPlanDigest,
+    git_basis_head: gitBasisHead,
+    stage_id: stageId,
+    project_stage_map_ref: mapRef,
+    shared_forbidden_paths: [...(lists.get('shared_forbidden_paths') ?? [])],
+    default_required_skills: [...(lists.get('default_required_skills') ?? [])],
+  };
+}
+
+/**
+ * (S93-H-T01) The EXACT accepted-generation Git basis a reader-minted graph was
+ * read from — the same sealed provenance the readiness seam already trusts. An
+ * arbitrary / builder-minted / cloned graph carries none, so a caller can never
+ * name the basis a Plan blob is compared at.
+ */
+export function readAcceptedPlanReaderProvenance(value: unknown): AcceptedPlanReaderProvenance | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  return readerGraphProvenance.get(value);
+}
+
+/**
+ * (S93-H-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 2 条) The
+ * closed per-Task obligation fingerprint of ONE accepted-Plan Slice, projected
+ * from the SAME digest-verified exact-blob parse the execution graph uses.
+ *
+ * Closed set only: Slice `slice_id` / `goal` / `depends_on` / `authority_refs` /
+ * Task ids in declaration order, and per Task `task_id` / `goal` / `done` /
+ * `stop` / `dependencies` / `blocked_by` / `obligation_state` /
+ * `verification_refs` / `required_skills` / `code_anchors` / `authority_refs` /
+ * `execution_scope` (`kind` / `code_paths` / `test_paths` / `forbidden_paths`).
+ * Fields outside this set (the Plan fields whose machine shape is not closed
+ * yet included) are never projected, so this comparison can never widen into a
+ * second impact classification.
+ *
+ * Normalization follows the reader's own rules on BOTH sides: `obligation_state`
+ * defaults to `IMPLEMENTATION_MISSING`, a Task that declares no `authority_refs`
+ * inherits its Slice's declared set, an absent list is the empty list, and every
+ * list keeps its declared order and duplicates (never re-sorted, never deduped).
+ */
+export interface AcceptedPlanTaskObligationFingerprint {
+  readonly task_id: string;
+  readonly goal: string | null;
+  readonly done: string | null;
+  readonly stop: string | null;
+  readonly dependencies: readonly string[];
+  readonly blocked_by: readonly string[];
+  readonly obligation_state: PlanTaskObligationState;
+  readonly verification_refs: readonly string[];
+  readonly required_skills: readonly string[];
+  readonly code_anchors: readonly string[];
+  readonly authority_refs: readonly string[];
+  readonly execution_scope: {
+    readonly kind: string | null;
+    readonly code_paths: readonly string[];
+    readonly test_paths: readonly string[];
+    readonly forbidden_paths: readonly string[];
+  } | null;
+}
+
+/** Closed per-Slice obligation fingerprint (narrow carry leg). */
+export interface AcceptedPlanSliceObligationFingerprint {
+  readonly slice_id: string;
+  readonly goal: string | null;
+  readonly depends_on: readonly string[];
+  readonly authority_refs: readonly string[];
+  /** Task ids in the accepted Plan's OWN declaration order. */
+  readonly task_ids: readonly string[];
+  readonly tasks: readonly AcceptedPlanTaskObligationFingerprint[];
+}
+
+/** Per-Slice obligation fingerprints of ONE digest-verified accepted Plan. */
+export interface AcceptedPlanObligationFingerprints {
+  readonly accepted_plan_ref: string;
+  readonly accepted_plan_digest: string;
+  readonly git_basis_head: string;
+  readonly slices: Readonly<Record<string, AcceptedPlanSliceObligationFingerprint>>;
+}
+
+/**
+ * Project the closed obligation fingerprint of every Slice of ONE digest-
+ * verified accepted Plan blob (S93-H-T01).
+ *
+ * @throws {MesMaterializationError} the reader's own typed failures: the blob is
+ *   not readable at the given Git basis (the worktree file is NEVER a
+ *   substitute) or `SHA-256(blob)` does not equal `expectedPlanDigest`.
+ */
+export function readAcceptedPlanSliceObligationFingerprints(
+  input: AcceptedPlanGraphReadInput,
+): AcceptedPlanObligationFingerprints {
+  const { acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
+  const slices = readVerifiedAcceptedPlanSlices(input);
+  const bySlice: Record<string, AcceptedPlanSliceObligationFingerprint> = {};
+  for (const slice of slices) {
+    const sliceAuthorityRefs = [...(slice.authority_refs ?? [])];
+    bySlice[slice.slice] = {
+      slice_id: slice.slice,
+      goal: slice.goal ?? null,
+      depends_on: [...(slice.depends_on ?? [])],
+      authority_refs: sliceAuthorityRefs,
+      task_ids: slice.tasks.map((task) => task.task),
+      tasks: slice.tasks.map((task) => {
+        const scope = task.execution_scope;
+        return {
+          task_id: task.task,
+          goal: task.goal ?? null,
+          done: task.done ?? null,
+          stop: task.stop ?? null,
+          dependencies: [...task.dependencies],
+          blocked_by: [...(task.blocked_by ?? [])],
+          obligation_state: task.obligation_state,
+          verification_refs: [...task.verification_refs],
+          required_skills: [...(task.required_skills ?? [])],
+          code_anchors: [...(task.code_anchors ?? [])],
+          // Task-declared refs, else the Slice's declared set (the reader's ONE
+          // inheritance rule) — never a runtime / JIT back-fill.
+          authority_refs: [...(task.authority_refs ?? sliceAuthorityRefs)],
+          execution_scope:
+            scope === undefined
+              ? null
+              : {
+                  kind: scope.kind ?? null,
+                  code_paths: [...scope.code_paths],
+                  test_paths: [...scope.test_paths],
+                  forbidden_paths: [...(scope.forbidden_paths ?? [])],
+                },
+        };
+      }),
+    };
+  }
+  return {
+    accepted_plan_ref: acceptedPlanRef,
+    accepted_plan_digest: expectedPlanDigest,
+    git_basis_head: gitBasisHead,
+    slices: Object.freeze(bySlice),
+  };
+}
+
+/** One addressable proof obligation (PO) of the accepted Plan (S62-B-T01 / PO-S62-B-01). */
+export interface AcceptedPlanProofObligation {
+  readonly po_id: string;
+  readonly statement: string;
+  /** The independent Seam entities this PO points at (seam ids, without the leading `#`). */
+  readonly seam: readonly string[];
+  /** Root-bound oracle refs of this PO. */
+  readonly oracle: readonly string[];
+  readonly assertion_class: string;
+  /** The owning Task identity of the accepted Plan. */
+  readonly owner: string;
+  /** The Markdown address (`<a id="…">`) that makes the entity addressable. */
+  readonly anchor: string;
+}
+
+/** One independently declared Seam entity of the accepted Plan (S62-B-T01). */
+export interface AcceptedPlanSeamEntity {
+  readonly seam_id: string;
+  /** `existing` = an existing interface / test seam; `new` = a new-behaviour design basis. */
+  readonly basis_kind: 'existing' | 'new';
+  readonly basis_refs: readonly string[];
+  readonly anchor: string;
+}
+
+/** One owner-branch → Plan obligations → assertion kind coverage row (S62-B-T01). */
+export interface AcceptedPlanCoverageRow {
+  readonly authority_owner_refs: readonly string[];
+  readonly po_ids: readonly string[];
+  readonly kind: string;
+}
+
+/** One Slice interface (consumes / produces) of the accepted Plan (S62-B-T01). */
+export interface AcceptedPlanSliceInterface {
+  readonly slice: string;
+  readonly consumes: string;
+  readonly produces: string;
+}
+
+/** The addressable proof entities of one digest-verified accepted Plan (S62-B-T01). */
+export interface AcceptedPlanProofEntities {
+  readonly accepted_plan_ref: string;
+  readonly accepted_plan_digest: string;
+  readonly git_basis_head: string;
+  readonly proof_obligations: readonly AcceptedPlanProofObligation[];
+  readonly seams: readonly AcceptedPlanSeamEntity[];
+  readonly coverage: readonly AcceptedPlanCoverageRow[];
+  readonly slice_interfaces: readonly AcceptedPlanSliceInterface[];
+}
+
+/** Closed input of the proof-entity read (the SAME exact-blob identity as the graph read). */
+export interface AcceptedPlanProofEntitiesReadInput {
   readonly gitRoot: string;
   readonly acceptedPlanRef: string;
   readonly expectedPlanDigest: string;
   readonly gitBasisHead: string;
-  readonly taskId: string;
-  readonly candidateJitReadSet: unknown;
 }
 
-/** Exact-scope projection: the accepted classification plus the SAME validated JIT Read Set. */
-export interface AcceptedPlanJitProjection {
-  readonly accepted_plan_ref: string;
-  readonly accepted_plan_digest: string;
-  readonly git_basis_head: string;
-  readonly task_id: string;
-  readonly execution_scope: AcceptedPlanTaskExecutionScope;
-  readonly jit_read_set: JitReadSet;
-  readonly jit_send_content: Record<string, unknown>;
+/** Coverage table header, as the accepted Plan renders it (owner branch / Plan obligation / kind). */
+const PLAN_COVERAGE_HEADER: readonly string[] = ['Authority owner 分支', 'Plan 义务', 'kind'];
+/** Closed Seam basis-kind renderings: existing evidence vs new-behaviour design basis. */
+const SEAM_EXISTING_BASIS_PREFIXES: readonly string[] = ['既有依据'];
+const SEAM_NEW_BASIS_PREFIXES: readonly string[] = ['新行为的依据', '新行为的设计依据为'];
+/** Canonical Seam / PO entity identities (`.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read`). */
+const PLAN_SEAM_ID_RE = /^SEAM-[A-Z0-9-]+$/;
+const PLAN_PO_ID_RE = /^PO-[A-Z0-9-]+$/;
+/** A PO seam pointer: `#seam-…` (the Seam entity's Markdown address). */
+const PLAN_SEAM_REF_RE = /^#(seam-[a-z0-9-]+)$/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Every Markdown code-span content of one value, in order. */
+function planCodeSpanContents(value: string): string[] {
+  const spans: string[] = [];
+  let cursor = 0;
+  while (cursor < value.length) {
+    const open = value.indexOf('`', cursor);
+    if (open === -1) break;
+    const close = value.indexOf('`', open + 1);
+    if (close === -1) break;
+    spans.push(value.slice(open + 1, close).trim());
+    cursor = close + 1;
+  }
+  return spans;
+}
+
+/** One Markdown table line → trimmed cells (a non-table line yields no cells). */
+function splitPlanTableRow(line: string): string[] {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('|')) return [];
+  const cells = trimmed.split('|');
+  cells.shift();
+  cells.pop();
+  return cells.map((cell) => cell.trim());
+}
+
+/** A Markdown table separator row (`|---|---|---|`, optional alignment colons). */
+function isPlanTableSeparator(cells: readonly string[]): boolean {
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+/** Closed Seam basis kind of one Seam entity body, or `undefined` when it declares none. */
+function seamBasisKind(body: string): 'existing' | 'new' | undefined {
+  if (SEAM_EXISTING_BASIS_PREFIXES.some((prefix) => body.startsWith(prefix))) return 'existing';
+  if (SEAM_NEW_BASIS_PREFIXES.some((prefix) => body.startsWith(prefix))) return 'new';
+  return undefined;
 }
 
 /**
- * Project the accepted Plan's per-Task execution scope into the JIT Read Set
- * (S17-A-T02 / PO-S17-A-04).
- *
- * The entry is the ONLY scope authority the dispatch path needs: it takes the
- * closed single input, resolves the digest-verified accepted Plan blob, takes
- * that Task's declared classification, and constructs + validates the SAME JIT
- * Read Set through the packet family's single-source construct/validate pair
- * (no second parser, no second digest check, no second schema, no general
- * dispatcher). Every mismatch — stale digest, unknown / absent Task scope,
- * another Task's identity, another accepted Plan, or a path list whose
- * classification differs from the accepted Plan (including a candidate that
- * only preserves the UNION) — is a typed no-write raised BEFORE any output, and
- * the failed path never falls back to a stale input (it reads no ambient /
- * fixed path and writes nothing).
- *
- * The caller supplies only the candidate packet; the accepted classification is
- * never an input, so it can never be dictated by the caller.
+ * The declared rendered tail of the PO entity: every field rendered AFTER the
+ * statement and BEFORE the Markdown address. Read from the GENERATED declaration
+ * (`./plan-entity-fields`, generated from the framework owner), so a field
+ * added / removed / relabelled in the owner changes what the reader parses.
  */
-export function projectAcceptedPlanJitReadSet(input: AcceptedPlanJitProjectionInput): AcceptedPlanJitProjection {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
-    materializeFail('invalid-field', 'accepted Plan → JIT scope projection requires the closed single input object — no-write');
+function planProofObligationRenderedTail(): readonly PlanProofEntityField[] {
+  const fields = PLAN_PROOF_ENTITY_FIELDS.proof_obligation;
+  const statementIndex = fields.findIndex((field) => field.name === 'statement');
+  const anchorIndex = fields.findIndex((field) => field.name === 'anchor');
+  if (statementIndex < 0 || anchorIndex <= statementIndex) {
+    materializeFail(
+      'invalid-derived-fact',
+      'the Plan proof-entity field declaration lost its statement … anchor range — regenerate it from the framework owner, no-write',
+    );
   }
-  const record = input as unknown as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (!ACCEPTED_PLAN_JIT_PROJECTION_FIELDS.includes(key)) {
-      materializeFail('invalid-field', `accepted Plan → JIT scope projection input carries unknown field ${JSON.stringify(key)} — no-write`);
+  return fields.slice(statementIndex + 1, anchorIndex);
+}
+
+/** The accepted-Plan label of one declared field (the declaration is the only source). */
+function planProofEntityFieldLabel(kind: PlanProofEntityKind, name: string): string {
+  const field = PLAN_PROOF_ENTITY_FIELDS[kind].find((entry) => entry.name === name);
+  if (field === undefined) {
+    materializeFail(
+      'invalid-derived-fact',
+      `the Plan proof-entity field declaration for ${kind} declares no field ${JSON.stringify(name)} — regenerate it from the framework owner, no-write`,
+    );
+  }
+  return field.label;
+}
+
+/**
+ * The closed PO entity line: Markdown address + bold identity + statement + the
+ * DECLARED rendered tail. The tail labels come from the single field
+ * declaration (`./plan-entity-fields`), so the grammar cannot drift from it.
+ */
+function proofObligationLinePattern(): RegExp {
+  const tail = planProofObligationRenderedTail()
+    .map((field) => `${escapeRegExp(field.label)}：(.*?)`)
+    .join('；');
+  return new RegExp(`^\\s*- <a id="(po-[a-z0-9-]+)"></a>\\*\\*([A-Z0-9-]+)\\*\\*：(.*?)[。；]${tail}。\\s*$`);
+}
+
+/** The closed Seam entity line: Markdown address + bold identity + basis statement. */
+function seamEntityLinePattern(): RegExp {
+  return /^\s*- <a id="(seam-[a-z0-9-]+)"><\/a>\*\*([A-Z0-9-]+)\*\*：(.*)$/;
+}
+
+/** One Slice interface bullet header: `- **<slice id>**：…`. */
+const SLICE_INTERFACE_BULLET_RE = /^\s*-\s+\*\*([^*]+)\*\*：(.*)$/;
+
+/**
+ * Expose the accepted Plan's addressable proof entities — PO / independent Seam
+ * / Coverage / Slice interface — read from the EXACT digest-verified blob
+ * (S62-B-T01 / PO-S62-B-01 / PO-S62-B-02).
+ *
+ * The entity surface is ADDITIVE: a retained-legacy Plan, or any accepted Plan
+ * that declares no anchored entity, simply has an ABSENT entity set (empty
+ * lists) and stays readable exactly as before — nothing is guessed, back-filled
+ * or rewritten. A declared entity that does not close (malformed line, identity
+ * that its own Markdown address does not reach, duplicate identity, missing
+ * declared field, an unresolvable Seam / PO / Slice / owner reference) is a
+ * typed no-write: an ambiguous reference is never silently dropped.
+ */
+export function readAcceptedPlanProofEntities(input: AcceptedPlanProofEntitiesReadInput): AcceptedPlanProofEntities {
+  const { acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
+  const { text, slices } = readVerifiedAcceptedPlan(input);
+
+  const planTasks = new Set<string>();
+  const planSlices = new Set<string>();
+  for (const slice of slices) {
+    planSlices.add(slice.slice);
+    for (const task of slice.tasks) planTasks.add(task.task);
+  }
+
+  const poLinePattern = proofObligationLinePattern();
+  const seamLinePattern = seamEntityLinePattern();
+  const poTail = planProofObligationRenderedTail();
+  const consumesLabel = planProofEntityFieldLabel('slice_interface', 'consumes');
+  const producesLabel = planProofEntityFieldLabel('slice_interface', 'produces');
+
+  function fail(detail: string): never {
+    materializeFail('invalid-derived-fact', `accepted Plan proof entity ${detail} (${acceptedPlanRef}) — no-write`);
+  }
+
+  const proofObligations: AcceptedPlanProofObligation[] = [];
+  const seamEntities: AcceptedPlanSeamEntity[] = [];
+  const coverage: AcceptedPlanCoverageRow[] = [];
+  const sliceInterfaces: AcceptedPlanSliceInterface[] = [];
+  const poAnchors = new Set<string>();
+  const seamAnchors = new Set<string>();
+  const declaredSlices = new Set<string>();
+
+  const parseCoverageRow = (cells: readonly string[]): AcceptedPlanCoverageRow => {
+    if (cells.length !== PLAN_COVERAGE_HEADER.length) {
+      fail(`Coverage row ${JSON.stringify(cells.join(' | '))} does not carry the ${PLAN_COVERAGE_HEADER.length} declared columns`);
+    }
+    const ownerRefs = planCodeSpanContents(cells[0]);
+    if (ownerRefs.length === 0) fail(`Coverage row ${JSON.stringify(cells[0])} names no Authority owner branch ref`);
+    for (const ref of ownerRefs) {
+      if (!isCanonicalRootRelativeRef(ref)) {
+        fail(`Coverage owner branch ref ${JSON.stringify(ref)} is not a canonical root-bound ref`);
+      }
+    }
+    const poIds = cells[1].split('、').map((poId) => poId.trim()).filter((poId) => poId.length > 0);
+    if (poIds.length === 0) fail(`Coverage row ${JSON.stringify(cells[0])} enumerates no Plan obligation`);
+    const kind = cells[2].trim();
+    if (kind.length === 0) fail(`Coverage row ${JSON.stringify(cells[0])} declares no assertion kind`);
+    return { authority_owner_refs: ownerRefs, po_ids: poIds, kind };
+  };
+
+  const parseProofObligation = (match: RegExpExecArray): AcceptedPlanProofObligation => {
+    const [, anchor, poId, statement, ...tailValues] = match;
+    if (!PLAN_PO_ID_RE.test(poId)) fail(`PO identity ${JSON.stringify(poId)} is not a canonical PO-… identity`);
+    if (anchor !== poId.toLowerCase()) {
+      fail(`PO ${poId} anchor ${JSON.stringify(anchor)} does not address its own identity`);
+    }
+    if (poAnchors.has(anchor)) fail(`duplicate PO anchor ${JSON.stringify(anchor)}`);
+    poAnchors.add(anchor);
+    const statementText = statement.trim();
+    if (statementText.length === 0) fail(`PO ${poId} carries no statement`);
+    const values = new Map<string, string>();
+    poTail.forEach((field, index) => values.set(field.name, tailValues[index] ?? ''));
+    const seamRefs = planCodeSpanContents(values.get('seam') ?? '');
+    if (seamRefs.length === 0) fail(`PO ${poId} declares no seam reference`);
+    const seams = seamRefs.map((ref) => {
+      const parsed = PLAN_SEAM_REF_RE.exec(ref);
+      if (parsed === null) fail(`PO ${poId} seam reference ${JSON.stringify(ref)} is not a #seam-… pointer`);
+      return parsed[1];
+    });
+    const oracleRefs = planCodeSpanContents(values.get('oracle') ?? '');
+    if (oracleRefs.length === 0) fail(`PO ${poId} declares no oracle reference`);
+    for (const ref of oracleRefs) {
+      if (!isCanonicalRootRelativeRef(ref)) {
+        fail(`PO ${poId} oracle reference ${JSON.stringify(ref)} is not a canonical root-bound ref`);
+      }
+    }
+    const assertionClass = (values.get('assertion_class') ?? '').trim();
+    if (assertionClass.length === 0) fail(`PO ${poId} declares no assertion class`);
+    const owner = (values.get('owner') ?? '').trim();
+    if (!MES_TASK_ID_RE.test(owner)) fail(`PO ${poId} owner ${JSON.stringify(owner)} is not a canonical Task identity`);
+    if (!planTasks.has(owner)) fail(`PO ${poId} owner ${owner} is not a Task of the same accepted Plan`);
+    return {
+      po_id: poId,
+      statement: statementText,
+      seam: seams,
+      oracle: oracleRefs,
+      assertion_class: assertionClass,
+      owner,
+      anchor,
+    };
+  };
+
+  const parseSeamEntity = (match: RegExpExecArray): AcceptedPlanSeamEntity => {
+    const [, anchor, seamId, body] = match;
+    if (!PLAN_SEAM_ID_RE.test(seamId)) fail(`Seam identity ${JSON.stringify(seamId)} is not a canonical SEAM-… identity`);
+    if (anchor !== seamId.toLowerCase()) {
+      fail(`Seam ${seamId} anchor ${JSON.stringify(anchor)} does not address its own identity`);
+    }
+    if (seamAnchors.has(anchor)) fail(`duplicate Seam anchor ${JSON.stringify(anchor)}`);
+    seamAnchors.add(anchor);
+    const basisKind = seamBasisKind(body);
+    if (basisKind === undefined) {
+      fail(
+        `Seam ${seamId} declares no closed basis kind (${SEAM_EXISTING_BASIS_PREFIXES.join(' / ')} … | ${SEAM_NEW_BASIS_PREFIXES.join(' / ')} …)`,
+      );
+    }
+    const basisRefs = planCodeSpanContents(body);
+    if (basisRefs.length === 0) fail(`Seam ${seamId} carries no basis reference`);
+    return { seam_id: seamId, basis_kind: basisKind, basis_refs: basisRefs, anchor };
+  };
+
+  const parseSliceInterface = (line: string): AcceptedPlanSliceInterface | undefined => {
+    const match = SLICE_INTERFACE_BULLET_RE.exec(line);
+    if (match === null) return undefined;
+    const [, slice, body] = match;
+    if (!MES_SLICE_ID_RE.test(slice)) return undefined;
+    if (!planSlices.has(slice)) fail(`Slice interface ${slice} is not a Slice of the same accepted Plan`);
+    if (declaredSlices.has(slice)) fail(`Slice ${slice} declares its interface more than once`);
+    declaredSlices.add(slice);
+    const segments = body
+      .split('；')
+      .map((segment) => segment.trim())
+      .filter((segment) => segment.length > 0);
+    if (segments[0] === undefined || !segments[0].startsWith(`${consumesLabel} `)) {
+      fail(`Slice interface ${slice} does not open with its ${consumesLabel} statement`);
+    }
+    if (segments[1] === undefined || !segments[1].startsWith(`${producesLabel} `)) {
+      fail(`Slice interface ${slice} does not carry its ${producesLabel} statement`);
+    }
+    const consumes = segments[0].slice(consumesLabel.length).trim().replace(/。$/, '').trim();
+    const produces = segments[1].slice(producesLabel.length).trim().replace(/。$/, '').trim();
+    if (consumes.length === 0) fail(`Slice interface ${slice} carries an empty ${consumesLabel} statement`);
+    if (produces.length === 0) fail(`Slice interface ${slice} carries an empty ${producesLabel} statement`);
+    return { slice, consumes, produces };
+  };
+
+  let coverageHeaderSeen = false;
+  let coverageSeparatorSeen = false;
+
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      coverageHeaderSeen = false;
+      continue;
+    }
+
+    // Coverage table: owner branch → Plan obligations → assertion kind.
+    if (trimmed.startsWith('|')) {
+      const cells = splitPlanTableRow(trimmed);
+      if (!coverageHeaderSeen) {
+        if (
+          cells.length === PLAN_COVERAGE_HEADER.length &&
+          cells.every((cell, index) => cell === PLAN_COVERAGE_HEADER[index])
+        ) {
+          coverageHeaderSeen = true;
+          coverageSeparatorSeen = false;
+        }
+        continue;
+      }
+      if (!coverageSeparatorSeen) {
+        if (!isPlanTableSeparator(cells)) {
+          fail(`Coverage table carries no separator row after ${JSON.stringify(PLAN_COVERAGE_HEADER.join(' | '))}`);
+        }
+        coverageSeparatorSeen = true;
+        continue;
+      }
+      coverage.push(parseCoverageRow(cells));
+      continue;
+    }
+    coverageHeaderSeen = false;
+
+    const seamMatch = seamLinePattern.exec(line);
+    if (seamMatch !== null) {
+      seamEntities.push(parseSeamEntity(seamMatch));
+      continue;
+    }
+    if (trimmed.includes('<a id="seam-')) {
+      fail(`line ${JSON.stringify(trimmed)} carries a Seam address outside the closed Seam entity grammar`);
+    }
+
+    const poMatch = poLinePattern.exec(line);
+    if (poMatch !== null) {
+      proofObligations.push(parseProofObligation(poMatch));
+      continue;
+    }
+    if (trimmed.includes('<a id="po-')) {
+      fail(`PO entity line ${JSON.stringify(trimmed)} is not the closed PO entity grammar`);
+    }
+
+    const sliceInterface = parseSliceInterface(line);
+    if (sliceInterface !== undefined) sliceInterfaces.push(sliceInterface);
+  }
+
+  // Cross-Plan references: a PO seam pointer, a Coverage PO enumeration and a
+  // Slice interface must resolve inside the SAME accepted Plan. A dangling or
+  // ambiguous reference is refused here, never silently dropped.
+  const declaredSeamIds = new Set(seamEntities.map((seam) => seam.anchor));
+  const declaredPoIds = new Set(proofObligations.map((po) => po.po_id));
+  for (const po of proofObligations) {
+    for (const seam of po.seam) {
+      if (!declaredSeamIds.has(seam)) {
+        fail(`PO ${po.po_id} references undeclared Plan seam ${JSON.stringify(`#${seam}`)}`);
+      }
     }
   }
-  for (const field of ACCEPTED_PLAN_JIT_PROJECTION_FIELDS) {
-    if (record[field] === undefined) {
-      materializeFail('invalid-field', `accepted Plan → JIT scope projection input is missing ${JSON.stringify(field)} — no-write`);
+  for (const row of coverage) {
+    for (const poId of row.po_ids) {
+      if (!declaredPoIds.has(poId)) {
+        fail(
+          `Coverage row ${JSON.stringify(row.authority_owner_refs.join('、'))} names PO ${poId} that the accepted Plan does not declare`,
+        );
+      }
     }
-  }
-  const gitRoot = record.gitRoot;
-  if (typeof gitRoot !== 'string' || gitRoot.length === 0) {
-    materializeFail('invalid-field', 'accepted Plan → JIT scope projection requires a non-empty canonical project root — no-write');
-  }
-  const taskId = record.taskId;
-  if (typeof taskId !== 'string' || !MES_TASK_ID_RE.test(taskId)) {
-    materializeFail('invalid-field', `accepted Plan → JIT scope projection taskId ${JSON.stringify(taskId)} is not a canonical Task id — no-write`);
-  }
-
-  // The ONE classification authority: the digest-verified accepted Plan blob.
-  const scopes = readAcceptedPlanExecutionScopes({
-    gitRoot,
-    acceptedPlanRef: record.acceptedPlanRef as string,
-    expectedPlanDigest: record.expectedPlanDigest as string,
-    gitBasisHead: record.gitBasisHead as string,
-  });
-  const scope = Object.prototype.hasOwnProperty.call(scopes.task_execution_scopes, taskId)
-    ? scopes.task_execution_scopes[taskId]
-    : undefined;
-  if (scope === undefined) {
-    materializeFail(
-      'invalid-derived-fact',
-      `accepted Plan ${scopes.accepted_plan_ref} exposes no canonical execution_scope for Task ${JSON.stringify(taskId)} — an absent / legacy scope is never guessed or back-filled, no-write`,
-    );
-  }
-
-  // Construct + validate through the packet family's SINGLE construct/validate
-  // pair. A rejection keeps the validator's own typed code in the message.
-  let jitSendContent: Record<string, unknown>;
-  let jitReadSet: JitReadSet;
-  try {
-    jitSendContent = constructJitReadSetEnvelope(record.candidateJitReadSet);
-    jitReadSet = validateJitReadSetEnvelope(jitSendContent);
-  } catch (error) {
-    const code = (error as { readonly code?: unknown }).code;
-    materializeFail(
-      'invalid-field',
-      `candidate JIT Read Set failed the single-source packet validation (${typeof code === 'string' ? code : 'unknown'}): ${error instanceof Error ? error.message : String(error)} — no-write`,
-    );
-  }
-
-  if (jitReadSet.task_id !== taskId) {
-    materializeFail(
-      'invalid-derived-fact',
-      `candidate JIT Read Set task_id ${JSON.stringify(jitReadSet.task_id)} is not the projected Task ${JSON.stringify(taskId)} — no-write`,
-    );
-  }
-  if (jitReadSet.plan_ref !== scopes.accepted_plan_ref) {
-    materializeFail(
-      'invalid-derived-fact',
-      `candidate JIT Read Set plan_ref ${JSON.stringify(jitReadSet.plan_ref)} is not the accepted Plan ${JSON.stringify(scopes.accepted_plan_ref)} — no-write`,
-    );
-  }
-  if (!sameStringList(jitReadSet.allowed_scope.code_paths, scope.code_paths)) {
-    materializeFail(
-      'invalid-derived-fact',
-      `candidate JIT Read Set code_paths ${JSON.stringify([...jitReadSet.allowed_scope.code_paths])} is not the accepted Plan classification ${JSON.stringify([...scope.code_paths])} — a same-union / different-classification path set fails closed, no-write`,
-    );
-  }
-  if (!sameStringList(jitReadSet.allowed_scope.test_paths, scope.test_paths)) {
-    materializeFail(
-      'invalid-derived-fact',
-      `candidate JIT Read Set test_paths ${JSON.stringify([...jitReadSet.allowed_scope.test_paths])} is not the accepted Plan classification ${JSON.stringify([...scope.test_paths])} — a same-union / different-classification path set fails closed, no-write`,
-    );
   }
 
   return {
-    accepted_plan_ref: scopes.accepted_plan_ref,
-    accepted_plan_digest: scopes.accepted_plan_digest,
-    git_basis_head: scopes.git_basis_head,
-    task_id: taskId,
-    execution_scope: scope,
-    jit_read_set: jitReadSet,
-    jit_send_content: jitSendContent,
+    accepted_plan_ref: acceptedPlanRef,
+    accepted_plan_digest: expectedPlanDigest,
+    git_basis_head: gitBasisHead,
+    proof_obligations: proofObligations,
+    seams: seamEntities,
+    coverage,
+    slice_interfaces: sliceInterfaces,
   };
 }
 
+/** Closed single-input field set of `projectTaskProofPointers`. */
+const TASK_PROOF_POINTER_FIELDS: readonly string[] = ['entities', 'taskId'];
+
+/**
+ * One dispatch-face PO / Seam pointer pair of a single Task.
+ *
+ * The Plan OWNS the PO / Seam entities; the dispatch face carries POINT­ERS only
+ * (`.agents/contracts/brain/automation/execution.md#/entities/jit-work-packet`): the PO
+ * identities owned by this Task, and the Seam pointers (identity + basis) those
+ * POs point at. Nothing is copied, guessed or back-filled — an accepted Plan of
+ * an older generation that declares no entity yields an EMPTY pointer pair, and
+ * a PO seam pointer that does not resolve inside the same accepted Plan is a
+ * typed no-write (never a silent drop).
+ */
+export interface TaskProofPointers {
+  readonly po_ids: readonly string[];
+  readonly seams: readonly { readonly seam_id: string; readonly basis_kind: 'existing' | 'new'; readonly basis_refs: readonly string[] }[];
+}
+
+/** Closed input of the per-Task PO / Seam pointer projection. */
+export interface TaskProofPointerInput {
+  readonly entities: AcceptedPlanProofEntities;
+  readonly taskId: string;
+}
+
+/**
+ * Project the accepted Plan's proof entities into the dispatch face's PO / Seam
+ * pointers for ONE Task (S62-C-T01 / PO-S62-C-01).
+ *
+ * Pure: no Git read, no MES read, no write. Order is the Plan's own order (PO
+ * order; first-seen Seam order), and a Seam referenced by two of this Task's POs
+ * is ONE pointer.
+ */
+export function projectTaskProofPointers(input: TaskProofPointerInput): TaskProofPointers {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    materializeFail('invalid-field', 'Task PO / Seam pointer projection requires the closed single input object — no-write');
+  }
+  const record = input as unknown as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!TASK_PROOF_POINTER_FIELDS.includes(key)) {
+      materializeFail('invalid-field', `Task PO / Seam pointer projection input carries unknown field ${JSON.stringify(key)} — no-write`);
+    }
+  }
+  const entities = record.entities;
+  if (typeof entities !== 'object' || entities === null || Array.isArray(entities)) {
+    materializeFail('invalid-field', 'Task PO / Seam pointer projection requires the accepted Plan proof entities — no-write');
+  }
+  const taskId = record.taskId;
+  if (typeof taskId !== 'string' || !MES_TASK_ID_RE.test(taskId)) {
+    materializeFail('invalid-field', `Task PO / Seam pointer projection taskId ${JSON.stringify(taskId)} is not a canonical Task id — no-write`);
+  }
+  const proofEntities = entities as AcceptedPlanProofEntities;
+  const poIds: string[] = [];
+  const seams: { seam_id: string; basis_kind: 'existing' | 'new'; basis_refs: readonly string[] }[] = [];
+  const seenSeams = new Set<string>();
+  for (const po of proofEntities.proof_obligations) {
+    if (po.owner !== taskId) continue;
+    poIds.push(po.po_id);
+    for (const seamRef of po.seam) {
+      if (seenSeams.has(seamRef)) continue;
+      const entity = proofEntities.seams.find((seam) => seam.anchor === seamRef);
+      if (entity === undefined) {
+        materializeFail(
+          'invalid-derived-fact',
+          `PO ${po.po_id} of Task ${JSON.stringify(taskId)} points at Seam ${JSON.stringify(`#${seamRef}`)} that the same accepted Plan does not declare — no JIT, no-write`,
+        );
+      }
+      seenSeams.add(seamRef);
+      seams.push({ seam_id: entity.seam_id, basis_kind: entity.basis_kind, basis_refs: [...entity.basis_refs] });
+    }
+  }
+  return { po_ids: poIds, seams };
+}
 
 // ──────────────────────────────────────────────────────────────────────────
 // JIT derivation input mode (S20-A-T01 / PO-S20-A-01 · PO-S20-A-02 · PO-S20-A-03)
@@ -1544,6 +2732,11 @@ const ACCEPTED_PLAN_JIT_DERIVATION_FIELDS: readonly string[] = [
   'laneActionToken',
   'gitBasis',
   'replanImpact',
+  // (S100-K-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 8 条)
+  // The transaction-derived narrow-carry conclusion, exactly like `replanImpact`:
+  // it is derived ABOVE this reader by the caller that already resolved the
+  // accepted generation (never a caller-supplied carry list at the CLI boundary).
+  'narrowCarriedSlices',
   'callerStaticFields',
 ];
 
@@ -1613,6 +2806,19 @@ export interface AcceptedPlanJitDerivationInput {
   readonly gitBasis: { readonly head: string; readonly branch: string; readonly worktree: string };
   /** RAW reliable-impact input for an older accepted generation (passed through). */
   readonly replanImpact?: unknown;
+  /**
+   * (S100-K-T01 / narrow-carry-leg 第 8 条) The transaction-derived narrow-carry
+   * conclusion (canonical Slice ids), forwarded to the ONE ready-selection and
+   * dependency-availability owner so a narrow-carried Slice's older-generation
+   * accepted outcome is not blocked by an independently invalidated projection.
+   *
+   * (S100-K-T01 bounded repair / CV d5c63b62) A PROVIDED value is forwarded
+   * VERBATIM — only `undefined` is omitted — so the shared successor-barrier
+   * owner applies its one typed validation to it. Silently dropping a malformed
+   * value would make it behave exactly like "no conclusion" and still produce
+   * JIT, which is precisely the fail-open asymmetry this repair closes.
+   */
+  readonly narrowCarriedSlices?: readonly string[];
   /** Legacy caller-filled static fields: accepted, never used. */
   readonly callerStaticFields?: unknown;
 }
@@ -1722,6 +2928,7 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
   // `callerStaticFields` / `replanImpact` are the only remaining input fields and
   // are handled below: the former is NEVER read (A is the only static source).
   const replanImpact = record.replanImpact === undefined ? undefined : (record.replanImpact as ClassifySliceProofImpactInput);
+  const rawNarrowCarriedSlices = record.narrowCarriedSlices;
 
   // Stage / Slice derive from the canonical task id (same rule as task.start).
   const sliceId = taskId.slice(0, taskId.lastIndexOf('-'));
@@ -1737,7 +2944,13 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
   // from a second selection rule, pointer or newest-wins computation. A closed
   // cycle never falls back to the accepted generation or Work tip that belonged
   // to it.
-  const cycle = resolveCurrentOpenCycle(DERIVE_EVENT_KIND, durableFacts);
+  // (S51-B-T04) The derive path asks the ONE owner with the durable identities
+  // of its OWN durable read (`record.durableFacts`), exactly as the materializer
+  // does for every handler: the exemption must be reachable on the production
+  // JIT path, or a post-eviction cycle would be misread as still open.
+  const cycle = resolveCurrentOpenCycle(DERIVE_EVENT_KIND, durableFacts, {
+    durableFactIds: new Set(durableFacts.map((fact) => fact.fact_id)),
+  });
   const generation = resolveCurrentAcceptedGeneration(DERIVE_EVENT_KIND, durableFacts, stageId, cycle);
   const acceptedBindingOrUndefined = generation.plan_binding;
   if (acceptedBindingOrUndefined === undefined || acceptedBindingOrUndefined.binding_stage !== 'accepted') {
@@ -1849,8 +3062,8 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
     );
   }
   // The accepted Plan graph's OWN dependency edge set of THIS Task is the single
-  // machine source of `dependency_outputs`: an empty edge set is a decided
-  // "no declared dependency" ([]), never a failure to resolve anything.
+  // machine source of the dependency relation: an empty edge set is a decided
+  // "no declared dependency", never a failure to resolve anything.
   const declaredDependenciesOf = (id: string): readonly string[] =>
     graph.edges.filter((edge) => edge.kind === 'dependency' && edge.from === id).map((edge) => edge.to);
   const declaredDependencyTaskIds = declaredDependenciesOf(taskId);
@@ -1870,6 +3083,7 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
       taskObligations: graph.task_obligations,
       gitRoot,
       replanImpact,
+      ...(rawNarrowCarriedSlices === undefined ? {} : { narrowCarriedSlices: rawNarrowCarriedSlices as readonly string[] }),
     });
   } catch (error) {
     if (error instanceof SuccessorBarrierError && error.code === 'RESULT_BINDING_MISMATCH') {
@@ -1890,13 +3104,14 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
     );
   }
 
-  // (6b) `dependency_outputs` is DERIVED from the current execution relation,
-  // never transcribed and never defaulted. Each DECLARED dependency of this
-  // Task (the accepted Plan graph's own dependency edge set, resolved above)
-  // contributes exactly the evidence refs the ONE dependency-satisfaction
-  // implementation actually re-read for it — the SAME call the first-ready
-  // oracle above just made, so "is the dependency satisfied" and "which
-  // evidence proves it" can never be two computations:
+  // (6b) DEPENDENCY SATISFACTION is still proven here — and its re-readable
+  // evidence is still resolved — but it is NO LONGER a dispatch field (PRD
+  // Context U12): the Worker does not consume upstream outputs. Dependency
+  // availability and its evidence belong to the successor-barrier /
+  // producer-acceptance owners (`selectNextReadyTask` above and
+  // `resolveDependencyEvidenceInConsumerBasis` here). Each DECLARED dependency
+  // of this Task must still independently prove a non-empty re-readable evidence
+  // set in this consumer basis:
   //
   //   - a durably accepted new-implementation predecessor ⇒ its effective
   //     outcome's re-readable acceptance evidence ref (the durable Result ref);
@@ -1904,10 +3119,9 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
   //     `verification_refs` (no Work/Task/Result completion history is ever
   //     fabricated for reuse).
   //
-  // Any declared dependency without a proven, re-readable ref is a typed gap
-  // with zero JIT and no write — an unresolved dependency is NEVER written as
-  // `[]` (that value only ever comes from an EMPTY declared edge set).
-  const dependencyOutputs: string[] = [];
+  // Any declared dependency without one is a typed gap with zero JIT and no
+  // write. The refs themselves are NOT assembled into the packet, so the retired
+  // set-vs-multiset collapse has no consumer and is gone with the projection.
   for (const dependencyTaskId of declaredDependencyTaskIds) {
     let evidenceRefs: readonly string[];
     try {
@@ -1920,6 +3134,7 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
         obligations: graph.task_obligations,
         gitRoot,
         replanImpact,
+        ...(rawNarrowCarriedSlices === undefined ? {} : { narrowCarriedSlices: rawNarrowCarriedSlices as readonly string[] }),
       });
       if (!evidence.satisfied || evidence.evidence_refs.length === 0) {
         materializeFail(
@@ -1942,7 +3157,6 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
           `accepted Plan → JIT derivation dependency ${JSON.stringify(dependencyTaskId)} yielded a non-string evidence ref — no JIT, no-write`,
         );
       }
-      dependencyOutputs.push(ref);
     }
   }
   // (7) The Task structural range of A is the ONLY source of the static fields.
@@ -1979,27 +3193,64 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
     test_paths: [...scope.test_paths],
     forbidden_paths: [...(scope.forbidden_paths ?? [])],
   };
+  // A declared execution_scope must authorize at least ONE write surface. The
+  // dispatch face projects only the production list (test writes are a RULE), so
+  // an entirely empty Plan classification would dispatch a packet with no write
+  // surface at all — that is a typed gap, never a legal dispatch. A pure-test
+  // Task is legal precisely because its Plan declares a test path.
+  if (derivedScope.code_paths.length === 0 && derivedScope.test_paths.length === 0) {
+    materializeFail(
+      'invalid-derived-fact',
+      `accepted Plan task ${JSON.stringify(taskId)} declares an execution_scope with neither a production nor a test path (${acceptedPlanRef}) — a scope authorising no write surface yields no JIT, no-write`,
+    );
+  }
 
+  // (7b) PO / Seam are POINTERS on the dispatch face: the accepted Plan owns the
+  // entities, the packet carries the Task's PO identities plus the identity and
+  // basis of the Seams they point at. An older-generation accepted Plan declares
+  // no entity at all ⇒ empty pointers (never a guess); the Worker then returns to
+  // Brain when it hits an unbacked seam (no mechanical rule at dispatch).
+  const proofEntities = readAcceptedPlanProofEntities({
+    gitRoot,
+    acceptedPlanRef,
+    expectedPlanDigest: planDigest,
+    gitBasisHead,
+  });
+  const proofPointers = projectTaskProofPointers({ entities: proofEntities, taskId });
   // (8) The send content IS the construct/validate pair's object. The derived
   // content is built in exactly the canonical JIT field set; the runtime
   // protected-path / list / disjointness rules stay with the validator (never
   // copied here and never relaxed).
   const jitContent: Record<string, unknown> = {
     execution_mode: 'NORMAL',
+    stage_id: stageId,
+    slice_id: sliceId,
     task_id: taskId,
     task_goal: staticFields.task_goal,
     plan_ref: acceptedPlanRef,
-    authority_refs: [...staticFields.authority_refs],
-    code_anchors: [...staticFields.code_anchors],
+    // (PO-S96-F-01 / contracts §4.2) The JIT's `git_basis` is the EXECUTION
+    // relation B — the current Work attempt's validated basis, which is also the
+    // basis the Task Result acceptance compares against. The accepted Plan text
+    // basis A (`gitBasisHead`) is used ONLY to read/verify the exact Plan blob
+    // above (and to read the PO/Seam entities): it never binds the Worker's own
+    // dispatch, so a JIT carrying A would send every Worker Result to a
+    // `binding-mismatch` when A ≠ B.
+    git_basis: { head: workBasis.head, worktree: workBasis.worktree },
+    required_skills: [...staticFields.required_skills],
     allowed_scope: {
       code_paths: derivedScope.code_paths,
-      test_paths: derivedScope.test_paths,
       forbidden_paths: derivedScope.forbidden_paths,
     },
-    dependency_outputs: dependencyOutputs,
+    po_ids: [...proofPointers.po_ids],
+    seams: proofPointers.seams.map((seam) => ({
+      seam_id: seam.seam_id,
+      basis_kind: seam.basis_kind,
+      basis_refs: [...seam.basis_refs],
+    })),
+    authority_refs: [...staticFields.authority_refs],
+    code_anchors: [...staticFields.code_anchors],
     done_criteria: [...staticFields.done_criteria],
     stop_conditions: [...staticFields.stop_conditions],
-    required_skills: [...staticFields.required_skills],
     actionToken: laneActionToken,
   };
 

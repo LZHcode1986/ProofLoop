@@ -165,9 +165,64 @@ export function resolveExactGitToplevel(candidate: string): string {
  * (STATIC-40 N1: a foreign repository fails closed before any Git write).
  */
 export function sameGitCommonRepository(a: string, b: string): boolean {
+  // Boolean facade over the tri-state observation: only a PROVEN same relation
+  // is `true` (an unobservable one stays fail-closed `false`). Callers that
+  // must distinguish "different" from "unverifiable" use the tri-state owner.
+  return observeGitCommonRepositoryRelationship(a, b) === 'same';
+}
+
+/** Tri-state observation of one candidate's Git worktree identity. */
+export type GitWorktreeIdentity = 'main' | 'linked' | 'unknown';
+
+/**
+ * Observe whether `candidate` is the MAIN worktree (the canonical Project Root)
+ * or a LINKED (secondary) worktree — three states, never two.
+ *
+ * `'unknown'` means the observation itself failed (a `rev-parse` probe failed,
+ * or the reported git dir could not be resolved). It is NOT a synonym for
+ * `'main'`: collapsing "unverifiable" into "proved to be the main root" is a
+ * fail-open (S62-D CV5), so every caller must handle the third state
+ * explicitly and fail CLOSED.
+ */
+export function observeGitWorktreeIdentity(candidate: string): GitWorktreeIdentity {
+  const resolved = path.resolve(candidate);
+  const readDir = (flag: string): string | null => {
+    try {
+      const raw = execFileSync('git', ['rev-parse', flag], {
+        cwd: resolved,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      if (raw.length === 0) return null;
+      const abs = path.isAbsolute(raw) ? raw : path.resolve(resolved, raw);
+      return fs.realpathSync(abs);
+    } catch {
+      return null;
+    }
+  };
+  const gitDir = readDir('--git-dir');
+  const commonDir = readDir('--git-common-dir');
+  if (gitDir === null || commonDir === null) return 'unknown';
+  return gitDir === commonDir ? 'main' : 'linked';
+}
+
+/** Tri-state observation of the common-repository relationship of two paths. */
+export type GitCommonRepositoryRelationship = 'same' | 'different' | 'unknown';
+
+/**
+ * Observe whether `a` and `b` belong to the SAME Git common repository —
+ * three states, never two. `'unknown'` (a path's common dir could not be
+ * observed) is NOT `'different'`: an unobservable relationship must fail
+ * closed with a truthful reason, not be reported as a proven mismatch.
+ */
+export function observeGitCommonRepositoryRelationship(
+  a: string,
+  b: string,
+): GitCommonRepositoryRelationship {
   const commonA = gitCommonRepositoryDir(a);
   const commonB = gitCommonRepositoryDir(b);
-  return commonA !== null && commonA === commonB;
+  if (commonA === null || commonB === null) return 'unknown';
+  return commonA === commonB ? 'same' : 'different';
 }
 
 function gitCommonRepositoryDir(candidate: string): string | null {

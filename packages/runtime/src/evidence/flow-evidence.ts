@@ -8,7 +8,7 @@
  * module owns ONLY the machine-consumed closed shapes and deterministic
  * serialization; the single-owner semantics, the `evidence_binding` shape and
  * the transport/persistence rules are declared by the Framework owner
- * (.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner).
+ * (.agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner).
  *
  * Every invalid input fails closed typed (EvidenceError) and no-write: an
  * unknown field (top-level or nested), an unknown family, a non-root-bound

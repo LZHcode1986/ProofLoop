@@ -4,7 +4,7 @@
  *
  * Projects the durable MES facts into the two read-only status views the
  * MES Contract defines (mes.md "status 一级视图" / "status 二级视图",
- * .agents/contracts/framework/runtime.md#/entities/status-projection-contract):
+ * .agents/contracts/brain/automation/runtime.md#/entities/status-projection-contract):
  *
  *   - `projectSparseStatus` — the primary view exposes ONLY `scope` /
  *     `phase` and the non-zero sparse anomaly counters
@@ -36,6 +36,7 @@ import {
 } from './bootstrap';
 import {
   MES_FACT_KINDS,
+  MES_SLICE_ID_RE,
   MES_TASK_ID_RE,
   MES_TASK_STATUSES,
   MES_VERIFIER_VERDICTS,
@@ -53,7 +54,9 @@ import {
   uniqueFindingClassification,
 } from './human-required-oracle';
 import type { HumanRequiredOpenCondition } from './human-required-oracle';
-import { duplicateAcceptedStageSupportError, isDurableAcceptedStageSupport, verifyProjectReadySupportError, verifyProjectReadySuccessionGraphError } from './terminal';
+import { duplicateAcceptedStageSupportError, isDurableAcceptedStageSupport, verifyProjectReadyPlanShapeError, verifyProjectReadySupportError, verifyProjectReadySuccessionGraphError } from './terminal';
+import { createSupportClosureScope, WORKING_SET_EXECUTE_CARRIER_KINDS } from './cycle';
+import type { MesSupportClosureScope } from './cycle';
 // (S26-A-T01) The CV verdict is NOT re-derived here: the status projection
 // consumes the ONE existing durable CV basis reader (Slice-level CV `result` +
 // exact `finding_evidence_refs → result_ref` binding) and the ONE shared Task
@@ -63,9 +66,29 @@ import { readCvBasis } from '../execute/cv-result';
 import { resolveLatestTaskFacts } from './task-status';
 import { resolvePlanAcceptanceGenerationTips, resolveWorkLineageTips, workLineageKeyOf } from './binding';
 import { validateMesFactEnvelope, SchemaValidationError } from './validate';
-import { classifyInvalidHistory } from './history-oracle';
+// (S95-C-T01 / PO-S95-C-01) The invalid-history oracle also owns the ONE
+// readable-but-non-authorizing conflict closure this projection consumes (no
+// second currentness resolver, no new read-graph edge).
+import { classifyInvalidHistory, conflictClosedWorkIds } from './history-oracle';
+import type { MesInvalidHistoryClassification } from './history-oracle';
 import { classifyFrozenHistoryGapIds } from './frozen-history-gaps';
 import { canonicalStringify } from '../canonical';
+// (S70-A-T01 / PO-S70-A-03, PO-S70-A-04) The flow-level `stop / non-stop`
+// signal and the recovery-blocker judgement are the SAME durable relations the
+// §3.1 `owner=status` cue already projects (`unresolvedRecoveryIncidentRefs` is
+// the ONE declared∖completed relation reader; no second judgement is created).
+import { unresolvedRecoveryIncidentRefs } from './status-cue';
+// (S82-A-T01 / PO-S82-A-01..A-07) The C3 Planning-window observation: the pure
+// anchor resolution over the bounded Git metadata the read face hands in
+// (`mes/planning-window.ts`) plus the value predicates below — ONE projection,
+// no second currentness classifier, no Map body, no durable write.
+import {
+  isPlanContentWriteCommit,
+  resolvePlanningWindowAnchor,
+  type MesPlanningWindowValue,
+  type PlanningWindowAnchor,
+  type PlanningWindowGitFacts,
+} from './planning-window';
 /** Closed failure code for a status projection input violation. */
 /** Closed failure codes for a status projection input violation. */
 export type MesStatusErrorCode = 'invalid-input' | 'authority-gap';
@@ -81,11 +104,26 @@ export type MesStatusErrorCode = 'invalid-input' | 'authority-gap';
  */
 export class MesStatusError extends Error {
   public readonly code: MesStatusErrorCode;
+  /**
+   * (S95-A-T01) The INTERNAL, non-public discriminant of the ONE frontier shape
+   * that is legal but has no single Stage: a delivery cycle with ≥2 in-flight
+   * Stages (`ordinary parallelism`, ADR-090 / FR-025). The Stage-scoped tuple
+   * cannot be named, while the CYCLE-level flow judgement still can — the
+   * judgement owner reads this marker instead of matching any message text.
+   * Absent on every other failure, so a cycle that cannot be decided stays
+   * undecidable (no `flow_stop` value is claimed).
+   */
+  public readonly parallelFrontier?: { readonly cycleId: string };
 
-  constructor(message: string, code: MesStatusErrorCode = 'invalid-input') {
+  constructor(
+    message: string,
+    code: MesStatusErrorCode = 'invalid-input',
+    parallelFrontier?: { readonly cycleId: string },
+  ) {
     super(message);
     this.name = 'MesStatusError';
     this.code = code;
+    this.parallelFrontier = parallelFrontier;
   }
 }
 
@@ -171,13 +209,17 @@ export interface MesSparseStatus {
 
 /**
  * Bounded detail (L2) view: the primary projection plus ONLY the allowed
- * detail fields the durable seed facts actually carry — the Git basis
- * (head/branch/worktree), the accepted Plan ref and the Plan digest. Fields
- * for which no durable fact exists (current work / owner / blocked_by /
- * latest Result-Finding ref / cleanup) are omitted, never invented.
+ * detail fields the durable seed facts actually carry — the accepted Plan ref,
+ * the Plan digest and the planning binding. Fields for which no durable fact
+ * exists (current work / owner / blocked_by / latest Result-Finding ref /
+ * cleanup) are omitted, never invented.
+ *
+ * (S77-B-T01 / PO-S77-B-01) A Git basis is NOT an allowed L2 detail field
+ * (tech-spec/contracts.md#2.3): the retired `git_basis` projection stays out of
+ * this type and out of every detail output. A legal Git basis INPUT is still
+ * validated unchanged (PO-S77-B-02).
  */
 export interface MesDetailStatus extends MesSparseStatus {
-  readonly git_basis?: MesGitBasis;
   readonly accepted_plan_ref?: string;
   readonly plan_digest?: string;
   /**
@@ -193,12 +235,26 @@ export interface MesDetailStatus extends MesSparseStatus {
   readonly planning_verification_result_ref?: string;
   /**
    * (S06-A-T01 / PO-S06-A-02) Projection-only `project_terminal` observation
-   * adjunct (.agents/contracts/framework/runtime.md#/entities/current-terminal-public-status): CURRENT_PROJECT_READY /
+   * adjunct (.agents/contracts/brain/automation/runtime.md#/entities/current-terminal-public-status): CURRENT_PROJECT_READY /
    * HISTORICAL_PROJECT_READY / PRE_TERMINAL with exact terminal/cycle identity
    * and planned/support closure. Present only when a current cycle / terminal
    * observation is proven; never a MES fact / phase / route / second store.
    */
   readonly project_terminal?: MesProjectTerminalAdjunct;
+  /**
+   * (S70-A-T01 / PO-S70-A-01, PO-S70-A-05) The PUBLIC observation class of
+   * this detail projection: `stage-scoped` / `between-stage` / `cycle-closed` /
+   * `idle`. Present on every detail observation so the category is machine
+   * readable in the JSON forms, not only in human text (E2E-81 ①).
+   */
+  readonly observation?: MesStatusObservationClass;
+  /**
+   * (S70-A-T01 / PO-S70-A-03, PO-S70-A-04) The flow-level `stop / non-stop`
+   * observation (contracts §2.3 C1): default `non-stop`, `stop` only for the
+   * two existing judgements (recovery blocker / HUMAN_REQUIRED pause covering
+   * all remaining runnable work). Read-only observation, never a route.
+   */
+  readonly flow_stop?: MesFlowStopSignal;
   /** (Change D / STATIC-35) Ascending accepted-stage support ids on a project-level between-Stage observation. */
   readonly accepted_stage_support_ids?: readonly string[];
   /**
@@ -213,6 +269,21 @@ export interface MesDetailStatus extends MesSparseStatus {
   readonly slices?: readonly MesSliceExecuteState[];
   readonly tasks?: readonly MesTaskExecuteState[];
   /**
+   * (S63-A-T01 / PO-S63-A-03, PO-S63-A-04) L2 `stage_finding_refs`: the exact
+   * `fact_id` set of the CURRENT Stage's current-operational STAGE-ONLY
+   * Findings under the accepted generation (already-disposed ones INCLUDED),
+   * ascending and de-duplicated.
+   *
+   * It is a projection-only field: absent on a non-stage-scoped observation and
+   * absent when the set is empty (never an empty array), and it adds NO durable
+   * fact kind / durable field. The Evidence-side carriers of a legally
+   * published non-PASS Review unit are handed in as
+   * `MesStatusProjectionOptions.stageFindingViews` and folded by identity; a
+   * sparse Evidence Finding view never gains an operational field it does not
+   * own.
+   */
+  readonly stage_finding_refs?: readonly string[];
+  /**
    * (Reviewer Finding 3 / A4 §4.2) Cycle-level OPEN HUMAN_REQUIRED
    * conditions (same projection `projectExecuteDetail` emits) carried on
    * EVERY public detail observation — stage-scoped AND between-stage — so
@@ -221,8 +292,473 @@ export interface MesDetailStatus extends MesSparseStatus {
    * even when the open condition belongs to a prior Stage.
    */
   readonly open_human_required?: readonly MesOpenHumanRequired[];
+  /**
+   * (S82-A-T01 / PO-S82-A-02..A-06) The C3 Planning-window value of THIS
+   * observation: `plan_candidate` / `verified` / `accepted` — a projection-only
+   * field (never durable, never a fact kind, never a pointer).
+   *
+   * Present exactly while the Planning window of the observed Stage is OPEN:
+   * from the Stage's first observable anchor to the first execute-scope fact or
+   * accepted-stage support of that Stage (either one closes it, after which the
+   * existing phase predicate takes over and this field is absent). `map_pending`
+   * is NEGATIVE semantics — it is never a value here.
+   */
+  readonly planning?: MesPlanningWindowValue;
+
+  /**
+   * (S98-A-T01 / PO-S98-A-01, PO-S98-A-02) The SAME pre-cycle cause annotation
+   * as `MesCycleFilteredStatus.planning_cause`, so the `--detail` observation
+   * cannot drift from the sparse / JSON forms. Absent outside the pre-cycle
+   * shape; never a durable field.
+   */
+  readonly planning_cause?: MesPlanningWindowCause;
 }
 
+/**
+ * (S70-A-T01 / PO-S70-A-01, PO-S70-A-05; E2E-81 ①) The PUBLIC observation
+ * class of one status read. Four legal classes, `--json` and the detail
+ * projection both carry the class verbatim so the Brain can tell them apart
+ * mechanically instead of parsing human text.
+ *
+ * `MesCycleFilteredStatus.observation` keeps its existing three-value closed
+ * shape (the currentness oracle forbids adding a value to it); the FOURTH
+ * class `idle` is exactly the legal idle shape (`cycle_id === null`) and this
+ * public projection is the only place it is named.
+ */
+export type MesStatusObservationClass = 'stage-scoped' | 'between-stage' | 'cycle-closed' | 'idle';
+
+/** The PUBLIC observation class of one already-computed cycle-filtered observation. */
+export function observationClassOf(current: MesCycleFilteredStatus): MesStatusObservationClass {
+  if (current.cycle_id === null) {
+    // (S82-A-T01 / PO-S82-A-02) The pre-cycle `plan_candidate` observation is
+    // NOT idle: it carries a Stage attribution (`scope`) resolved from the
+    // candidate boundary commit's exact plan path while the cycle is still
+    // unmaterialized. Idle is exactly the shape with no Stage attribution.
+    return current.scope === undefined ? 'idle' : 'stage-scoped';
+  }
+  return current.observation ?? 'stage-scoped';
+}
+
+/**
+ * (S70-A-T01 / PO-S70-A-03, PO-S70-A-04, PO-S70-A-05; E2E-82 / contracts §2.3
+ * C1) The flow-level `stop / non-stop` observation. Default `non-stop`.
+ *
+ * Exactly TWO existing judgements may produce `stop` — no third rule is added,
+ * no route / next action is emitted and the Project Stage Map is never read:
+ *
+ *   ① the `MES_RECOVERY_REQUIRED` global blocker, whose read-side shape is the
+ *      SAME durable relation as the §3.1 cue (`declared \ completed` over the
+ *      incident-bearing facts; see `status-cue.ts`). In the CURRENT closed
+ *      schema every incident-bearing fact completes the epoch it names, so the
+ *      difference is empty by construction — the stop leg is unreachable today
+ *      (design fact, not a missing wire) and a historical `recovery_baseline` /
+ *      forensic marker never fakes it.
+ *   ② the existing `HUMAN_REQUIRED` operational pause covering ALL remaining
+ *      runnable work: every still-runnable Slice of the observed Stage is
+ *      paused by an open condition (a stage-locality condition pauses the whole
+ *      Stage) and at least one runnable Slice remains. Any unrelated runnable
+ *      work keeps the flow `non-stop`; a legal idle observation is `non-stop`.
+ *
+ * A typed refusal is NOT `stop`: evidence insufficiency is a separate axis and
+ * the refusal envelope carries no stop signal at all.
+ */
+export type MesFlowStopSignal = 'stop' | 'non-stop';
+
+/** The closed Slice states that are NOT remaining runnable work. */
+const FLOW_TERMINAL_SLICE_STATES: ReadonlySet<string> = new Set(['INTEGRATED', 'CLEANED', 'BLOCKED_BY']);
+
+/** The Stage a Slice id belongs to, from the owner Slice identity (`MES_SLICE_ID_RE`). */
+function stageIdOfSliceId(sliceId: string): string | undefined {
+  if (!MES_SLICE_ID_RE.test(sliceId)) return undefined;
+  return sliceId.slice(0, sliceId.indexOf('-'));
+}
+
+/**
+ * (S96-D-T01 / PO-S96-D-02; contracts §2.3 「本轮每一个未完成 Stage 都必须等待」)
+ * ONE row of the cycle's Project Stage Map as the flow judgement consumes it: the
+ * Stage id and the row's `depends_on` cell VERBATIM — the Map owner's own
+ * declaration (`.agents/contracts/brain/automation/planning-owner.md#/entities/
+ * project-stage-map-contract`). This module READS the declared cell; it keeps no
+ * Stage list of its own.
+ */
+export interface MesStageMapRow {
+  readonly stage_id: string;
+  /** The Map row's `depends_on` cell text, unchanged (`无` = no prerequisite). */
+  readonly depends_on: string;
+  /**
+   * (S96-C / PO-S96-D-02 read-side closure) The ROTATION owner's own proof that
+   * this Map Stage has LEFT the active working set: at the observed basis its plan
+   * path is no longer tracked under `delivery/stages/` and IS tracked under
+   * `delivery/archive/`. `wol stage-rotation` only archives a Stage whose Review
+   * PASS acceptance already holds, and its MES half then retires that Stage's
+   * whole Execute working set — including the durable accepted-stage support. A
+   * rotated row is therefore CLOSED work: re-demanding the retired support would
+   * keep an accepted Stage in the remaining set forever. The read side supplies
+   * this fact; `status` itself never reads a file or the archive body.
+   */
+  readonly rotated?: boolean;
+}
+
+/**
+ * (S96-D-T01 / PO-S96-D-02) The caller's Map INPUT of one observation: the rows
+ * it read at this basis — or the reason it could not read them as a Map.
+ *
+ * `unreadable` is NOT the same as absent: absent proves "no Map at this basis"
+ * (nothing is tracked), while `unreadable` proves a Map exists but its Stage set /
+ * `depends_on` cells cannot be read. The flow judgement then answers `non-stop`:
+ * an unreadable Map cannot prove coverage, and contracts §2.3 allows `stop` only
+ * once the impact on the whole cycle is PROVEN (查询失败本身只给 typed 原因). It
+ * never falls back to the narrower fact set and calls that a `stop`.
+ */
+export type MesStageMapInput =
+  | { readonly rows: readonly MesStageMapRow[] }
+  | { readonly unreadable: string };
+
+/** The Map's declared "no prerequisite" cell (`project-stage-map.md` row `S94`). */
+const STAGE_MAP_NO_PREREQUISITE = '无';
+
+/**
+ * The declared prerequisites of ONE Map row, from its `depends_on` cell.
+ *
+ * The cell is a Stage-id list (separators: `、` / `,` / whitespace) or the Map's
+ * own `无`. Anything else is NOT provable: the judgement fails closed typed
+ * (`MesStatusError` = the status family's invalid input) instead of silently
+ * reading the cell as "no prerequisite" — a mis-read cell would turn "another
+ * Stage can still move" into a fabricated `stop`.
+ */
+function declaredPrerequisitesOf(row: MesStageMapRow): readonly string[] {
+  const cell = row.depends_on.trim();
+  if (cell === STAGE_MAP_NO_PREREQUISITE) return [];
+  const tokens = cell.split(/[、,，\s]+/u).filter((token) => token.length > 0);
+  if (tokens.length === 0) {
+    statusFail(`stage map row ${row.stage_id}: depends_on cell ${JSON.stringify(row.depends_on)} names no Stage id`);
+  }
+  for (const token of tokens) {
+    if (!CANONICAL_STAGE_ID_RE.test(token)) {
+      statusFail(
+        `stage map row ${row.stage_id}: depends_on cell ${JSON.stringify(row.depends_on)} is not a Stage-id list (${JSON.stringify(token)})`,
+      );
+    }
+  }
+  return tokens;
+}
+
+/** The remaining Stages of ONE cycle, with the owner declarations the judgement reads. */
+interface RemainingStageSet {
+  /** Every remaining Stage: the facts' in-flight set UNION the Map's not-yet-accepted rows. */
+  readonly stages: readonly string[];
+  /**
+   * The Stage ids CLOSED for the judgement: every Stage a durable accepted-stage
+   * support closes, plus every Map Stage the rotation owner proves closed
+   * (`rotated`) while the durable facts do not still name it in-flight.
+   */
+  readonly accepted: ReadonlySet<string>;
+  /** The Stage ids the durable facts themselves name as not accepted. */
+  readonly inFlightFromFacts: ReadonlySet<string>;
+  /** A Map row's declared prerequisites; `undefined` when the Map does not name that Stage. */
+  readonly prerequisitesOf: (stageId: string) => readonly string[] | undefined;
+}
+
+/**
+ * The remaining Stages of the observed cycle, from the EXISTING currentness owner
+ * (`inFlightStagesOf` over the same non-authorizing groups `classifyInvalidHistory`
+ * produces) UNION the caller's Map rows that no durable accepted-stage support
+ * closes.
+ *
+ * The Map is a pure projection INPUT (`MesStatusProjectionOptions.stageMap`):
+ * `status` never reads a file. Absent means the caller proved no Map at this
+ * basis, so the judgement keeps the durable fact set's own remaining-Stage set —
+ * it never widens to a Stage no owner declares.
+ */
+/** The Map rows of one observation (an absent or unreadable Map contributes none). */
+function stageMapRowsOf(opts: MesStatusProjectionOptions): readonly MesStageMapRow[] {
+  const input = opts.stageMap;
+  if (input === undefined || 'unreadable' in input) return [];
+  return input.rows;
+}
+
+function remainingStagesOf(
+  typed: readonly MesFactEnvelope[],
+  cycle: string,
+  opts: MesStatusProjectionOptions,
+): RemainingStageSet {
+  const oracle = classifyInvalidHistory(typed);
+  const { acceptedStages, inFlight } = inFlightStagesOf(typed, cycle, [
+    oracle.invalidFactIds,
+    oracle.unverifiableFactIds,
+  ]);
+  const prerequisites = new Map<string, readonly string[]>();
+  const rows = stageMapRowsOf(opts);
+  for (const row of rows) {
+    if (!CANONICAL_STAGE_ID_RE.test(row.stage_id)) {
+      statusFail(`stage map row ${JSON.stringify(row.stage_id)} is not a canonical Stage id`);
+    }
+    if (prerequisites.has(row.stage_id)) {
+      statusFail(`stage map declares Stage ${row.stage_id} more than once`);
+    }
+    prerequisites.set(row.stage_id, declaredPrerequisitesOf(row));
+  }
+  // (S96-C / PO-S96-D-02 read-side closure) A Map row the ROTATION owner proves
+  // CLOSED (`rotated`) is accepted work, not remaining work: `wol stage-rotation`
+  // retires that Stage's whole Execute working set in MES — the durable
+  // accepted-stage support included — so after rotation the support is no longer
+  // readable and re-demanding it would keep the accepted Stage in the remaining
+  // set forever (the positive `stop` leg would be unreachable). The durable facts
+  // still own the frontier: a Stage the facts themselves name not-accepted is
+  // never closed by the Map. Closing a rotated Stage in `accepted` (not merely
+  // dropping its row) also keeps the dependency propagation sound — a dependent
+  // row's rotated prerequisite IS satisfied.
+  const closedByRotation = new Set(
+    rows.filter((row) => row.rotated === true && !inFlight.includes(row.stage_id)).map((row) => row.stage_id),
+  );
+  const accepted = new Set<string>([...acceptedStages, ...closedByRotation]);
+  const mapRemaining = [...prerequisites.keys()].filter((stage) => !accepted.has(stage));
+  return {
+    stages: [...new Set([...inFlight, ...mapRemaining])].sort(),
+    accepted,
+    inFlightFromFacts: new Set(inFlight),
+    prerequisitesOf: (stageId) => prerequisites.get(stageId),
+  };
+}
+
+/**
+ * ONE Stage's `HUMAN_REQUIRED` pause coverage (contracts §2.3 「每一个未完成
+ * Stage 都必须等待」). The Stage is PROVEN waiting when at least one of the
+ * declared relations holds:
+ *
+ *   ① a stage-locality (no Slice) open condition pauses the whole Stage;
+ *   ② every one of its runnable Slices carries the derived pause marker;
+ *   ③ it declares NO runnable Slice and every prerequisite the Map declares for
+ *      it is not yet accepted (the declared dependency propagation — it cannot
+ *      start before them);
+ *   ④ it declares no runnable Slice and its own frontier is dependency-blocked
+ *      (the existing `BLOCKED_BY` Slice state of the same L2 projection).
+ *
+ * Anything else keeps the cycle moving: a remaining Stage that could start now
+ * (no pause of its own, no unaccepted prerequisite) is never "waiting".
+ */
+function stageWaitsForHuman(
+  conditions: readonly HumanRequiredOpenCondition[],
+  projected: readonly MesSliceExecuteState[],
+  stageId: string,
+  remaining: RemainingStageSet,
+): boolean {
+  const stageConditions = conditions.filter((condition) => condition.finding.scope?.stage_id === stageId);
+  if (stageConditions.some((condition) => typeof condition.finding.scope?.slice_id !== 'string')) return true;
+  const runnable = projected.filter(
+    (slice) => stageIdOfSliceId(slice.slice_id) === stageId && !FLOW_TERMINAL_SLICE_STATES.has(slice.state),
+  );
+  if (runnable.length > 0) {
+    if (stageConditions.length === 0) return false; // the pause is elsewhere: this Stage still moves
+    return runnable.every((slice) => (slice.human_required_disposition_refs?.length ?? 0) > 0);
+  }
+  const prerequisites = remaining.prerequisitesOf(stageId);
+  if (prerequisites !== undefined) {
+    // ③ A Map Stage with no runnable work: waiting only while a declared
+    // prerequisite is still open. A Stage whose prerequisites are all accepted
+    // could start right now — the cycle is NOT waiting on the human.
+    return prerequisites.some((prerequisite) => !remaining.accepted.has(prerequisite) && prerequisite !== stageId);
+  }
+  // ④ A fact-named Stage with nothing runnable: only its own dependency-blocked
+  // frontier is a declared reason to wait (nothing else is proven).
+  return projected.some((slice) => stageIdOfSliceId(slice.slice_id) === stageId && slice.state === 'BLOCKED_BY');
+}
+
+/**
+ * ONE Stage's own current-operational Slice frontier: the SAME
+ * `projectExecuteDetail` the stage-scoped detail face reads, over the SAME
+ * stage+cycle carrier set. It exists so the CYCLE-level flow judgement never
+ * depends on one Stage being "the" current one — the pause predicate keeps
+ * consuming exactly the L2 markers the public `--detail` face publishes (no
+ * second state / classifier / read).
+ */
+function stageSliceFrontier(
+  typed: readonly MesFactEnvelope[],
+  cycleId: string,
+  stageId: string,
+  opts: MesStatusProjectionOptions,
+): readonly MesSliceExecuteState[] {
+  const stageCycleFacts = typed.filter(
+    (fact) =>
+      fact.scope?.stage_id === stageId &&
+      cycleOf(fact) === cycleId &&
+      fact.fact_kind !== 'project_ready',
+  );
+  return projectExecuteDetail(stageCycleFacts, opts.narrowCarry).slices;
+}
+
+/**
+ * The `HUMAN_REQUIRED` pause coverage judgement (existing pause predicate, no
+ * new rule): the open conditions are the project-scoped
+ * `resolveHumanRequiredConditions`, the pause is the derived L2 marker
+ * `human_required_disposition_refs` (Slice-scoped) plus a stage-locality
+ * condition (`finding.scope.slice_id` absent) for the whole Stage.
+ *
+ * The judgement covers EVERY remaining Stage of the cycle — the durable facts'
+ * own in-flight set plus the Map's not-yet-accepted Stage rows handed in as a
+ * pure projection input. `stop` therefore requires an open condition AND at
+ * least one in-flight Stage (a legal idle / between-Stage / closed-cycle
+ * observation has no stage-scoped runnable work) AND at least one remaining
+ * Stage AND every remaining Stage PROVEN to wait (see `stageWaitsForHuman`): an
+ * open pause on one Stage never stops the whole cycle while another remaining
+ * Stage could still move (E2E-101).
+ *
+ * Returns the remaining Stage IDs the pause is PROVEN to cover, or `undefined`
+ * when the coverage does not hold. The decision depends on the CYCLE only, so it
+ * is the same judgement whether the caller observes one in-flight Stage or
+ * several (`ordinary parallelism`, ADR-090).
+ */
+function humanRequiredPauseCoveredStageIds(
+  typed: readonly MesFactEnvelope[],
+  cycleId: string,
+  opts: MesStatusProjectionOptions,
+): readonly string[] | undefined {
+  const conditions = resolveHumanRequiredConditions(typed);
+  if (conditions.length === 0) return undefined; // no open HUMAN_REQUIRED condition at all
+  // A Map that EXISTS but cannot be read never proves the whole cycle is waiting:
+  // the judgement answers non-stop instead of narrowing to the fact set (a
+  // narrowed set would turn an unprovable coverage into a fabricated `stop`).
+  if (opts.stageMap !== undefined && 'unreadable' in opts.stageMap) return undefined;
+  // Only a cycle with an in-flight Stage has a stage-scoped runnable frontier:
+  // idle / between-Stage / closed-cycle observations are never a `stop`.
+  const oracle = classifyInvalidHistory(typed);
+  const { inFlight } = inFlightStagesOf(typed, cycleId, [oracle.invalidFactIds, oracle.unverifiableFactIds]);
+  if (inFlight.length === 0) return undefined;
+  const remaining = remainingStagesOf(typed, cycleId, opts);
+  if (remaining.stages.length === 0) return undefined;
+  const covered = remaining.stages.every((stageId) =>
+    stageWaitsForHuman(conditions, stageSliceFrontier(typed, cycleId, stageId, opts), stageId, remaining),
+  );
+  return covered ? remaining.stages : undefined;
+}
+
+/**
+ * (S96-D-T01 / PO-S96-D-02; contracts §1.9 `next_step.blockers`) ONE typed
+ * reason a `stop` signal rests on: the judgement's own code, a readable reason
+ * and the Stage ids that judgement is PROVEN to affect.
+ *
+ * This is the SAME two-judgement owner `projectFlowStopSignal` consumes —
+ * `unresolvedRecoveryIncidentRefs` and the `HUMAN_REQUIRED` pause coverage over
+ * the SAME durable input. It adds no third rule, reads no Map body, routes
+ * nothing, and a blocker can only exist while its judgement holds, so
+ * `blockers` can never disagree with `flow_stop`.
+ */
+export interface MesFlowStopBlocker {
+  readonly code: string;
+  readonly reason: string;
+  readonly stage_ids: readonly string[];
+}
+
+/** The Stage ids one declared-but-unclosed recovery incident is proven to affect. */
+function incidentStageIds(facts: readonly MesFactEnvelope[], incident: string): readonly string[] {
+  const stages = new Set<string>();
+  for (const fact of facts) {
+    if (fact.forensic_ref !== incident || fact.fact_kind === 'recovery_baseline') continue;
+    const stage = fact.scope?.stage_id;
+    if (typeof stage === 'string' && stage.length > 0) stages.add(stage);
+  }
+  return [...stages].sort();
+}
+
+/**
+ * THE ONE flow judgement over already-validated facts: the two EXISTING
+ * judgements, nothing else. `cycleId` is the stage-scoped cycle of the
+ * observation (or the cycle of a legal parallel frontier); `undefined` means the
+ * observation is idle / project-level, where only the cycle-independent recovery
+ * incident judgement still applies.
+ */
+function flowStopBlockersOf(
+  typed: readonly MesFactEnvelope[],
+  cycleId: string | undefined,
+  opts: MesStatusProjectionOptions,
+): readonly MesFlowStopBlocker[] {
+  const blockers: MesFlowStopBlocker[] = [];
+  const incidents = unresolvedRecoveryIncidentRefs(typed);
+  if (incidents.length > 0) {
+    blockers.push({
+      code: 'MES_RECOVERY_REQUIRED',
+      reason: `unresolved MES recovery incident declared and not re-baselined: ${incidents.join(', ')}`,
+      stage_ids: [...new Set(incidents.flatMap((incident) => incidentStageIds(typed, incident)))].sort(),
+    });
+  }
+  if (cycleId === undefined) return blockers;
+  const covered = humanRequiredPauseCoveredStageIds(typed, cycleId, opts);
+  if (covered === undefined) return blockers;
+  // The blocker names the SAME judged set: every remaining Stage the pause is
+  // PROVEN to cover, with the open conditions of those Stages.
+  const conditions = resolveHumanRequiredConditions(typed).filter((condition) => {
+    const stage = condition.finding.scope?.stage_id;
+    return typeof stage === 'string' && covered.includes(stage);
+  });
+  blockers.push({
+    code: 'HUMAN_REQUIRED',
+    reason: `open HUMAN_REQUIRED condition(s) cover every remaining runnable Slice of the remaining Stage(s) ${covered.join(
+      ', ',
+    )}: ${conditions.map((condition) => condition.finding.fact_id).join(', ')}`,
+    stage_ids: [...covered],
+  });
+  return blockers;
+}
+
+/** The cycle a stage-scoped observation belongs to; `undefined` for idle / project-level. */
+function stageScopedCycleId(current: MesCycleFilteredStatus): string | undefined {
+  if (current.cycle_id === null || current.observation !== undefined) return undefined;
+  return String(current.cycle_id);
+}
+
+/** The flow signal over already-validated facts and an already-computed observation. */
+function flowStopSignalFor(
+  typed: readonly MesFactEnvelope[],
+  current: MesCycleFilteredStatus,
+  opts: MesStatusProjectionOptions,
+): MesFlowStopSignal {
+  return flowStopBlockersOf(typed, stageScopedCycleId(current), opts).length > 0 ? 'stop' : 'non-stop';
+}
+
+/**
+ * The typed blockers of one durable fact set: exactly the reasons
+ * `projectFlowStopSignal` answers `stop` for, each with its affected Stage ids.
+ * An empty array is the `non-stop` shape (never a fabricated `stop`).
+ *
+ * A cycle with ≥2 in-flight Stages is LEGAL parallel work (ADR-090): the
+ * stage-scoped tuple has no single Stage, while the CYCLE-level judgement does.
+ * That ONE frontier marker is the only failure this read falls back on; every
+ * other undecidable relation keeps its typed refusal, so no `flow_stop` value is
+ * ever claimed on an undecidable read.
+ */
+function flowStopBlockersForFacts(
+  facts: unknown,
+  operation: string,
+  opts: MesStatusProjectionOptions,
+): readonly MesFlowStopBlocker[] {
+  const { typed } = expectValidatedFacts(facts, operation, opts);
+  let cycleId: string | undefined;
+  try {
+    cycleId = stageScopedCycleId(projectCycleFilteredStatus(typed, opts));
+  } catch (error) {
+    if (!(error instanceof MesStatusError) || error.parallelFrontier === undefined) throw error;
+    cycleId = error.parallelFrontier.cycleId;
+  }
+  return flowStopBlockersOf(typed, cycleId, opts);
+}
+
+/**
+ * The flow-level `stop / non-stop` observation of one durable fact set
+ * (read-only; same input class as every other status projection).
+ */
+export function projectFlowStopSignal(
+  facts: unknown,
+  opts: MesStatusProjectionOptions = {},
+): MesFlowStopSignal {
+  return flowStopBlockersForFacts(facts, 'flow stop signal', opts).length > 0 ? 'stop' : 'non-stop';
+}
+
+export function projectFlowStopBlockers(
+  facts: unknown,
+  opts: MesStatusProjectionOptions = {},
+): readonly MesFlowStopBlocker[] {
+  return flowStopBlockersForFacts(facts, 'flow stop blockers', opts);
+}
 /** Validate the Brain-supplied status tuple shape (fail closed). */
 function expectStatusTuple(value: unknown): MesStatusTuple {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -238,7 +774,7 @@ function expectStatusTuple(value: unknown): MesStatusTuple {
     statusFail(`status.scope must match /^S\\d+$/, got ${JSON.stringify(status.scope)}`);
   }
   expectSafeText(status.phase, 'status.phase');
-  // PO-S02-B-04: per-Stage phase is a CLOSED set (.agents/contracts/framework/execution.md#/entities/stage-readiness); the
+  // PO-S02-B-04: per-Stage phase is a CLOSED set (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness); the
   // projection only validates the Brain-supplied tuple, never derives or
   // migrates a phase (HP-001 / STATIC-05).
   if (
@@ -325,9 +861,9 @@ export function projectSparseStatus(input: unknown): MesSparseStatus {
  * Pure bounded detail (L2) projection of the durable seed record.
  *
  * The detail view is the primary projection plus ONLY the allowed L2 fields
- * the durable facts carry (Git basis / accepted Plan ref / Plan digest).
- * It never mutates the input, is deterministic, and fails closed on any
- * unknown / routing field (`next_action`, `route`, `reasoning`, ...).
+ * the durable facts carry (accepted Plan ref / Plan digest / planning
+ * binding). It never mutates the input, is deterministic, and fails closed on
+ * any unknown / routing field (`next_action`, `route`, `reasoning`, ...).
  *
  * @param input the validated seed record (as produced by
  * `readMesSeedRecord` / `seedMesBootstrap`).
@@ -346,7 +882,12 @@ export function projectDetailStatus(input: unknown): MesDetailStatus {
   }
   const tuple = expectStatusTuple(record.status);
   const base = projectSparseStatus(tuple);
-  const gitBasis = record.git_basis !== undefined ? expectGitBasis(record.git_basis) : undefined;
+  // (S77-B-T01 / PO-S77-B-02) The Git basis is no longer projected, but a
+  // legal input carrying it is validated exactly as before — the retired
+  // projection weakens no input gate.
+  if (record.git_basis !== undefined) {
+    expectGitBasis(record.git_basis);
+  }
   if (record.accepted_plan_ref !== undefined) {
     expectSafeText(record.accepted_plan_ref, 'accepted_plan_ref');
   }
@@ -361,7 +902,6 @@ export function projectDetailStatus(input: unknown): MesDetailStatus {
   }
   return {
     ...base,
-    ...(gitBasis !== undefined ? { git_basis: gitBasis } : {}),
     ...(record.accepted_plan_ref !== undefined ? { accepted_plan_ref: record.accepted_plan_ref as string } : {}),
     ...(record.plan_digest !== undefined ? { plan_digest: record.plan_digest as string } : {}),
     ...(record.candidate_plan_ref !== undefined ? { candidate_plan_ref: record.candidate_plan_ref as string } : {}),
@@ -375,15 +915,14 @@ export function projectDetailStatus(input: unknown): MesDetailStatus {
  * Deterministic human-readable rendering of the primary projection
  * (mes.md normal example: `S01 / EXECUTE`, then one `key=value` line per non-zero counter).
  */
-export function formatSparseStatus(projection: MesSparseStatus & { readonly accepted_stage_support_ids?: readonly string[] }): string {
-  // (Reviewer Finding 2) Project-level between-Stage observation: no unique
-  // in-flight Stage → no Stage tuple. Render accepted supports + L1 counters
-  // instead of a fabricated `undefined / undefined` line.
+export function formatSparseStatus(projection: MesSparseStatus): string {
+  // (S49-B-T02 / PO-S49-B-08) The accepted-stage support id list is INTERNAL
+  // judgement basis, never public text: a project-level observation renders the
+  // L1 counters only (the count / predecessor hint are rendered by the CLI's
+  // default-layer line, which is a presentation fact, not this enumeration).
   const lines: string[] = [];
   if (projection.scope !== undefined && projection.phase !== undefined) {
     lines.push(`${projection.scope} / ${projection.phase}`);
-  } else if (projection.accepted_stage_support_ids !== undefined && projection.accepted_stage_support_ids.length > 0) {
-    lines.push(`accepted_stage_support_ids=${projection.accepted_stage_support_ids.join(' ')}`);
   }
   if (projection.counters !== undefined) {
     for (const key of MES_ANOMALY_COUNTERS) {
@@ -398,18 +937,14 @@ export function formatSparseStatus(projection: MesSparseStatus & { readonly acce
 
 /**
  * Deterministic human-readable rendering of the bounded detail projection:
- * the primary lines plus one line per allowed detail field the durable
- * facts actually carry (git_head/git_branch/git_worktree,
- * accepted_plan_ref, plan_digest). No route / next-action / reasoning text
- * is ever rendered.
+ * the primary lines plus one line per allowed detail field the durable facts
+ * actually carry (accepted_plan_ref, plan_digest, planning binding). No route /
+ * next-action / reasoning text is ever rendered, and (S77-B-T01 /
+ * PO-S77-B-01) the retired git_head / git_branch / git_worktree lines are never
+ * rendered either.
  */
 export function formatDetailStatus(projection: MesDetailStatus): string {
   const lines = formatSparseStatus(projection).split('\n');
-  if (projection.git_basis !== undefined) {
-    lines.push(`git_head=${projection.git_basis.head}`);
-    lines.push(`git_branch=${projection.git_basis.branch}`);
-    lines.push(`git_worktree=${projection.git_basis.worktree}`);
-  }
   if (projection.accepted_plan_ref !== undefined) {
     lines.push(`accepted_plan_ref=${projection.accepted_plan_ref}`);
   }
@@ -419,6 +954,12 @@ export function formatDetailStatus(projection: MesDetailStatus): string {
   if (projection.candidate_plan_ref !== undefined) {
     lines.push(`candidate_plan_ref=${projection.candidate_plan_ref}`);
   }
+  // (S82-A-T01 / PO-S82-A-06) The C3 Planning-window value as the SAME token
+  // the JSON forms carry (never a translated verdict, never `map_pending`).
+  if (projection.planning !== undefined) {
+    lines.push(`planning=${projection.planning}`);
+  }
+  for (const line of formatPlanningWindowCause(projection.planning_cause)) lines.push(line);
   if (projection.planning_verification_result_ref !== undefined) {
     lines.push(`planning_verification_result_ref=${projection.planning_verification_result_ref}`);
   }
@@ -441,6 +982,9 @@ export function formatDetailStatus(projection: MesDetailStatus): string {
     if (slice.cleanup_pending === true) bits.push('cleanup_pending');
     if (slice.candidate_ref !== undefined) bits.push(`candidate_ref=${slice.candidate_ref}`);
     if (slice.integration_ref !== undefined) bits.push(`integration_ref=${slice.integration_ref}`);
+    // (S98-B-T01) The verified ORIGINAL integration binding generation digest(s).
+    if (slice.plan_digest !== undefined) bits.push(`plan_digest=${slice.plan_digest}`);
+    else if (slice.plan_digests !== undefined && slice.plan_digests.length > 1) bits.push(`plan_digests=${slice.plan_digests.join(',')}`);
     if (slice.latest_finding_ref !== undefined) bits.push(`finding_ref=${slice.latest_finding_ref}`);
     else if (slice.finding_refs !== undefined) bits.push(`finding_refs=${slice.finding_refs.join(',')}`);
     if (slice.latest_result_ref !== undefined) bits.push(`result_ref=${slice.latest_result_ref}`);
@@ -469,7 +1013,7 @@ export function formatDetailStatus(projection: MesDetailStatus): string {
 }
 
 /**
- * Closed Slice execution states (.agents/contracts/framework/execution.md#/entities/stage-readiness / §2.4, S03-A-T02).
+ * Closed Slice execution states (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / §2.4, S03-A-T02).
  * The projection derives ONLY the member the durable facts support and
  * never invents a state the facts cannot signal (CLEANUP_PENDING is part of
  * the legal closed set; with the current fact vocabulary it is not emitted,
@@ -481,6 +1025,11 @@ export const MES_SLICE_EXECUTE_STATES = [
   'CV_PASSED',
   'READY_TO_INTEGRATE',
   'INTEGRATED',
+  // (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
+  // Projection-only value: the Slice's durable integration evidence stands on a
+  // strictly older accepted generation whose closed obligation fingerprint is
+  // field-for-field unchanged. Never a durable MES state / second state machine.
+  'CARRIED',
   'CLEANUP_PENDING',
   'CLEANED',
   'REPLAN',
@@ -511,8 +1060,33 @@ export interface MesTaskExecuteState {
 export interface MesSliceExecuteState {
   readonly slice_id: string;
   readonly state: MesSliceExecuteStateValue;
+  /**
+   * (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
+   * The integration facts' OWN `plan_binding.plan_digest` values that prove the
+   * `CARRIED` state, in the existing canonical fact_id order (no newest-wins).
+   * Present ONLY on `CARRIED`; a projection-only read field, never durable.
+   */
+  readonly plan_digests?: readonly string[];
+  /** Single-digest convenience view when exactly one integration binding proves `CARRIED`. */
+  readonly plan_digest?: string;
   /** Current Work attempt fact_id (the slice's authorizing Work lineage tip). */
   readonly current_work_ref?: string;
+  /**
+   * (bounded repair — S100 execution selection; `tech-spec/contracts.md#1.6`
+   * 旧代 lane 输入语义 / ADR-093) The Slice's OWN Work fact_ids that the ONE
+   * existing currentness oracle classifies `relation-superseded` (provable
+   * succession provenance: a non-current accepted generation or a superseded
+   * Work attempt), in the canonical ascending fact_id order.
+   *
+   * Present ONLY when the Slice carries at least one Work fact and EVERY Work
+   * fact it carries is provably superseded — i.e. the lane holds ZERO
+   * current-generation authorizing Work and its whole Work history is old
+   * generation. A lane whose current-generation Work cannot be uniquely proven
+   * (several authorizing Works, or an unprovable / misbound Work) carries NO
+   * such token, so its consumer keeps the existing typed gap. Projection-only:
+   * never a durable fact / schema field / MES state, and never a Work identity.
+   */
+  readonly superseded_work_refs?: readonly string[];
   /** Semantic owner of the current slice frontier (projection of the durable state, never process/pane state). */
   readonly semantic_owner?: MesSemanticOwner;
   /** What the semantic owner is waiting on (projection; see contracts §2.4). */
@@ -542,6 +1116,19 @@ export interface MesSliceExecuteState {
    * no fake blocked_by, no accepted Result revocation).
    */
   readonly human_required_disposition_refs?: readonly string[];
+}
+
+/**
+ * (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
+ * One Slice the read-side narrow-carry derivation proved `carried`, with the
+ * integration facts' OWN `plan_binding.plan_digest` values in canonical order.
+ * This is a projection INPUT assembled by the one read face
+ * (`readStatusClosureInput` -> `readNarrowCarryObservations`); it is never a
+ * durable fact / schema field and never a second carry judgement.
+ */
+export interface MesSliceNarrowCarryProjection {
+  readonly slice_id: string;
+  readonly plan_digests: readonly string[];
 }
 
 /**
@@ -788,6 +1375,25 @@ function buildCurrentOperationalBasis(typed: readonly MesFactEnvelope[]): Curren
   };
 }
 
+/**
+ * (S93-F-T02 / PO-S93-F-02) The ONE current-operational selection, shared by
+ * the read projections (execute detail / L1 / L2) and the CV↔Git closure gates:
+ * a fact participates only when it belongs to the CURRENT accepted generation
+ * (relation-valid / authorizing) and is current under Work-attempt currentness,
+ * with Finding-owned dispositions inheriting their owner Finding's currentness.
+ *
+ * The gates consume THIS function before `readCvBasis` so status, `git_candidate`
+ * and `git_integration` answer from the same filtered read set — never a second
+ * currentness rule (the selection itself stays owned by
+ * `buildCurrentOperationalBasis` above).
+ */
+export function selectCurrentOperationalFacts(
+  typed: readonly MesFactEnvelope[],
+): readonly MesFactEnvelope[] {
+  const basis = buildCurrentOperationalBasis(typed);
+  return typed.filter((fact) => basis.isCurrentOperationalFact(fact));
+}
+
 
 /**
  * (M2-1B / Change F) Derive Stage-scoped L1 anomaly counters from the DURABLE
@@ -946,7 +1552,151 @@ function projectOpenHumanRequired(
     ...(typeof c.finding.scope?.slice_id === 'string' ? { slice_id: c.finding.scope.slice_id } : {}),
   }));
 }
-export function projectExecuteDetail(facts: readonly MesFactEnvelope[]): MesExecuteDetail {
+
+/**
+ * (S59-A-T02 / PO-S59-A-02) ONE lane whose current operational Git lifecycle
+ * has an authorizing `integration` fact but no authorizing `cleanup` fact — the
+ * `cleanup_pending` condition, named at lane granularity instead of slice
+ * granularity.
+ */
+export interface MesPendingCleanupLane {
+  readonly stage_id: string;
+  readonly slice_id: string;
+  readonly work_id?: string;
+  /** The authorizing integration fact id(s) that keep this lane pending. */
+  readonly integration_refs: readonly string[];
+}
+
+/**
+ * (S59-A-T02 / PO-S59-A-02 / `tech-spec/contracts.md#/entities/terminal-cleanup-ordering-contract` §2.6.2)
+ * The pending-cleanup lanes of the observed facts.
+ *
+ * This is the SAME `cleanup_pending` rule `projectExecuteDetail` projects
+ * (`tech-spec/contracts.md` §2.3 / E2E-30): the SAME current-operational basis
+ * (one currentness implementation) and the SAME per-slice authorizing Git
+ * selection — a Slice is pending exactly when it carries a current authorizing
+ * `integration` git fact and NO current authorizing `cleanup` git fact. It is a
+ * projection, never a second judgment: it adds no field, no fact kind and no
+ * gate, and it never decides completion.
+ *
+ * `cycle` (optional) narrows the input to ONE delivery cycle with the SAME
+ * cycle-attribution rule the currentness observation uses (`project_ready`
+ * carries the cycle at the top level, plan-bound facts inside `plan_binding`).
+ * A terminal write passes its own cycle so the result is exactly the lanes of
+ * the cycle it is about to close; omitted, the caller's own fact scope is used
+ * verbatim.
+ *
+ * @throws {MesStatusError} on any fail-closed input (same rules as the detail
+ *   projection: unknown fact kinds / malformed known payloads).
+ */
+export function projectPendingCleanupLanes(
+  facts: readonly MesFactEnvelope[],
+  cycle?: string,
+): readonly MesPendingCleanupLane[] {
+  if (!Array.isArray(facts)) {
+    statusFail('pending cleanup lane input must be an array of validated MES facts');
+  }
+  const kindSet = new Set<string>(MES_FACT_KINDS as readonly string[]);
+  for (const fact of facts) {
+    if (typeof fact !== 'object' || fact === null || Array.isArray(fact)) {
+      statusFail('pending cleanup lane input facts must be envelope objects');
+    }
+    const kind = (fact as MesFactEnvelope).fact_kind;
+    if (typeof kind !== 'string' || !kindSet.has(kind)) {
+      statusFail(`pending cleanup lane input fact has unknown fact_kind ${JSON.stringify(kind)}`);
+    }
+  }
+  const typed = facts as readonly MesFactEnvelope[];
+  const scoped = cycle === undefined ? typed : typed.filter((fact) => cycleOf(fact) === cycle);
+  const basis = buildCurrentOperationalBasis(scoped);
+  const { isCurrentOperationalFact, sliceFacts, sliceOrder } = basis;
+  const lanes: MesPendingCleanupLane[] = [];
+  for (const sliceId of sliceOrder) {
+    const gitFacts = (sliceFacts.get(sliceId) ?? [])
+      .filter((fact) => fact.fact_kind === 'git' && isCurrentOperationalFact(fact))
+      .sort(byFactId);
+    const integrations = gitFacts.filter((fact) => fact.git_subkind === 'integration');
+    const cleanups = gitFacts.filter((fact) => fact.git_subkind === 'cleanup');
+    if (integrations.length === 0 || cleanups.length > 0) continue;
+    const first = integrations[0];
+    const stageId = first.scope?.stage_id;
+    if (typeof stageId !== 'string' || stageId.length === 0) {
+      statusFail(`slice ${sliceId} integration git fact ${JSON.stringify(first.fact_id)} carries no Stage scope — the pending cleanup lane is unnameable`);
+    }
+    lanes.push({
+      stage_id: stageId,
+      slice_id: sliceId,
+      ...(typeof first.work_id === 'string' ? { work_id: first.work_id } : {}),
+      integration_refs: integrations.map((fact) => fact.fact_id),
+    });
+  }
+  return lanes
+    .sort((a, b) =>
+      a.stage_id === b.stage_id
+        ? a.slice_id === b.slice_id
+          ? 0
+          : a.slice_id < b.slice_id
+            ? -1
+            : 1
+        : a.stage_id < b.stage_id
+          ? -1
+          : 1,
+    );
+}
+/**
+ * (S107-A-T01 / PO-S107-A-01; `tech-spec/contracts.md#/entities/work-item-query-contract`
+ * 旧代 lane 输入语义 / ADR-093 §1.6) THE provable old-generation Work set of ONE
+ * fact set, keyed by Slice.
+ *
+ * A Slice is a member exactly when it carries at least one `work` fact and EVERY
+ * `work` fact it carries belongs to the ONE existing currentness oracle's
+ * `relation-superseded` cohort (`classifyInvalidHistory`) — i.e. the lane holds
+ * ZERO current-generation authorizing Work and its whole Work history is provably
+ * old generation. The value is that lane's own Work `fact_id`s in the canonical
+ * ascending order (exactly the existing `superseded_work_refs` token content).
+ *
+ * (S107 repair — ONE oracle source) This is a PURE bucket over the cohort the
+ * caller already holds: the canonical `classifyInvalidHistory` result of the SAME
+ * `typed` fact set, handed in as `supersededFactIds`. It performs no
+ * classification of its own, so a projection that already computed the currentness
+ * oracle (`buildCurrentOperationalBasis(...).oracle`, or a status observation that
+ * hands its own oracle back) never pays a second pass over the same fact set. The
+ * judgement is unchanged: the same cohort of the same fact set decides membership.
+ *
+ * ONE owner for TWO read faces: `projectExecuteDetail` projects the token from it
+ * and omits the current execution row that conclusion leaves empty, while the
+ * `work-item` read face consumes the SAME conclusion from the SAME selected read
+ * set so the omitted lane keeps `lane=no-current-work-fact`. A Slice with no Work
+ * fact, or with a Work fact whose supersession cannot be proven (unverifiable /
+ * misbound / several authorizing Works), is NOT a member — the existing typed gap
+ * and the existing row both stay.
+ */
+export function selectSupersededWorkRefsBySlice(
+  typed: readonly MesFactEnvelope[],
+  supersededFactIds: readonly string[],
+): ReadonlyMap<string, readonly string[]> {
+  const supersededIds = new Set<string>(supersededFactIds);
+  const workBySlice = new Map<string, string[]>();
+  for (const fact of typed) {
+    if (fact.fact_kind !== 'work') continue;
+    const sliceId = fact.scope?.slice_id;
+    if (typeof sliceId !== 'string') continue;
+    const bucket = workBySlice.get(sliceId);
+    if (bucket === undefined) workBySlice.set(sliceId, [fact.fact_id]);
+    else bucket.push(fact.fact_id);
+  }
+  const provablyOldGeneration = new Map<string, readonly string[]>();
+  for (const [sliceId, workRefs] of workBySlice) {
+    if (workRefs.every((factId) => supersededIds.has(factId))) {
+      provablyOldGeneration.set(sliceId, [...workRefs].sort());
+    }
+  }
+  return provablyOldGeneration;
+}
+export function projectExecuteDetail(
+  facts: readonly MesFactEnvelope[],
+  narrowCarry?: readonly MesSliceNarrowCarryProjection[],
+): MesExecuteDetail {
   if (!Array.isArray(facts)) {
     statusFail('execute detail input must be an array of validated MES facts');
   }
@@ -1060,9 +1810,11 @@ export function projectExecuteDetail(facts: readonly MesFactEnvelope[]): MesExec
   // SAME validated facts this projection derives from: origin Finding +
   // qualifying disposition + affected-work provenance (finding.work_id —
   // ORIGIN work, never rebound) + locality (finding.scope). Cycle is NOT
-  // re-filtered here: the input facts are already stage/cycle scoped by the
-  // caller (stageCycleFacts) or a single-cycle fixture; the L1 cycle-level
-  // counter stays the authoritative cycle filter (Reviewer Finding 2).
+  // re-filtered here (S49-B-T01 / PO-S49-B-03: the blocking oracle is
+  // project-scoped by construction, `currentCycleId` is attribution only): the
+  // input facts are already stage/cycle scoped by the caller (stageCycleFacts)
+  // or a single-cycle fixture; the L1 counter is the ONE caller that groups by
+  // `originCycle` (Reviewer Finding 2) and it never decides completion.
   const openConditions = resolveHumanRequiredConditions(typed);
 
 /**
@@ -1099,9 +1851,10 @@ function semanticOwnerOf(
     case 'REPLAN':
       return { owner: 'planner', waiting: 'plan_revision' };
     case 'CLEANED':
-      // Slice complete; Stage-level Review readiness is NOT mechanically
-      // provable from a single CLEANED Slice (E2E-05), so no owner/wait
-      // is declared (M2-F4).
+    case 'CARRIED':
+      // Slice complete (CLEANED) or its older integration stands unchanged
+      // (CARRIED): no owner/wait is declared — in particular CARRIED never
+      // projects `waiting_for=task_result` (S98-B-T01).
       return undefined;
   }
 }
@@ -1123,7 +1876,25 @@ function semanticOwnerOf(
     };
     return out;
   });
-  const slices: MesSliceExecuteState[] = sliceOrder.map((sliceId) => {
+  // (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
+  // The narrow-carry conclusion transported by the ONE read face. It is a
+  // projection input only: absent = the existing projection is unchanged.
+  const narrowCarryBySlice = new Map<string, MesSliceNarrowCarryProjection>();
+  for (const observation of narrowCarry ?? []) narrowCarryBySlice.set(observation.slice_id, observation);
+  // (bounded repair — S100 execution selection; contracts §1.6 旧代 lane 输入语义 /
+  // ADR-093) THE provable-supersession set the per-Slice `superseded_work_refs`
+  // token reads: the ONE oracle's own `relation-superseded` cohort — no second
+  // currentness / generation resolver.
+  // (S107-A-T01 / PO-S107-A-01; `tech-spec/contracts.md#/entities/work-item-query-contract`
+  // 旧代 lane 输入语义 / ADR-093 §1.6) THE per-Slice provable old-generation Work
+  // set: ONE owner for the `superseded_work_refs` token below AND for the
+  // `work-item` read face that must keep `lane=no-current-work-fact` for a lane
+  // row this projection omits.
+  // (S107 repair — ONE oracle source) Bucket over the oracle THIS projection
+  // already computed through the shared basis: the bucket adds no second
+  // `classifyInvalidHistory` pass over the same fact set.
+  const supersededWorkRefsBySlice = selectSupersededWorkRefsBySlice(typed, basis.oracle.supersededFactIds);
+  const slices: MesSliceExecuteState[] = sliceOrder.map((sliceId): MesSliceExecuteState | undefined => {
     const sliceFactSet = sliceFacts.get(sliceId)!.filter(isCurrentAttemptFact);
     // (Change E / M1-F3) Canonical per-slice candidate arrays (ascending
     // fact_id) for STABLE PRESENTATION only — never for semantic selection.
@@ -1163,6 +1934,17 @@ function semanticOwnerOf(
     const authorizingCleanupFact = cleanupFact !== undefined && isCurrentOperationalFact(cleanupFact) ? cleanupFact : undefined;
     const authorizingIntegrationFact = integrationFact !== undefined && isCurrentOperationalFact(integrationFact) ? integrationFact : undefined;
     const authorizingCandidateFact = candidateFact !== undefined && isCurrentOperationalFact(candidateFact) ? candidateFact : undefined;
+    // (S95-C-T01 / PO-S95-C-01; contracts §4.7「冲突授权」) The Brain's
+    // acceptance of the exact conflict Finding closes that Work attempt's QUEUE
+    // eligibility — the SAME durable predicate the normal-write entry consumes.
+    // The candidate fact stays readable history; it is simply no longer a
+    // queueable READY_TO_INTEGRATE candidate.
+    const conflictClosed = conflictClosedWorkIds(typed);
+    const queueableCandidateFact =
+      authorizingCandidateFact !== undefined &&
+      !(typeof authorizingCandidateFact.work_id === 'string' && conflictClosed.has(authorizingCandidateFact.work_id))
+        ? authorizingCandidateFact
+        : undefined;
     // (S26-A-T01 / PO-S26-A-01 / PO-S26-A-03) The CV verdict is the durable CV
     // BASIS reading of the SAME current-operational facts — the ONE existing
     // oracle (`execute/cv-result.ts#readCvBasis`). A Slice-level CV `result`
@@ -1211,11 +1993,17 @@ function semanticOwnerOf(
       state = 'CLEANED';
     } else if (authorizingIntegrationFact !== undefined) {
       state = 'INTEGRATED';
+    } else if (narrowCarryBySlice.has(sliceId)) {
+      // (S98-B-T01) The Slice's durable integration evidence is a provably
+      // unchanged older generation: project the explicit CARRIED state — never
+      // EXECUTING and never waiting_for=task_result. Cleanup / current-generation
+      // integration precedence above is unchanged.
+      state = 'CARRIED';
     } else if (blockedBy !== undefined) {
       state = 'BLOCKED_BY';
     } else if (replan) {
       state = 'REPLAN';
-    } else if (cvPass && authorizingCandidateFact !== undefined) {
+    } else if (cvPass && queueableCandidateFact !== undefined) {
       state = 'READY_TO_INTEGRATE';
     } else if (cvPass) {
       state = 'CV_PASSED';
@@ -1232,6 +2020,19 @@ function semanticOwnerOf(
     // only when exactly one such work fact exists; never invented.
     const currentWorkFacts = sliceFactSet.filter((f) => f.fact_kind === 'work' && isAuthorizing(f));
     const currentWorkRef = currentWorkFacts.length === 1 ? currentWorkFacts[0].fact_id : undefined;
+    // (bounded repair — S100 execution selection; contracts §1.6 旧代 lane 输入
+    // 语义 / ADR-093) The lane's PROVABLY old-generation-only Work history: every
+    // Work fact this Slice carries is in the ONE oracle's `relation-superseded`
+    // class, so the lane holds zero current-generation authorizing Work. A Slice
+    // with no Work fact at all, or with a Work fact its supersession cannot prove
+    // (unverifiable / misbound / several authorizing Works), gets NO token and
+    // keeps the existing typed gap.
+    // (S107-A-T01 / PO-S107-A-01) The lane's provably old-generation Work set —
+    // the SAME conclusion `selectSupersededWorkRefsBySlice` hands to the
+    // `work-item` read face (ONE owner, ONE oracle cohort): present exactly when
+    // the Slice carries at least one Work fact and EVERY one of them is provably
+    // superseded (zero current-generation authorizing Work).
+    const supersededWorkRefs = supersededWorkRefsBySlice.get(sliceId);
     // (M2-2 / Change G) Semantic owner / waiting-for: closed projection of the
     // durable slice state (contracts §2.4) — never process/pane state.
     const semantic = semanticOwnerOf(state, blockedBy);
@@ -1261,10 +2062,18 @@ function semanticOwnerOf(
     // bounded set (ascending fact_id) rather than a fake single "latest".
     const resultRefs = results.filter((f) => isCurrentOperationalFact(f)).map((f) => f.result_ref).filter((r): r is string => typeof r === 'string');
     const findingRefs = findings.filter((f) => isCurrentOperationalFact(f)).map((f) => f.fact_id);
+    const narrowCarryObservation = narrowCarryBySlice.get(sliceId);
     const out: MesSliceExecuteState = {
       slice_id: sliceId,
       state,
+      ...(state === 'CARRIED' && narrowCarryObservation !== undefined
+        ? {
+            plan_digests: narrowCarryObservation.plan_digests,
+            ...(narrowCarryObservation.plan_digests.length === 1 ? { plan_digest: narrowCarryObservation.plan_digests[0] } : {}),
+          }
+        : {}),
       ...(currentWorkRef !== undefined ? { current_work_ref: currentWorkRef } : {}),
+      ...(supersededWorkRefs !== undefined ? { superseded_work_refs: supersededWorkRefs } : {}),
       ...(humanSemantic !== undefined ? { semantic_owner: humanSemantic.owner, waiting_for: humanSemantic.waiting } : {}),
       ...(sliceOpenConditions.length > 0 ? { human_required_disposition_refs: [...new Set(sliceOpenConditions.flatMap((c) => c.qualifyingDispositionRefs))].sort() } : {}),
       ...(blockedBy !== undefined ? { blocked_by: blockedBy } : {}),
@@ -1274,8 +2083,25 @@ function semanticOwnerOf(
       ...(authorizingCandidateRef !== undefined ? { candidate_ref: authorizingCandidateRef } : {}),
       ...(authorizingIntegrationRef !== undefined ? { integration_ref: authorizingIntegrationRef } : {}),
     };
-    return out;
-  });
+    // (S107-A-T01 / PO-S107-A-01; contracts §1.6 旧代 lane 输入语义 / ADR-093) A Slice
+    // whose ONLY execute evidence is its provably superseded old-generation Work
+    // carries no current execution frontier: with zero current-generation
+    // authorizing Work the `EXECUTING` row would rest on history alone, so BOTH
+    // status faces omit it. Every INDEPENDENT current projection basis keeps the
+    // row — a current Task (`tasksInSlice`), a current Result / Finding / Git
+    // candidate ref, a HUMAN_REQUIRED pause bound to this Slice, the
+    // narrow-carry `CARRIED` conclusion (state) and a current cleanup
+    // (`CLEANED`) are all preserved by the conditions below.
+    const onlyProvablySupersededOldWork =
+      supersededWorkRefs !== undefined &&
+      state === 'EXECUTING' &&
+      tasksInSlice.length === 0 &&
+      sliceOpenConditions.length === 0 &&
+      resultRefs.length === 0 &&
+      findingRefs.length === 0 &&
+      authorizingCandidateRef === undefined;
+    return onlyProvablySupersededOldWork ? undefined : out;
+  }).filter((row): row is MesSliceExecuteState => row !== undefined);
 
   // (A4 §4.2 / Reviewer Finding 3) Detail-level open conditions: full
   // projection with affected-work provenance (finding.work_id — ORIGIN,
@@ -1311,17 +2137,231 @@ export interface MesStatusProjectionOptions {
   /** Pin the observed current cycle (existing option). */
   readonly currentCycleId?: string;
   /**
+   * (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
+   * The narrow-carry conclusion transported by the ONE status read face
+   * (`readStatusClosureInput` -> `readNarrowCarryObservations`). Absent leaves
+   * every projection byte-identical; present is a projection input only.
+   */
+  readonly narrowCarry?: readonly MesSliceNarrowCarryProjection[];
+  /**
    * The explicitly declared Evidence-derived relation class. Absent (the
    * default) leaves every projection entry byte-identical to the durable-only
    * behaviour.
    */
   readonly derivedRelations?: readonly MesFactEnvelope[];
+  /**
+   * (S50-A-T01 / PO-S50-A-02 / PO-S50-A-07) The FACT IDENTITIES carried by ONE
+   * explicit exact observation address (`status --evidence-basis`).
+   *
+   * Absent (the default) is the BARE observation: `status` projects only the
+   * in-flight working context, so it never emits a ready conclusion
+   * (`CURRENT_PROJECT_READY` / `HISTORICAL_PROJECT_READY`) — a retained legal
+   * cycle-bearing terminal is not re-projected as current, and a bare closed
+   * cycle without an Execute working set is the ONE legal idle observation.
+   *
+   * Present is the read-only ECHO of the addressed unit's own formal
+   * conclusion: only a terminal fact whose `fact_id` is one of these named
+   * identities may be echoed, and the echo never changes currentness (it never
+   * invents a current Stage, never suppresses in-flight work, never re-opens a
+   * cycle). A merely visible / auto-assembled carrier is never enough — the
+   * address is the authority. The address is never persisted and is not a
+   * second pointer; damage / ambiguity / an unclosed anomaly still fails
+   * closed typed before any echo.
+   */
+  readonly addressedFactRefs?: readonly string[];
+  /**
+   * (S50-A-T01 / PO-S50-A-02, CV hl_mw4ai19s 反例) The delivery-cycle identities the
+   * observation's OWN, ADDRESS-FREE relation set covers (see
+   * `observeOwnRelationCycles`). Absent means "every admitted member belongs to it".
+   *
+   * The in-flight context (`hasStageScopedExecuteCarrier` / `resolveCurrentCycle`)
+   * is decided on exactly this cohort, so an explicit exact address can only add
+   * the read-only ECHO — it never changes the observed Stage, phase or
+   * currentness. Both observations run the SAME predicate over their own relation
+   * set; only the echo is gated by the address.
+   */
+  readonly ownRelationCycles?: readonly string[];
+  /**
+   * (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ② + ⑦ NEW) The PROVEN source
+   * information of the assembly that produced this input: the cycle-bearing
+   * terminals read ONLY through the Rule A locator walk (`CycleClosureContext`'s
+   * `backtrackOnlyTerminalIds`).
+   *
+   * Those terminals are succession relation INPUTS, not their own
+   * accepted-stage support-closure candidates; every OTHER source (durable
+   * facts, an explicit exact address, a fact-derived key, a working-set address
+   * hint, any other non-backtrack read) keeps the original support obligation and
+   * the existing exemptions, and a terminal with BOTH a backtrack and another
+   * source is never exempt.
+   *
+   * Absent (the default) is the pre-existing STRICT behaviour: source
+   * information that is not proven is never assumed, so a caller that does not
+   * carry it (every pre-S58 caller and every direct pure-projection call) keeps
+   * the unchanged closure verification.
+   */
+  readonly backtrackOnlyTerminalIds?: readonly string[];
+  /**
+   * (S59-B-T01 / PO-S59-B-01; contracts §2.6.3 `durable-identity-post-exit-terminal-contract`,
+   * ADR-043 ruling A / c2) The caller's ACTUAL durable read set: the `fact_id`s
+   * the closure-input assembly read from the durable MES snapshot for THIS
+   * observation.
+   *
+   * Durable membership of a member is this set's `fact_id` membership — never a
+   * byte comparison against the declared Evidence-derived class. A member that
+   * truly is durable therefore keeps its durable identity even when an Evidence
+   * view of the same identity carries the SAME bytes (that overlap is exactly
+   * what the retired byte proxy mis-read as "carrier", which cost a retained
+   * terminal its exemption input and turned the post-exit explicit address into
+   * `AUTHORITY_GAP`). The declared Evidence-derived class keeps its ORIGINAL
+   * admission meaning: a member of it is admitted without the durable envelope
+   * gate, and a member that is NOT in this set is never durable — an
+   * Evidence-only terminal stays unexempted.
+   *
+   * Absent (the default) preserves the pre-S59 behaviour: a caller that carries
+   * no durable membership proof (every direct pure-projection call) keeps the
+   * existing admission-based classification, so no read face changes semantics
+   * without handing its own durable read set in.
+   */
+  readonly durableReadSet?: readonly string[];
+  /**
+   * (S63-A-T01 / PO-S63-A-03, PO-S63-A-04; `tech-spec/contracts.md` §2.3
+   * 「产品要求增量（PRD Context U10）」方案 A) The Evidence-side FINDING views of
+   * the (stage, cycle) pairs the working set names: the Review family's
+   * `finding` output rebuilt by its ONE relation owner from published non-PASS
+   * Review units.
+   *
+   * They are handed on ONLY to the L2 `stage_finding_refs` projection — the
+   * Stage-only Finding identity set of the current Stage / accepted generation.
+   * They are deliberately NOT merged into the projection's fact set: a sparse
+   * Evidence Finding view carries none of the operational payload
+   * (`verifier_verdict` / `claimed_route_code` / `work_id`) and none is ever
+   * fabricated, so the counters / finding-backlog / terminal projections keep
+   * judging exactly the durable operational carriers they judged before.
+   *
+   * Absent (the default) leaves every projection byte-identical.
+   */
+  readonly stageFindingViews?: readonly MesFactEnvelope[];
+  /**
+   * (S82-A-T01 / PO-S82-A-01..A-07; `.agents/contracts/brain/automation/runtime.md#/
+   * entities/status-projection-contract` C3) The BOUNDED Git metadata of the C3
+   * Planning window: the canonical Map path's tracked state, the stage plan path
+   * pattern's content-write history and the anchoring plan path's tracked state
+   * (`mes/planning-window.ts#readPlanningWindowGitFacts`). Pure projection input —
+   * the Map
+   * BODY, the worktree and `delivery/archive/**` are never read.
+   *
+   * Absent (the default) means "no Git anchor information available": every
+   * projection stays byte-identical to the pre-S82 behaviour and no Planning
+   * value is ever invented. Present-but-anchorless is the legal idle shape (the
+   * untracked-Map window must NOT project `map_pending`).
+   */
+  readonly planningWindowGit?: PlanningWindowGitFacts;
+  /**
+   * (S96-D-T01 / PO-S96-D-02; contracts §2.3 「本轮每一个未完成 Stage 都必须等待」)
+   * The CURRENT cycle's Project Stage Map rows, handed in as a PURE projection
+   * input: status never reads the Map file.
+   *
+   * The flow judgement's remaining-Stage set is the durable facts' own in-flight
+   * set UNION these rows minus the Stages a durable accepted-stage support closes
+   * (or the rotation owner proves closed, `rotated`), and a row that declares no
+   * runnable work waits only while one of its declared prerequisites is still open
+   * (the Map's own dependency declaration). That is
+   * what makes "another remaining Stage could still move" expressible — without
+   * the Map a Stage that has not started yet has no fact to be observed in.
+   *
+   * Absent (the default) means the caller proved no Map at this basis: the
+   * judgement keeps the durable fact set's own remaining-Stage set unchanged.
+   * A row whose cells cannot be read fails closed typed (never "no prerequisite").
+   */
+  readonly stageMap?: MesStageMapInput;
+  /**
+   * (S95-A-T01 / `tech-spec/contracts.md#/entities/mes-active-handoff-contract`
+   * §1.9; FR-025) The Stage LOCATOR of the two existing read-only queries:
+   * when several Stages of the same cycle are in flight, the caller may name
+   * WHICH Stage the answer is about.
+   *
+   * It is addressing ONLY — never a semantic input. The value is checked
+   * against the trusted current relation (the current cycle's candidate Stages
+   * from the same durable read) BEFORE any projection; an unknown / out-of-cycle
+   * / non-canonical address is a typed refusal, and an accepted Stage is not in
+   * flight. The caller can neither submit a planned Slice set, facts, a Plan
+   * graph, a basis nor an impact through it, and nothing is re-read or written.
+   * Absent ⇒ the bare call keeps its existing unique-Stage semantics.
+   */
+  readonly addressedStageId?: string;
 }
 
-/** Byte-identical identity set of the declared derived relation class (undefined = no declaration). */
+/** Identity set of the explicitly addressed conclusion facts (undefined = bare observation). */
+function addressedFactIdentities(opts: MesStatusProjectionOptions): ReadonlySet<string> | undefined {
+  const refs = opts.addressedFactRefs;
+  if (refs === undefined) return undefined;
+  return new Set(refs);
+}
+
+/**
+ * Byte-identical identity set of the declared derived relation class (undefined
+ * = no declaration). (S59-B-T01) This set now decides ADMISSION only — a member
+ * matching it is admitted without the durable envelope gate, exactly as before.
+ * It never decides durable MEMBERSHIP: that is the caller's durable read set
+ * (`fact_id` membership, see `expectValidatedFacts`).
+ */
 function declaredDerivedIdentities(derived: readonly MesFactEnvelope[] | undefined): ReadonlySet<string> | undefined {
   if (derived === undefined) return undefined;
   return new Set(derived.map((member) => canonicalStringify(member)));
+}
+
+/**
+ * (S50-A-T01 / PO-S50-A-02, CV hl_mw4ai19s 反例) The validated projection input.
+ *
+ * `typed` is every admitted member: the durable facts plus the explicitly
+ * declared Evidence-derived relation class (owner ① never persists those — they
+ * are in-memory relation carriers, see `expectValidatedFacts`).
+ *
+ * `carrierCohort` is the ONE input of the in-flight Execute-carrier judgement
+ * (`hasStageScopedExecuteCarrier`), for BOTH the address-free and the addressed
+ * observation — there is no second predicate and no branch on whether an address
+ * is present. It contains:
+ *
+ *   - every DURABLE member, and
+ *   - the observation's OWN bounded-read relation carriers (the declared derived
+ *     class the read range assembled from the store's own units — the S42/S45
+ *     Evidence-only cycle discovery depends on them),
+ *
+ * but only while their delivery cycle belongs to the observation's OWN, address-free
+ * relation set (`ownRelationCycles`). A relation view whose delivery cycle exists
+ * only because the caller's exact address named it is a formal conclusion to
+ * ECHO — never in-flight work — so an address can never create a current Stage or
+ * change currentness.
+ *
+ * Deciding membership happens in exactly this one place (next to the existing
+ * `declaredDerivedIdentities` recognition point); no caller re-derives it.
+ */
+interface ValidatedObservationSet {
+  readonly typed: readonly MesFactEnvelope[];
+  readonly carrierCohort: readonly MesFactEnvelope[];
+  /**
+   * (S51-B-T04 / S59-B-T01) The DURABLE member identities of `typed` — the
+   * mechanical identity the rotation entity's retained-terminal exemption is
+   * scoped to (an Evidence-only terminal is never exempt).
+   *
+   * The criterion is the member's `fact_id` membership in the caller's ACTUAL
+   * durable read set (`MesStatusProjectionOptions.durableReadSet`), never a byte
+   * comparison against the declared Evidence-derived class: a truly durable
+   * member that an Evidence view of the same identity reproduces byte-for-byte
+   * stays durable (contracts §2.6.3, ADR-043 ruling A / c2), while a member
+   * outside the read set is never durable. Only a caller that hands no read set
+   * in keeps the pre-S59 admission-based classification (every admitted,
+   * non-declared-derived member is durable — exactly the pre-S51 assumption).
+   */
+  readonly durableFactIds: ReadonlySet<string>;
+  /**
+   * (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ②) The members carrying PROVEN
+   * only-backtrack source information: admitted as in-memory carriers (never
+   * durable) and reported by the assembly as read ONLY for the succession
+   * relation. The succession / reference validation applies to them unchanged;
+   * only their own support-closure candidacy is answered by this set.
+   */
+  readonly backtrackOnlyTerminalIds: ReadonlySet<string>;
 }
 
 /**
@@ -1333,17 +2373,40 @@ function declaredDerivedIdentities(derived: readonly MesFactEnvelope[] | undefin
  * never an untyped TypeError). Shared by the terminal and cycle-filtered
  * projections.
  */
-function expectValidatedFacts(facts: unknown, label: string, derived?: readonly MesFactEnvelope[]): MesFactEnvelope[] {
+function expectValidatedFacts(
+  facts: unknown,
+  label: string,
+  opts: MesStatusProjectionOptions = {},
+): ValidatedObservationSet {
   if (!Array.isArray(facts)) {
     statusFail(`${label} input must be an array of validated MES facts`);
   }
   const kindSet = new Set<string>(MES_FACT_KINDS as readonly string[]);
-  const declared = declaredDerivedIdentities(derived);
+  const declared = declaredDerivedIdentities(opts.derivedRelations);
+  // (S59-B-T01 / PO-S59-B-01; contracts §2.6.3 `durable-identity-post-exit-terminal-contract`)
+  // The caller's ACTUAL durable read set. Durable membership of a member is
+  // `fact_id` membership HERE — never a byte comparison against the declared
+  // derived class. Absent ⇒ the caller carries no durable membership proof and
+  // the admission-based classification below is kept byte-identically.
+  const durableReadSet = opts.durableReadSet === undefined ? undefined : new Set<string>(opts.durableReadSet);
+  const addressed = addressedFactIdentities(opts);
   const typed: MesFactEnvelope[] = [];
+  const durableFactIds = new Set<string>();
+  const carrierCohort: MesFactEnvelope[] = [];
   for (const fact of facts) {
     if (typeof fact !== 'object' || fact === null || Array.isArray(fact)) {
       statusFail(`${label} input facts must be envelope objects`);
     }
+    const envelope = fact as MesFactEnvelope;
+    // (S59-B-T01 / PO-S59-B-01) Durable identity is FACT IDENTITY: a member of
+    // the caller's durable read set stays durable even when an Evidence view of
+    // the same identity carries the SAME bytes (the retired byte proxy read that
+    // overlap as "carrier", cost a retained terminal its exemption input and
+    // turned the post-exit explicit address into AUTHORITY_GAP). A member that
+    // is NOT in the read set is never durable, so an Evidence-only terminal keeps
+    // its support obligation. `undefined` = no proof handed in: the pre-S59
+    // admission-based classification applies unchanged.
+    const inDurableReadSet = durableReadSet === undefined ? undefined : durableReadSet.has(envelope.fact_id);
     // (PO-S13-A-05) A member byte-identical to the explicitly declared
     // Evidence-derived relation class is the single relation owner's in-memory
     // relation carrier: it is admitted WITHOUT the durable envelope gate (it is
@@ -1351,11 +2414,16 @@ function expectValidatedFacts(facts: unknown, label: string, derived?: readonly 
     // still checked, and the projection consumes only the closed relation shapes
     // it reads. Every other member passes the UNCHANGED durable envelope gate.
     if (declared !== undefined && declared.has(canonicalStringify(fact))) {
-      const derivedKind = (fact as MesFactEnvelope).fact_kind;
+      const derivedKind = envelope.fact_kind;
       if (typeof derivedKind !== 'string' || !kindSet.has(derivedKind)) {
         statusFail(`${label} input fact has unknown fact_kind ${JSON.stringify(derivedKind)}`);
       }
-      typed.push(fact as MesFactEnvelope);
+      typed.push(envelope);
+      // The byte overlap decides ADMISSION only, never durable identity.
+      if (inDurableReadSet === true) durableFactIds.add(envelope.fact_id);
+      // The observation's OWN bounded-read relation carrier: it counts for the
+      // in-flight judgement (the address filter below only drops addressed ones).
+      carrierCohort.push(envelope);
       continue;
     }
     try {
@@ -1366,13 +2434,42 @@ function expectValidatedFacts(facts: unknown, label: string, derived?: readonly 
       }
       throw err;
     }
-    const kind = (fact as MesFactEnvelope).fact_kind;
+    const kind = envelope.fact_kind;
     if (typeof kind !== 'string' || !kindSet.has(kind)) {
       statusFail(`${label} input fact has unknown fact_kind ${JSON.stringify(kind)}`);
     }
-    typed.push(fact as MesFactEnvelope);
+    typed.push(envelope);
+    // An envelope-valid member OUTSIDE the caller's durable read set has no
+    // durable membership proof: it is a carrier, never an exempted terminal.
+    if (inDurableReadSet !== false) durableFactIds.add(envelope.fact_id);
+    carrierCohort.push(envelope);
   }
-  return typed;
+  // (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ②) The PROVEN only-backtrack
+  // source information: it may only ever describe a NON-durable member of this
+  // input. A claimed identity that is not an admitted member, or that is
+  // DURABLE, contradicts the assembly's own "other source wins" rule and is
+  // therefore dropped — the strict obligation stays. The claim never adds a
+  // member, never removes one and never changes which facts are visible.
+  const claimedBacktrackOnly = opts.backtrackOnlyTerminalIds;
+  const admittedIds = new Set<string>(typed.map((fact) => fact.fact_id));
+  const backtrackOnlyTerminalIds = new Set<string>(
+    (claimedBacktrackOnly ?? []).filter((factId) => admittedIds.has(factId) && !durableFactIds.has(factId)),
+  );
+  // (PO-S50-A-02) The in-flight context is decided on the observation's OWN
+  // relation set: a member whose delivery cycle the address introduced (and the
+  // durable side never names) is echo material only. ONE predicate, one cohort
+  // question — the address never changes what counts as in-flight work.
+  const own = opts.ownRelationCycles === undefined ? undefined : new Set(opts.ownRelationCycles);
+  if (own === undefined) return { typed, carrierCohort, durableFactIds, backtrackOnlyTerminalIds };
+  return {
+    typed,
+    carrierCohort: carrierCohort.filter((fact) => {
+      const cycle = cycleOf(fact);
+      return cycle === undefined || own.has(cycle);
+    }),
+    durableFactIds,
+    backtrackOnlyTerminalIds,
+  };
 }
 
 /**
@@ -1429,7 +2526,165 @@ interface CurrentnessObservation {
   readonly tip?: MesFactEnvelope;
 }
 
-function observeCurrentness(typed: readonly MesFactEnvelope[]): CurrentnessObservation {
+/**
+ * (repair S57 Status Physics) The succession-graph candidate set of ONE
+ * currentness pass.
+ *
+ * A terminal is a relation-basis candidate when it is a DURABLE member of the
+ * pass, or when its conclusion identity is part of THIS observation (the
+ * caller's exact address names it), or when the DURABLE set already terminates
+ * the same delivery cycle (a provable identity conflict). Every other
+ * cycle-bearing terminal is a bounded cycle-closure CARRIER — closure INPUT for
+ * somebody else's closure, never a candidate (SR-S42-R5-01 / PO-S42-A-03).
+ */
+function successionCandidates(
+  cycleTerminals: readonly MesFactEnvelope[],
+  durableFactIds: ReadonlySet<string>,
+  addressed: ReadonlySet<string> | undefined,
+): readonly MesFactEnvelope[] {
+  const durableTerminalCycles = new Set(
+    cycleTerminals.filter((fact) => durableFactIds.has(fact.fact_id)).map((fact) => fact.delivery_cycle_id as string),
+  );
+  const byId = new Map(cycleTerminals.map((fact) => [fact.fact_id, fact] as const));
+  const included = new Set<string>();
+  const frontier: MesFactEnvelope[] = [];
+  for (const fact of cycleTerminals) {
+    const seed =
+      durableFactIds.has(fact.fact_id) ||
+      addressed?.has(fact.fact_id) === true ||
+      durableTerminalCycles.has(fact.delivery_cycle_id as string);
+    if (!seed) continue;
+    included.add(fact.fact_id);
+    frontier.push(fact);
+  }
+  // The candidate relation is CLOSED under the succession edges of the same
+  // cycle-bearing set: a candidate's declared predecessor/successor is part of
+  // the relation it must be able to resolve (an Evidence-only predecessor chain
+  // of an addressed conclusion stays whole). Connectivity only — what may be
+  // concluded about an edge is still the ONE graph owner's question below.
+  while (frontier.length > 0) {
+    const terminal = frontier.pop() as MesFactEnvelope;
+    const ref = terminal.supersedes_project_ready_ref;
+    if (typeof ref === 'string' && ref.length > 0) {
+      const predecessor = byId.get(ref);
+      if (predecessor !== undefined && !included.has(predecessor.fact_id)) {
+        included.add(predecessor.fact_id);
+        frontier.push(predecessor);
+      }
+    }
+    for (const other of cycleTerminals) {
+      if (other.supersedes_project_ready_ref !== terminal.fact_id) continue;
+      if (included.has(other.fact_id)) continue;
+      included.add(other.fact_id);
+      frontier.push(other);
+    }
+  }
+  return cycleTerminals.filter((fact) => included.has(fact.fact_id));
+}
+
+/**
+ * (terminal post-exit read repair; contracts §2.6.3
+ * `durable-identity-post-exit-terminal-contract` — the "退场后只读显式寻址"
+ * clause, FR-008 / E2E-74 ①③) The READ-face post-exit exemption of ONE
+ * Evidence-only terminal.
+ *
+ * All THREE conditions are required:
+ *
+ *   - EXPLICITLY ADDRESSED: the caller's own exact address names this terminal
+ *     (`addressed`, i.e. `--evidence-basis` rebuilt it). The Authority's clause
+ *     is the post-exit READ of the addressed conclusion; a terminal the
+ *     observation merely carries (a bounded carrier, a locator-walked
+ *     succession input) never reaches this rule, so the S58-A "proven source
+ *     information" boundary and every carrier-read obligation stay as strict as
+ *     before;
+ *   - PROVEN NON-DURABLE: the caller handed a durable read set in and this
+ *     terminal's `fact_id` is NOT a member of it (an Evidence-only conclusion,
+ *     the shape an exact address rebuilds after the cycle's own working set left
+ *     the active surface). Without a durable read set the caller carries no
+ *     membership proof and the fully strict verdict stays;
+ *   - RETIRED: the terminal is cycle-bearing and NO planned Stage of the
+ *     terminal's OWN cycle still carries a stage-scoped Execute carrier
+ *     (Work / Task / Result / Git) in the observed fact set — the SAME
+ *     `WORKING_SET_EXECUTE_CARRIER_KINDS` + `plan_binding.delivery_cycle_id`
+ *     judgement the retained-terminal exemption uses. If even ONE planned Stage
+ *     is still on the active face the terminal keeps its FULL support-closure
+ *     obligation (the anti-self-attestation leg: an in-flight cycle may never
+ *     certify its own readiness through an Evidence view).
+ *
+ * Read projection only: the write faces (`semantic-event-terminal` support
+ * pre-check, the `flow-evidence-publish` merged closure, and
+ * `cycle.ts#retainedTerminalSupportExempt`'s `!durable.has(...)` gate) never
+ * consult this predicate, and no Evidence archive / retirement history is read
+ * here — the judgement is made over the facts this observation already holds.
+ */
+function retiredEvidenceOnlyTerminalExempt(
+  terminal: MesFactEnvelope,
+  facts: readonly MesFactEnvelope[],
+  scope: MesSupportClosureScope | undefined,
+  addressed: ReadonlySet<string> | undefined,
+): boolean {
+  const durable = scope?.durableFactIds;
+  if (durable === undefined) return false;
+  // The Authority's clause is the post-exit READ of the caller's OWN explicit
+  // exact address (--evidence-basis): a terminal the observation knows for some
+  // OTHER reason (a bounded carrier, a locator-walked succession input) is never
+  // reached here — the S58-A "proven source information" boundary and every
+  // carrier-read obligation stay exactly as strict as before.
+  if (addressed === undefined || !addressed.has(terminal.fact_id)) return false;
+  if (durable.has(terminal.fact_id)) return false;
+  if (scope?.materializedIds?.has(terminal.fact_id) === true) return false;
+  const cycle = terminal.delivery_cycle_id;
+  if (typeof cycle !== 'string' || cycle.length === 0) return false;
+  const planned = terminal.planned_stage_ids;
+  if (!Array.isArray(planned) || planned.length === 0) return false;
+  const plannedStages = new Set<string>(planned);
+  for (const fact of facts) {
+    if (!(WORKING_SET_EXECUTE_CARRIER_KINDS as readonly string[]).includes(fact.fact_kind)) continue;
+    const stageId = fact.scope?.stage_id;
+    if (typeof stageId !== 'string' || !plannedStages.has(stageId)) continue;
+    if (fact.plan_binding?.delivery_cycle_id !== cycle) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * (terminal post-exit read repair; contracts §2.6.3) THE terminal relation
+ * question of the READ face, asking the one owner for the shape this terminal
+ * is actually in:
+ *
+ *   - a proven non-durable terminal whose planned Stages have all left the
+ *     active face keeps its OWN structural relation only
+ *     (`verifyProjectReadyPlanShapeError`) — the support closure is answered by
+ *     the retirement rule, never by demanding a support the retirement defined
+ *     away;
+ *   - EVERY other terminal (not the caller's exact address, durable, freshly
+ *     materialized, no durable scope handed in, still-in-flight cycle, legacy
+ *     no-cycle shape) keeps the unchanged full oracle
+ *     (`verifyProjectReadySupportError`), byte for byte.
+ *     unchanged full oracle (`verifyProjectReadySupportError`), byte for byte.
+ *
+ * One rule, one place: the currentness closure loop and the terminal
+ * projection both ask THIS function, so the two faces of one observation can
+ * never disagree about the same terminal.
+ */
+function terminalSupportRelationError(
+  terminal: MesFactEnvelope,
+  facts: readonly MesFactEnvelope[],
+  scope: MesSupportClosureScope | undefined,
+  addressed: ReadonlySet<string> | undefined,
+): string | undefined {
+  if (retiredEvidenceOnlyTerminalExempt(terminal, facts, scope, addressed)) {
+    return verifyProjectReadyPlanShapeError(terminal);
+  }
+  return verifyProjectReadySupportError(terminal, facts, scope);
+}
+function observeCurrentness(
+  typed: readonly MesFactEnvelope[],
+  scope?: MesSupportClosureScope,
+  addressed?: ReadonlySet<string>,
+  backtrackOnly?: ReadonlySet<string>,
+): CurrentnessObservation {
   const planningSet = new Set<string>();
   for (const fact of typed) {
     if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') continue;
@@ -1484,15 +2739,32 @@ function observeCurrentness(typed: readonly MesFactEnvelope[]): CurrentnessObser
   // participating ones. A malformed connected anchor (in chainDomain via
   // supersedes) and a malformed lone cycle-bearing terminal (zero participating
   // → effectiveChain = all cycle-bearing) previously escaped closure validation.
+  // (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ② + ⑦) A terminal the assembly read
+  // ONLY through the Rule A locator walk is a succession relation INPUT: it is
+  // not its own accepted-stage support-closure candidate (its Stage Evidence is
+  // deliberately never read — ② forbids widening the read into a historical
+  // Stage directory). Every other terminal keeps the unchanged obligation: a
+  // durable, explicitly addressed, fact-derived-key, working-set-hint or
+  // otherwise non-backtrack read terminal is still verified here, and a terminal
+  // with no proven source information is never exempt. This changes NOTHING else:
+  // the succession graph, candidate set, ambiguity cohorts and currentness
+  // selection are untouched, and the only-backtrack terminals still have to pass
+  // the succession / reference owners above and below.
   for (const terminal of effectiveChain) {
-    const closureError = verifyProjectReadySupportError(terminal, typed);
+    if (backtrackOnly?.has(terminal.fact_id) === true) continue;
+    // (terminal post-exit read repair; contracts §2.6.3) THE read-face terminal
+    // relation question: a proven non-durable terminal whose planned Stages have
+    // ALL left the active face keeps its OWN structural leg only (the support
+    // closure is answered by the retirement rule), while every other terminal
+    // keeps the unchanged full oracle. Never reached for a still-in-flight cycle.
+    const closureError = terminalSupportRelationError(terminal, typed, scope, addressed);
     if (closureError !== undefined) {
       statusAuthorityGap(`cycle-bearing terminal ${JSON.stringify(terminal.fact_id)} relation is broken: ${closureError}`);
     }
   }
   // (CV S06-A-cv-3 + cv-4 + cv-5 + cv-6) Complete-graph validation covers
-  // EVERY cycle-bearing terminal in the durable set — no history-only filter
-  // may exclude a cycle-bearing terminal before validation. A legal (own
+  // EVERY DURABLE cycle-bearing terminal — no history-only filter may exclude a
+  // durable cycle-bearing terminal before validation. A legal (own
   // relation closes) INDEPENDENT cycle-bearing terminal disjoint from the
   // participating chain forms a second chain, a cycle-bearing terminal
   // carrying an explicit supersedes_project_ready_ref (null or exact ref)
@@ -1510,7 +2782,37 @@ function observeCurrentness(typed: readonly MesFactEnvelope[]): CurrentnessObser
   // in cycleTerminals) is history-only; a retained foreign-cycle cohort
   // stays legal only as a chain-connected predecessor whose own relation
   // closes, never as an invisible disjoint root.
-  const graphTerminals = cycleTerminals;
+  //
+  // (repair S57 Status Physics / SR-S42-R5-01 + PO-S42-A-03 "carriers never
+  // become candidates") The candidate set of this graph is the DURABLE
+  // cycle-bearing terminals of the pass. A bounded cycle-closure CARRIER
+  // terminal is an in-memory relation carrier (owner ① never persists it) that
+  // only completes the closure INPUT of already-durable facts: its
+  // `supersedes_project_ready_ref` may resolve into Evidence history this
+  // observation never read, so treating it as a candidate makes a complete
+  // chain look broken (`… does not resolve to a durable terminal in the
+  // resulting set`, the S56 carrier face). Durable membership
+  // (`ValidatedObservationSet.durableFactIds`) is the discriminator; a caller
+  // that carries no scope holds no durable membership proof, so every
+  // cycle-bearing terminal stays a candidate there (the strict behaviour).
+  //
+  // A non-durable terminal still belongs to the relation basis in exactly the
+  // two shapes where its own conclusion identity is PART OF this observation
+  // rather than closure history read for somebody else's closure:
+  //   - the caller's ONE explicit exact address names it (`addressed`, the
+  //     observed unit's own formal conclusion — PO-S50-A-02); its declared
+  //     predecessor relation is then the subject of this read, so a missing
+  //     predecessor must stay the succession refusal it always was;
+  //   - the DURABLE set already terminates the SAME delivery cycle: "every
+  //     cycle terminates exactly once" is then an identity conflict provable
+  //     from durable facts alone, never a silent pick.
+  // Every DURABLE cycle-bearing terminal keeps the complete validation below —
+  // none is ever excluded, and the refusal text is unchanged.
+  const durableTerminalIds = scope?.durableFactIds;
+  const graphTerminals =
+    durableTerminalIds === undefined
+      ? cycleTerminals
+      : successionCandidates(cycleTerminals, durableTerminalIds, addressed);
   if (graphTerminals.length > 0) {
     const graphError = verifyProjectReadySuccessionGraphError(graphTerminals);
     if (graphError !== undefined) {
@@ -1520,19 +2822,43 @@ function observeCurrentness(typed: readonly MesFactEnvelope[]): CurrentnessObser
   const closedCycles = new Set(participating.map((fact) => fact.delivery_cycle_id as string));
   const openCycleIds = planningCycles.filter((cycle) => !closedCycles.has(cycle));
   let tip: MesFactEnvelope | undefined;
-  if (openCycleIds.length === 0 && graphTerminals.length > 0) {
+  // The chain tip is read off the WHOLE cycle-bearing set (durable ∪ carriers),
+  // exactly as before: a legally CLOSED cycle whose terminal lives only in
+  // published Evidence is a closed cycle here too (never PRE_TERMINAL, never
+  // "multiple open"), so the candidate filter above never moves currentness.
+  if (openCycleIds.length === 0 && cycleTerminals.length > 0) {
     const referenced = new Set(
-      graphTerminals
+      cycleTerminals
         .filter((fact) => typeof fact.supersedes_project_ready_ref === 'string')
         .map((fact) => fact.supersedes_project_ready_ref as string),
     );
-    const tips = graphTerminals.filter((fact) => !referenced.has(fact.fact_id));
+    const tips = cycleTerminals.filter((fact) => !referenced.has(fact.fact_id));
     if (tips.length !== 1) {
       statusAuthorityGap('cycle-bearing terminals must form one acyclic chain with a unique tip');
     }
     tip = tips[0];
   }
   return { planningCycles, participating, openCycleIds, tip };
+}
+
+/**
+ * (repair CV S50-A finding 3f91f1be / PO-S50-A-03) The ADDRESSED-ECHO currentness
+ * discriminator of the Authority
+ * (`.agents/contracts/brain/automation/runtime.md#/entities/status-projection-contract`):
+ * the retained conclusion is only registered as CURRENT when NO work is in flight
+ * and as HISTORICAL while the cycle's Execute working set is still on the active
+ * face.
+ *
+ * The question is asked of the SAME carrier cohort `resolveCurrentCycle` uses for
+ * the legal-idle verdict (`ValidatedObservationSet.carrierCohort`), so the echo can
+ * never claim CURRENT for a store the same observation projects as in flight (nor
+ * HISTORICAL for the idle shape). "Some candidate Stage of the cycle is not
+ * accepted yet" is NOT the question: a LEGAL terminal requires every planned Stage
+ * to be accepted, so asking it makes HISTORICAL unreachable for exactly the
+ * pre-eviction shape (closed cycle + retained Execute carrier) the PO declares.
+ */
+function hasInFlightWorkSet(carrierCohort: readonly MesFactEnvelope[]): boolean {
+  return hasStageScopedExecuteCarrier(carrierCohort);
 }
 
 /** Ascending canonical accepted-stage support ids bound to `cycle` (undefined = no-cycle cohort). */
@@ -1560,25 +2886,64 @@ function cycleScopedAcceptedStageIds(typed: readonly MesFactEnvelope[], cycle: s
  * source — so no projection can invent its own cohort rule and the write
  * boundary / read projections can never disagree.
  */
-function assertUnambiguousCycleSupport(typed: readonly MesFactEnvelope[], cycle: string | undefined): void {
-  const duplicateSupportError = duplicateAcceptedStageSupportError(typed, cycle);
+function assertUnambiguousCycleSupport(
+  typed: readonly MesFactEnvelope[],
+  cycle: string | undefined,
+  scope?: MesSupportClosureScope,
+): void {
+  const duplicateSupportError = duplicateAcceptedStageSupportError(typed, cycle, scope);
   if (duplicateSupportError !== undefined) {
     statusAuthorityGap(duplicateSupportError);
   }
 }
 
 /**
+ * (S49-C-T01 / PO-S49-C-04) The ONE legal idle working set
+ * (.agents/contracts/brain/automation/rotation.md#/entities/mes-working-set-rotation):
+ * no stage-scoped Execute carrier (Work / Task / Result / CV / Git), no open
+ * cycle and no current terminal. The caller has already established the last
+ * two facts from the currentness oracle; this predicate contributes ONLY the
+ * Execute-carrier leg, so it can never re-open a cycle or re-derive currentness.
+ *
+ * `finding` / `finding_disposition` / `human_required_resolution` are
+ * deliberately NOT Execute carriers: an unclosed HUMAN_REQUIRED condition must
+ * stay observable in the idle observation instead of turning it into work.
+ *
+ * (S50-A-T01 / PO-S50-A-02, CV hl_mw4ai19s 反例) The input must be
+ * `ValidatedObservationSet.carrierCohort`: durable facts plus the observation's
+ * own bounded-read relation carriers, NEVER the members the caller's exact
+ * address named (those are echo-only conclusions, not in-flight work). Both the
+ * bare and the addressed observation use this SAME predicate and the SAME
+ * cohort — the address only gates the echoed conclusion.
+ */
+function hasStageScopedExecuteCarrier(typed: readonly MesFactEnvelope[]): boolean {
+  return typed.some((fact) => {
+    if (!(WORKING_SET_EXECUTE_CARRIER_KINDS as readonly string[]).includes(fact.fact_kind)) return false;
+    const stageId = fact.scope?.stage_id;
+    return typeof stageId === 'string' && stageId.length > 0;
+  });
+}
+
+/**
  * Resolve the unique current NORMAL cycle per the currentness oracle
  * (open-cycle precedence / validated chain tip).
  *
+ * @returns the unique current cycle ID, or `null` for the ONE legal idle
+ *   observation (no open cycle and no stage-scoped Execute carrier — even when
+ *   a legal cycle-bearing terminal is retained).
  * @throws {MesStatusError} code `authority-gap` when no current cycle can be
- *   proven (multiple open cycles, broken chain, or legacy history only).
+ *   proven (multiple open cycles, broken chain, or non-idle legacy history).
  */
 function resolveCurrentCycle(
-  typed: readonly MesFactEnvelope[],
+  obs: CurrentnessObservation,
   opts: { currentCycleId?: string },
-): string {
-  const obs = observeCurrentness(typed);
+  /**
+   * (S50-A-T01 / PO-S50-A-02) The carrier cohort of `typed`
+   * (`ValidatedObservationSet.carrierCohort`): the Execute-carrier leg of the idle
+   * question, identical for the address-free and the addressed observation.
+   */
+  carrierCohort: readonly MesFactEnvelope[],
+): string | null {
   if (opts.currentCycleId !== undefined) {
     const pinned = opts.currentCycleId;
     if (pinned.length === 0) {
@@ -1600,8 +2965,46 @@ function resolveCurrentCycle(
   if (obs.openCycleIds.length > 1) {
     statusAuthorityGap(`cross-cycle durable facts: multiple open cycles present (${obs.openCycleIds.join(', ')}) — status cannot select the current cycle`);
   }
+  // (S50-A-T01 / PO-S50-A-01) `status` projects only the CURRENT IN-FLIGHT
+  // context: with no open cycle and NO stage-scoped Execute carrier the
+  // observation is the ONE legal idle shape even when a legal cycle-bearing
+  // terminal is retained on the active face. A retained terminal tip is a
+  // formal conclusion, not in-flight work — it never re-opens a current cycle
+  // by itself, and the terminal relation was already validated above (a
+  // damaged / ambiguous / conflicting relation still fails closed typed
+  // instead of being read as idle).
+  if (!hasStageScopedExecuteCarrier(carrierCohort)) return null;
   if (obs.tip !== undefined) return obs.tip.delivery_cycle_id as string;
   statusAuthorityGap('no current NORMAL delivery cycle: no open cycle and no cycle-bearing terminal (legacy history only)');
+}
+
+/**
+ * (S50-A-T01 / PO-S50-A-01 / PO-S21-C-01..03) The READ-RANGE cycle of the daily
+ * observation selection.
+ *
+ * The PROJECTED current context is `resolveCurrentCycle` above: it is the legal
+ * idle observation as soon as no stage-scoped Execute carrier remains, even when
+ * a legal cycle-bearing terminal is still retained. The READ RANGE is a
+ * different question — it decides which snapshot facts the daily read validates
+ * at all — and must NEVER widen to the full snapshot merely because the working
+ * set is empty: the last validated cycle's necessary-predecessor terminal graph,
+ * its own-cycle support cohort and its unclosed anomalies are exactly what that
+ * read keeps validating, and an EXCLUDED ordinary carrier of another cycle must
+ * still never be parsed (S21-C / S37-A / S45-A read-cost and pollution
+ * isolation).
+ *
+ * So this owner composes the SAME `observeCurrentness` currentness owner (no
+ * second algorithm, no second pointer) and keeps its original range answer:
+ * the unique open cycle, else the validated chain tip; `null` (full read) when
+ * neither is provable. `resolveCurrentCycle` is not duplicated here — only the
+ * range question is asked of the same observation.
+ */
+function resolveReadRangeCycle(typed: readonly MesFactEnvelope[]): string | null {
+  const obs = observeCurrentness(typed);
+  if (obs.openCycleIds.length === 1) return obs.openCycleIds[0];
+  if (obs.openCycleIds.length > 1) return null;
+  if (obs.tip !== undefined) return obs.tip.delivery_cycle_id as string;
+  return null;
 }
 
 /**
@@ -1623,6 +3026,35 @@ function rawCycleIdOf(raw: unknown): string | undefined {
   if (typeof binding !== 'object' || binding === null || Array.isArray(binding)) return undefined;
   const cycle = (binding as Record<string, unknown>).delivery_cycle_id;
   return typeof cycle === 'string' && cycle.length > 0 ? cycle : undefined;
+}
+
+/**
+ * (S50-A-T01 / PO-S50-A-02, CV hl_mw4ai19s 反例) The delivery-cycle identities the
+ * observation's OWN, address-free relation set covers: the cycles its durable
+ * facts name, plus the cycles the SAME scoped read's RAW metadata structurally
+ * names (the `rawCycleIdOf` rule the selection itself uses — an excluded carrier
+ * still ADDRESSES its cycle, it is never parsed as a fact).
+ *
+ * This is the cohort question of the in-flight context: a cycle an explicit exact
+ * address introduces and this set does not cover is echo material only, so the
+ * address can never create a current Stage. It is a pure structural read of the
+ * same bounded metadata (`scopedMetadata`), never a directory scan, never a
+ * second pointer and never a store write.
+ */
+export function observeOwnRelationCycles(
+  rawMetadata: readonly unknown[] | undefined,
+  durableFacts: readonly MesFactEnvelope[],
+): readonly string[] {
+  const cycles = new Set<string>();
+  for (const fact of durableFacts) {
+    const cycle = cycleOf(fact);
+    if (cycle !== undefined) cycles.add(cycle);
+  }
+  for (const raw of rawMetadata ?? []) {
+    const cycle = rawCycleIdOf(raw);
+    if (cycle !== undefined) cycles.add(cycle);
+  }
+  return [...cycles].sort();
 }
 
 function rawFactIdOf(raw: unknown): string | undefined {
@@ -1722,7 +3154,6 @@ function isWorkLineagePredecessorClosureComplete(
  * `recovery_baseline` (closure / terminal / recovery evidence) are deliberately
  * NOT narrowed here.
  */
-const WORKING_SET_EXECUTE_CARRIER_KINDS = ['work', 'task', 'result', 'git'] as const;
 
 /**
  * The PROVABLY SUPERSEDED same-cycle execute carriers (non-necessary working-set
@@ -1970,12 +3401,18 @@ export function observeWorkingSetReadScope(rawFacts: readonly unknown[]): MesWor
     const fact = validateAt(index);
     if (fact !== undefined) cohortFacts.push(fact);
   }
-  let currentCycle: string;
+  let currentCycle: string | null;
   try {
-    currentCycle = resolveCurrentCycle(cohortFacts, {});
+    currentCycle = resolveReadRangeCycle(cohortFacts);
   } catch {
     return fullReadScope();
   }
+  // (S49-C-T01 / PO-S49-C-04 / PO-S21-C-03) The legal idle observation has no
+  // current cycle to narrow against: keep the FULL raw read so every fact is
+  // still validated and the counters keep their original meaning (a legacy-only
+  // / idle store is NOT an `AUTHORITY_GAP` and no working-set member may be
+  // silently dropped by an empty cohort).
+  if (currentCycle === null) return fullReadScope();
   // (pointer-first repair / PO-S19-A-01..02: architecture 旧记录保持可读但不
   // 进入日常全局读取集合) Completed old-Stage detection — a Stage whose durable
   // accepted-stage support (`isDurableAcceptedStageSupport`, reusing the SAME
@@ -2323,8 +3760,16 @@ export function selectWorkingSetRawFacts(rawFacts: readonly unknown[]): readonly
  * explanation. Reuses the existing origin predicate and resolution-legality
  * oracle — no second HR judge / validator / field / Gate.
  */
-function assertHumanRequiredSourceIntegrity(typed: readonly MesFactEnvelope[], currentCycle: string): void {
-  const findings = typed.filter((fact) => fact.fact_kind === 'finding' && cycleOf(fact) === currentCycle);
+function assertHumanRequiredSourceIntegrity(typed: readonly MesFactEnvelope[], currentCycle?: string): void {
+  // (S50-A-T01 / PO-S50-A-01) The gate is OBSERVATION-INDEPENDENT: the idle
+  // observation reports a PROJECT-scoped condition count, so `currentCycle` is
+  // omitted there and every condition carrying a cycle is gated — a condition
+  // whose origin does not reconstruct must never disappear into a healthy idle
+  // zero either.
+  const scopeLabel = currentCycle === undefined ? 'project-scoped' : 'current-cycle';
+  const findings = typed.filter(
+    (fact) => fact.fact_kind === 'finding' && (currentCycle === undefined || cycleOf(fact) === currentCycle),
+  );
   if (findings.length === 0) return;
   const dispositions = typed.filter((fact) => fact.fact_kind === 'finding_disposition');
   const resolutions = typed.filter((fact) => fact.fact_kind === 'human_required_resolution');
@@ -2344,7 +3789,7 @@ function assertHumanRequiredSourceIntegrity(typed: readonly MesFactEnvelope[], c
     );
     if (closed) continue;
     statusAuthorityGap(
-      `HUMAN_REQUIRED condition source integrity: current-cycle finding ${JSON.stringify(finding.fact_id)} carries an ACCEPTED USER_DECISION_REQUIRED disposition (${claimed
+      `HUMAN_REQUIRED condition source integrity: ${scopeLabel} finding ${JSON.stringify(finding.fact_id)} carries an ACCEPTED USER_DECISION_REQUIRED disposition (${claimed
         .map((disposition) => JSON.stringify(disposition.fact_id))
         .join(', ')}) whose origin generation / scope / trusted source does not resolve — the daily observation must not report a healthy status`,
     );
@@ -2352,11 +3797,58 @@ function assertHumanRequiredSourceIntegrity(typed: readonly MesFactEnvelope[], c
 }
 
 /**
+ * (S98-A-T01 / PO-S98-A-01, PO-S98-A-02; `tech-spec/contracts.md` §2.3「S98 台账 1.3」增量 /
+ * §2.3.2 ⑩; ADR-078) The closed, projection-only CAUSE annotation of a PRE-CYCLE
+ * `plan_candidate` observation.
+ *
+ * A (stage, cycle) pair is named ONLY by the §2.3.2 ④ sources — a durable fact
+ * carrying BOTH a canonical Stage scope and a delivery-cycle binding, or the
+ * caller's own `--evidence-basis` exact address. `cycle_anchor` carries neither
+ * (no scope, no plan binding), so it never names a pair; the PRE-CYCLE window
+ * (`cycle_id: null`, no `phase`) therefore cannot prove whether unnamed PVR/PA
+ * Evidence exists, and the three Planning states are observationally identical
+ * there. This annotation says exactly that and names the ONE trusted review
+ * path. It is present IFF the value rides the pre-cycle shape: the in-cycle
+ * freshness fallback (pair named, PVR stale) never carries it.
+ *
+ * Projection-only: no durable fact kind / MES schema field / durable pointer /
+ * fifth observation class; human / JSON / detail carry the SAME cause.
+ */
+export interface MesPlanningWindowCause {
+  /** The ONE closed cause token: the merged read set names no (stage, cycle) pair. */
+  readonly cause: MesPlanningWindowCauseCode;
+  /** The `--evidence-basis` review pointer of this pair's trusted value ladder. */
+  readonly review: string;
+}
+
+/** The closed cause-token set of the pre-cycle `plan_candidate` annotation (one value). */
+export type MesPlanningWindowCauseCode = 'read_set_pair_not_named';
+
+/** The ONE closed cause token of the pre-cycle `plan_candidate` annotation. */
+export const PLANNING_WINDOW_CAUSE_PAIR_NOT_NAMED: MesPlanningWindowCauseCode = 'read_set_pair_not_named';
+
+/** The ONE `--evidence-basis` review pointer that can resolve the pre-cycle boundary. */
+export const PLANNING_WINDOW_REVIEW_POINTER =
+  'proofloop status --evidence-basis <closed exact-ref JSON of a published Planning Evidence unit naming this (stage, cycle)>';
+
+/** The immutable pre-cycle cause annotation (projection-only, never durable). */
+export const PRE_CYCLE_PLANNING_WINDOW_CAUSE: MesPlanningWindowCause = Object.freeze({
+  cause: PLANNING_WINDOW_CAUSE_PAIR_NOT_NAMED,
+  review: PLANNING_WINDOW_REVIEW_POINTER,
+});
+
+/** The human rendering of ONE cause annotation (the SAME two lines in every human form). */
+export function formatPlanningWindowCause(cause: MesPlanningWindowCause | undefined): string[] {
+  if (cause === undefined) return [];
+  return [`planning_cause=${cause.cause}`, `planning_review=${cause.review}`];
+}
+
+/**
  * Cycle-filtered status currentness (S05-C-T01 / PO-S05-C-01).
  *
  * Derives the current scope / phase of the current NORMAL
  * delivery cycle from the DURABLE MES facts alone (mes.md status 一级视图,
- * .agents/contracts/framework/runtime.md#/entities/status-projection-contract, architecture delivery-cycle-semantics "Current phase is
+ * .agents/contracts/brain/automation/runtime.md#/entities/status-projection-contract, architecture delivery-cycle-semantics "Current phase is
  * cycle-filtered"):
  *
  *   1. the unique current cycle is the opaque delivery_cycle_id shared by
@@ -2381,8 +3873,13 @@ function assertHumanRequiredSourceIntegrity(typed: readonly MesFactEnvelope[], c
  *   when the current-cycle observation path cannot be proven.
  */
 export interface MesCycleFilteredStatus {
-  /** The unique opaque current delivery-cycle ID (always present). */
-  readonly cycle_id: string;
+  /**
+   * The unique opaque current delivery-cycle ID, or `null` for the ONE legal
+   * idle observation (S49-C-T01 / PO-S49-C-04): no Execute working set, no
+   * open cycle and no cycle-bearing terminal. `null` iff idle — a non-idle
+   * observation always carries a non-empty string (never `''` / `'-'`).
+   */
+  readonly cycle_id: string | null;
   /**
    * Observation shape. `stage-scoped` (default, omitted field) carries the
    * per-Stage tuple below; `between-stage` is the legal Stage-to-Stage
@@ -2416,20 +3913,339 @@ export interface MesCycleFilteredStatus {
    * omitted.
    */
   readonly counters?: Readonly<Partial<Record<MesAnomalyCounterKey, number>>>;
+  /**
+   * (S82-A-T01 / PO-S82-A-02..A-06) The C3 Planning-window value of this
+   * cycle-filtered observation (`plan_candidate` / `verified` / `accepted`).
+   *
+   * Present only while the observed Stage's Planning window is open. In the
+   * pre-cycle shape the value rides a Stage attribution with `cycle_id: null`
+   * (the cycle has not been materialized by a cycle-bearing fact yet) and NO
+   * `phase`; once a PVR/PA materializes the cycle the same value rides the
+   * stage-scoped `PLANNING` tuple.
+   */
+  readonly planning?: MesPlanningWindowValue;
+
+  /**
+   * (S98-A-T01 / PO-S98-A-01, PO-S98-A-02) The projection-only CAUSE of a
+   * PRE-CYCLE `plan_candidate` observation: the merged read set names no
+   * (stage, cycle) pair for this Stage's window, so PVR/PA existence is
+   * undecidable here and `--evidence-basis` is the ONE review path. Present IFF
+   * the value rides the pre-cycle shape (`cycle_id: null`, no `phase`); the
+   * in-cycle freshness fallback never carries it (no durable field / fact kind).
+   */
+  readonly planning_cause?: MesPlanningWindowCause;
+}
+
+/**
+ * (S50-A-T01 / PO-S50-A-01 / PO-S50-A-02) The in-flight frontier of ONE cycle: the
+ * same-cycle candidate Stages that carry no AUTHORIZING accepted-stage support
+ * (a relation-invalid / relation-unverifiable support closes nothing).
+ *
+ * It is the ONE predicate behind the "exactly one in-flight Stage" rule: the
+ * Stage-scoped projection asks it for the current cycle, and the legal idle
+ * observation asks it for the retained terminal's cycle — an ambient ambiguous
+ * frontier (two or more unaccepted Stages) is a typed `AUTHORITY_GAP` in both
+ * observations instead of being hidden by the idle short-circuit.
+ */
+function inFlightStagesOf(
+  typed: readonly MesFactEnvelope[],
+  cycle: string,
+  nonAuthorizingGroups: readonly (readonly string[])[],
+): { readonly candidateStages: readonly string[]; readonly acceptedStages: ReadonlySet<string>; readonly inFlight: readonly string[] } {
+  const nonAuthorizingIds = new Set<string>(nonAuthorizingGroups.flat());
+  const candidateStages = new Set<string>();
+  for (const fact of typed) {
+    if (cycleOf(fact) !== cycle || fact.fact_kind === 'project_ready') continue;
+    const stageId = fact.scope?.stage_id;
+    if (typeof stageId === 'string' && stageId.length > 0) candidateStages.add(stageId);
+  }
+  const acceptedStages = new Set<string>();
+  for (const fact of typed) {
+    if (!isDurableAcceptedStageSupport(fact)) continue;
+    if (fact.plan_binding?.delivery_cycle_id !== cycle) continue;
+    if (nonAuthorizingIds.has(fact.fact_id)) continue;
+    const stageId = fact.scope?.stage_id;
+    if (typeof stageId === 'string' && stageId.length > 0) acceptedStages.add(stageId);
+  }
+  return {
+    candidateStages: [...candidateStages].sort(),
+    acceptedStages,
+    inFlight: [...candidateStages].filter((stage) => !acceptedStages.has(stage)).sort(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// (S82-A-T01) C3 Planning window — the ONE anchor + value projection
+// ---------------------------------------------------------------------------
+
+/**
+ * The C3 Planning-window anchor of one observation, or `undefined` when the
+ * window is closed / never opened (no Map at HEAD, no stage plan content write,
+ * or the anchoring plan path left the tracked tree through succession/archive).
+ *
+ * A DAMAGED anchor shape is the existing typed `AUTHORITY_GAP` family: the
+ * observation never picks a value, never falls back to the newest neighbour and
+ * never reports damage as idle.
+ */
+function planningWindowAnchor(opts: MesStatusProjectionOptions): PlanningWindowAnchor | undefined {
+  const resolved = resolvePlanningWindowAnchor(opts.planningWindowGit);
+  if (resolved.kind === 'damaged') {
+    statusAuthorityGap(`Planning window anchor shape is damaged: ${resolved.reason}`);
+  }
+  return resolved.kind === 'anchor' ? resolved.anchor : undefined;
+}
+
+/**
+ * The ONE C3 value predicate (`按在场最强事实取值`):
+ *
+ *   `accepted`      — a Plan acceptance of the observed (stage, cycle) is the
+ *                     unique tip of its succession chain (a multi-tip / broken
+ *                     chain is the existing typed `AUTHORITY_GAP`);
+ *   `verified`      — a CURRENT FRESH candidate PVR is present: its
+ *                     `candidate_plan_ref` is exactly the candidate's plan path,
+ *                     it carries no accepted ref, and its `git_basis.head` IS the
+ *                     current candidate boundary commit;
+ *   `plan_candidate`— otherwise the anchor alone (a stale PVR — its head is a
+ *                     plan content write but not the boundary commit — falls
+ *                     back here; that is freshness, not ambiguity).
+ *
+ * A candidate PVR whose `git_basis.head` is NOT a stage plan content-write
+ * commit at all is shape damage (typed `AUTHORITY_GAP`), never a silent
+ * "stale" and never a projected `verified`.
+ */
+function projectPlanningWindowValue(
+  typed: readonly MesFactEnvelope[],
+  anchor: PlanningWindowAnchor,
+  stageId: string,
+  cycleId: string,
+  opts: MesStatusProjectionOptions,
+): MesPlanningWindowValue {
+  const planFacts = typed.filter(
+    (fact) =>
+      fact.scope?.stage_id === stageId &&
+      cycleOf(fact) === cycleId &&
+      (fact.fact_kind === 'plan_acceptance' || fact.fact_kind === 'planning_verification_result'),
+  );
+  const paTips = resolvePlanAcceptanceGenerationTips(planFacts.filter((fact) => fact.fact_kind === 'plan_acceptance'));
+  if (!paTips.ok) {
+    statusAuthorityGap(
+      `Planning window accepted-Plan succession is ambiguous for ${stageId}/${cycleId}: ${paTips.error}`,
+    );
+  }
+  if (paTips.tips.length === 1) return 'accepted';
+  // (S82-A repair R1 / PO-S82-A-04; CV R1 counterexample) The DAMAGE check runs
+  // over EVERY candidate-stage PVR of the window read set BEFORE any
+  // `candidate_plan_ref` filter: a PVR whose `git_basis.head` is not a stage plan
+  // content-write commit is shape damage whatever plan path it claims, so a PVR
+  // naming a FOREIGN plan ref can never skip the check and project
+  // `plan_candidate`. Staleness on the SAME path stays a freshness matter (its
+  // head IS a content write, just not the current boundary) and still falls back
+  // to `plan_candidate` after the loop.
+  let fresh = false;
+  for (const fact of planFacts) {
+    if (fact.fact_kind !== 'planning_verification_result') continue;
+    if (fact.plan_binding?.binding_stage !== 'candidate') continue;
+    const head = fact.git_basis?.head;
+    if (!isPlanContentWriteCommit(opts.planningWindowGit, head)) {
+      statusAuthorityGap(
+        `Planning window anchor shape is damaged: candidate PVR ${JSON.stringify(fact.fact_id)} carries git_basis.head ${JSON.stringify(head)}, which is not a stage plan content-write commit`,
+      );
+    }
+    if (fact.plan_binding.candidate_plan_ref !== anchor.plan_ref) continue;
+    if (head === anchor.commit) fresh = true;
+  }
+  if (fresh) return 'verified';
+  return 'plan_candidate';
+}
+
+/**
+ * The PRE-EXECUTE half of the C3 window — what `status` observes when the
+ * current-cycle predicate resolves NO in-flight Stage.
+ *
+ *   `undefined`      — no anchor, or the window is closed: the caller keeps the
+ *                      unchanged legal idle observation.
+ *   pre-cycle shape  — the anchor's Stage, `cycle_id: null` and NO `phase`: no
+ *                      cycle-bearing fact has materialized the cycle yet, so the
+ *                      value is `plan_candidate` and the Stage attribution comes
+ *                      from the candidate commit's exact plan path.
+ *   planning tuple   — the anchor Stage's PVR/PA materialized an OPEN cycle: the
+ *                      stage-scoped `PLANNING` tuple, with the cycle-level
+ *                      `human_required` counter merged exactly as every other
+ *                      stage-scoped observation does.
+ */
+function projectPlanningWindowBeforeExecute(
+  typed: readonly MesFactEnvelope[],
+  openCycleIds: readonly string[],
+  opts: MesStatusProjectionOptions,
+): MesCycleFilteredStatus | undefined {
+  const anchor = planningWindowAnchor(opts);
+  if (anchor === undefined) return undefined;
+  const attributed = new Set<string>();
+  for (const fact of typed) {
+    if (fact.fact_kind !== 'plan_acceptance' && fact.fact_kind !== 'planning_verification_result') continue;
+    if (fact.scope?.stage_id !== anchor.stage_id) continue;
+    const cycle = fact.plan_binding?.delivery_cycle_id;
+    if (typeof cycle === 'string' && cycle.length > 0) attributed.add(cycle);
+  }
+  if (attributed.size > 1) {
+    statusAuthorityGap(
+      `Planning window stage ${anchor.stage_id} carries more than one delivery cycle (${[...attributed]
+        .sort()
+        .join(', ')}) — the cycle attribution is ambiguous`,
+    );
+  }
+  const [attributedCycle] = [...attributed];
+  if (attributedCycle !== undefined) {
+    // A Planning cycle only materializes (and only stays the observed window)
+    // while it is OPEN; a closed cycle is history and never re-projects.
+    if (!openCycleIds.includes(attributedCycle)) return undefined;
+    assertHumanRequiredSourceIntegrity(typed, attributedCycle);
+    const cycleFacts = typed.filter(
+      (fact) => cycleOf(fact) === attributedCycle && fact.fact_kind !== 'project_ready',
+    );
+    const cycleHumanRequired = countOpenHumanRequiredFindings(cycleFacts, attributedCycle);
+    return {
+      cycle_id: attributedCycle,
+      scope: anchor.stage_id,
+      phase: 'PLANNING',
+      planning: projectPlanningWindowValue(typed, anchor, anchor.stage_id, attributedCycle, opts),
+      ...(cycleHumanRequired > 0 ? { counters: { human_required: cycleHumanRequired } } : {}),
+    };
+  }
+  // No cycle-bearing Planning fact of the anchor Stage: only a genuinely
+  // pre-cycle store (no open cycle at all) may carry the pre-cycle shape — an
+  // OPEN cycle of another Stage is the observation object, never replaced by a
+  // second planning observation for this anchor.
+  if (openCycleIds.length > 0) return undefined;
+  return {
+    cycle_id: null,
+    scope: anchor.stage_id,
+    planning: 'plan_candidate',
+    // (S98-A-T01 / PO-S98-A-01, PO-S98-A-02) The pre-cycle window carries its
+    // projection-only cause annotation + `--evidence-basis` review pointer, so
+    // the three Planning states are NOT read as a "no PVR/PA" conclusion.
+    planning_cause: PRE_CYCLE_PLANNING_WINDOW_CAUSE,
+  };
+}
+
+/**
+ * The in-cycle half of the C3 window: the value of the observed Stage when the
+ * existing phase predicate already resolved it as `PLANNING` (no execute-scope
+ * fact and no accepted-stage support of that Stage ⇒ the window is open and the
+ * anchor must belong to that same Stage).
+ */
+function projectPlanningWindowForStage(
+  typed: readonly MesFactEnvelope[],
+  stageId: string,
+  cycleId: string,
+  opts: MesStatusProjectionOptions,
+): MesPlanningWindowValue | undefined {
+  const anchor = planningWindowAnchor(opts);
+  if (anchor === undefined || anchor.stage_id !== stageId) return undefined;
+  return projectPlanningWindowValue(typed, anchor, stageId, cycleId, opts);
+}
+
+/**
+ * (S107 repair — ONE oracle source) The cycle-filtered status projection TOGETHER
+ * with the ONE canonical classification it consumed for its own relation
+ * (`classifyInvalidHistory` over the SAME validated fact set). A read assembly
+ * that needs that cohort as well (the `work-item` old-generation lane token)
+ * consumes this result instead of classifying the SAME fact set a second time.
+ * It is the SAME oracle, the SAME fact set and the SAME projection options — the
+ * status itself is byte-identical to `projectCycleFilteredStatus`.
+ */
+export interface MesCycleFilteredStatusObservation {
+  readonly status: MesCycleFilteredStatus;
+  readonly oracle: MesInvalidHistoryClassification;
 }
 
 export function projectCycleFilteredStatus(
   facts: unknown,
   opts: MesStatusProjectionOptions = {},
 ): MesCycleFilteredStatus {
-  const typed = expectValidatedFacts(facts, 'cycle-filtered status', opts.derivedRelations);
-  const currentCycle = resolveCurrentCycle(typed, opts);
+  return projectCycleFilteredStatusOf(expectValidatedFacts(facts, 'cycle-filtered status', opts), opts);
+}
+
+export function projectCycleFilteredStatusWithOracle(
+  facts: unknown,
+  opts: MesStatusProjectionOptions = {},
+): MesCycleFilteredStatusObservation {
+  const validated = expectValidatedFacts(facts, 'cycle-filtered status', opts);
+  const oracle = classifyInvalidHistory(validated.typed);
+  return { status: projectCycleFilteredStatusOf(validated, opts, oracle), oracle };
+}
+
+function projectCycleFilteredStatusOf(
+  validated: ValidatedObservationSet,
+  opts: MesStatusProjectionOptions,
+  canonicalOracle?: MesInvalidHistoryClassification,
+): MesCycleFilteredStatus {
+  const { typed, carrierCohort, durableFactIds, backtrackOnlyTerminalIds } = validated;
+  const supportScope = createSupportClosureScope({ durableFactIds });
+  // (PO-S50-A-02) The in-flight context is decided on the carrier cohort, over the
+  // SAME single currentness observation the idle validation below reuses.
+  const currentness = observeCurrentness(typed, supportScope, addressedFactIdentities(opts), backtrackOnlyTerminalIds);
+  const currentCycle = resolveCurrentCycle(currentness, opts, carrierCohort);
+  if (currentCycle === null) {
+    // (S95-A-T01 / PO-S95-A-01; contracts §1.9「CLI 注册」) The Stage selector is
+    // addressing only, checked against THIS cycle's trusted relation before any
+    // projection. An observation with no current cycle / in-flight Stage has no
+    // relation to check it against — the address must then fail closed with a
+    // NAMED typed reason instead of being silently dropped into a generic idle /
+    // planning answer the caller could read as an answer about the named Stage.
+    // The BARE read is untouched: addressing never turns legal idle into an error.
+    if (opts.addressedStageId !== undefined) {
+      statusAuthorityGap(
+        `stage selector ${JSON.stringify(opts.addressedStageId)} cannot be proven: this observation has no current delivery cycle / in-flight Stage to check the address against (idle / pre-cycle planning observation); the selector is addressing only — never a caller-supplied Slice set, fact, Plan graph, basis or impact; read: tech-spec/contracts.md#/entities/mes-active-handoff-contract §1.9`,
+      );
+    }
+    // (S50-A-T01 / PO-S50-A-01 / PO-S50-A-02) The idle short-circuit must never
+    // hide an AMBIENT ambiguous frontier: a retained terminal's cycle whose
+    // same-cycle candidate Stages carry no authorizing accepted-stage support (two
+    // or more) is the SAME typed AUTHORITY_GAP the Stage-scoped projection reports
+    // — an idle observation is a legal shape, not a way to skip the relation.
+    if (currentness.tip !== undefined) {
+      const idleOracle = canonicalOracle ?? classifyInvalidHistory(typed);
+      const idleFrontier = inFlightStagesOf(typed, currentness.tip.delivery_cycle_id as string, [
+        idleOracle.invalidFactIds,
+        idleOracle.unverifiableFactIds,
+      ]);
+      if (idleFrontier.inFlight.length > 1) {
+        statusAuthorityGap(
+          `ambiguous in-flight stage: ${idleFrontier.inFlight.length} same-cycle candidate stages without accepted-stage support (${idleFrontier.inFlight.join(', ')})`,
+        );
+      }
+    }
+    // (S82-A-T01 / PO-S82-A-01, PO-S82-A-02, PO-S82-A-03, PO-S82-A-04) The C3
+    // Planning window: with no in-flight Execute Stage, an OPEN Planning window
+    // is NOT idle (the anchor is a real fact). The pre-cycle shape carries only
+    // a Stage attribution (`cycle_id: null`, no `phase`); a materialized
+    // planning cycle rides the stage-scoped `PLANNING` tuple. No anchor ⇒ the
+    // legal idle observation below, unchanged (never `map_pending`).
+    const planningWindow = projectPlanningWindowBeforeExecute(typed, currentness.openCycleIds, opts);
+    if (planningWindow !== undefined) return planningWindow;
+    // (S49-C-T01 / PO-S49-C-04) The ONE legal idle observation: no per-Stage
+    // `scope`/`phase` tuple, no current-cycle identity, no invented Stage. An
+    // unclosed HUMAN_REQUIRED condition is NOT Execute work and must stay
+    // observable (rotation.md#/entities/mes-working-set-rotation), so it keeps
+    // the cycle-level counter; damaged relations were already rejected typed by
+    // the currentness oracle and are never turned into idle.
+    // (S19-A-T01 / PO-S19-A-05 + PO-S50-A-01) The source-integrity gate runs
+    // BEFORE the idle counters: an idle observation must never turn a condition
+    // whose origin is broken into a healthy idle zero.
+    assertHumanRequiredSourceIntegrity(typed);
+    const idleConditions = resolveHumanRequiredConditions(typed);
+    return {
+      cycle_id: null,
+      ...(idleConditions.length > 0 ? { counters: { human_required: idleConditions.length } } : {}),
+    };
+  }
   // (repair CV S06-A-restart-cv-1 + S06 post-recovery Authority update) Duplicate
   // same-cycle accepted-stage supports are ambiguous provenance: the SINGLE
   // ambiguity-cohort gate fails closed typed AUTHORITY_GAP before phase projection
   // instead of deduping silently via Set. A superseded-generation support is
   // provably non-current and never joins the cohort; a misbound one does.
-  assertUnambiguousCycleSupport(typed, currentCycle);
+  assertUnambiguousCycleSupport(typed, currentCycle, supportScope);
 
   // Same-cycle non-terminal facts: `project_ready` never carries a scope.
   const sameCycle: MesFactEnvelope[] = [];
@@ -2459,6 +4275,11 @@ export function projectCycleFilteredStatus(
   // into every public observation below (stage-scoped / STAGE_ACCEPTED /
   // between-stage / PRE_TERMINAL) so the read side sees it no matter which
   // Stage is currently in flight.
+  // (S49-B-T01 / PO-S49-B-03) The per-generation grouping is the COUNTER's own
+  // responsibility (`countOpenHumanRequiredFindings` groups the project-scoped
+  // blocking set by `originCycle`); the blocking judgement never reads it, so a
+  // historical generation's condition cannot pollute this count and this count
+  // cannot shrink the blocking set.
   const cycleHumanRequired = countOpenHumanRequiredFindings(sameCycle, currentCycle);
   const cycleHumanRequiredCounters:
     | Readonly<Partial<Record<MesAnomalyCounterKey, number>>>
@@ -2480,26 +4301,72 @@ export function projectCycleFilteredStatus(
     statusAuthorityGap(`accepted-Plan generation succession is ambiguous in the current cycle: ${generationTips.error}`);
   }
 
-  const candidateStages = [...new Set(sameCycle.map((fact) => fact.scope!.stage_id))].sort();
+
   // (S06-R-C-T02) A relation-invalid accepted-stage support is readable
   // immutable history but can NEVER authorize STAGE_ACCEPTED: the stage it
   // claims to close stays in-flight on its remaining valid same-cycle facts.
-  const oracle = classifyInvalidHistory(typed);
-  const nonAuthorizingIds = new Set<string>([...oracle.invalidFactIds, ...oracle.unverifiableFactIds]);
-  const acceptedStages = new Set(
-    typed
-      .filter(
-        (fact) =>
-          isDurableAcceptedStageSupport(fact) &&
-          fact.plan_binding?.delivery_cycle_id === currentCycle &&
-          !nonAuthorizingIds.has(fact.fact_id),
-      )
-      .map((fact) => fact.scope!.stage_id),
-  );
-  const inFlight = candidateStages.filter((stage) => !acceptedStages.has(stage));
+  const oracle = canonicalOracle ?? classifyInvalidHistory(typed);
+  const { candidateStages, acceptedStages, inFlight } = inFlightStagesOf(typed, currentCycle, [
+    oracle.invalidFactIds,
+    oracle.unverifiableFactIds,
+  ]);
+  // (S95-A-T01 / PO-S95-A-01; contracts §1.9) THE Stage LOCATOR: the caller may
+  // name WHICH Stage of this cycle the observation is about (several Stages of
+  // one cycle are legal parallel work, ADR-090). The address is checked against
+  // the SAME trusted relation computed above BEFORE any projection — the current
+  // cycle's candidate Stages from the same durable read. It never widens the
+  // read (no fact / Plan / Slice / basis comes from the caller), never invents a
+  // Stage and never picks one for a bare call.
+  const locatedStage = opts.addressedStageId;
+  if (locatedStage !== undefined && !CANONICAL_STAGE_ID_RE.test(locatedStage)) {
+    statusFail(
+      `stage selector ${JSON.stringify(locatedStage)} is not a canonical Stage id (expected /^S\\d+$/)`,
+    );
+  }
+  // The trusted relation the address must belong to: the current cycle's
+  // candidate Stages (durable facts) UNION the Map's declared Stages (a Stage of
+  // this round that has no fact yet is KNOWN, it simply has no work to ask about
+  // — that is the in-flight check below, not "unknown"). The Map is the SAME
+  // pure projection input the flow judgement consumes; an absent / unreadable Map
+  // contributes no row.
+  const relationStageIds = new Set<string>([
+    ...candidateStages,
+    ...stageMapRowsOf(opts).map((row) => row.stage_id),
+  ]);
+  if (locatedStage !== undefined && !relationStageIds.has(locatedStage)) {
+    // Distinguish "unknown" from "out of this round" whenever the read set can
+    // PROVE it: a Stage named by another durable delivery cycle is a cross-cycle
+    // address, never this cycle's Stage.
+    const otherCycles = [
+      ...new Set(
+        typed
+          .filter((fact) => fact.scope?.stage_id === locatedStage)
+          .map((fact) => cycleOf(fact))
+          .filter((cycle): cycle is string => cycle !== undefined && cycle !== currentCycle),
+      ),
+    ].sort();
+    const reason =
+      otherCycles.length === 0
+        ? 'no fact of the current relation names that Stage (unknown address)'
+        : `that Stage belongs to another delivery cycle (${otherCycles.join(', ')}), not to this round`;
+    statusAuthorityGap(
+      `stage selector ${JSON.stringify(locatedStage)} is not a Stage of the current delivery cycle ${JSON.stringify(
+        currentCycle,
+      )}: ${reason}; read: tech-spec/contracts.md#/entities/work-item-query-contract → tech-spec/contracts.md#1.9`,
+    );
+  }
+  if (locatedStage !== undefined && !inFlight.includes(locatedStage)) {
+    statusAuthorityGap(
+      `stage selector ${JSON.stringify(locatedStage)} is not an in-flight Stage of this cycle (a Map-declared Stage with no current work, or a Stage whose same-cycle accepted-stage support already closes it) — it has no current work / readiness question; read: tech-spec/contracts.md#/entities/mes-active-handoff-contract §1.9`,
+    );
+  }
+  // The addressed Stage IS the frontier of this observation; without an address
+  // the pre-existing unique-Stage invariant is untouched (a bare call with ≥2
+  // in-flight Stages keeps its named ambiguity refusal).
+  const frontier = locatedStage === undefined ? inFlight : [locatedStage];
 
-  if (inFlight.length === 1) {
-    const stage = inFlight[0];
+  if (frontier.length === 1) {
+    const stage = frontier[0];
     const stageFacts = sameCycle.filter((fact) => fact.scope!.stage_id === stage);
     // (Change D / STATIC-36) Generation-filtered phase: only facts NOT
     // PROVABLY SUPERSEDED (non-current accepted generation / non-current Work
@@ -2546,16 +4413,25 @@ export function projectCycleFilteredStatus(
         : cycleHumanRequiredCounters === undefined
           ? counters
           : { ...counters, ...cycleHumanRequiredCounters };
+    // (S82-A-T01 / PO-S82-A-03, PO-S82-A-05) The C3 window of the observed
+    // Stage: `PLANNING` is exactly "no execute-scope fact and no accepted-stage
+    // support of this Stage" (the two closing witnesses), so the window is open
+    // iff the existing phase predicate says PLANNING — and then the anchor must
+    // name this same Stage (another Stage's anchor never attaches a second
+    // observation and never overrides the current cycle).
+    const planning =
+      phase === 'PLANNING' ? projectPlanningWindowForStage(typed, stage, currentCycle, opts) : undefined;
     return {
       cycle_id: currentCycle,
       scope: stage,
       phase,
+      ...(planning !== undefined ? { planning } : {}),
       ...(mergedCounters !== undefined ? { counters: mergedCounters } : {}),
     };
   }
   if (inFlight.length === 0 && candidateStages.length === 1) {
     // The unique in-flight stage now carries a same-cycle accepted-stage
-    // support (.agents/contracts/framework/execution.md#/entities/stage-readiness).
+    // support (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness).
     return {
       cycle_id: currentCycle,
       scope: candidateStages[0],
@@ -2563,7 +4439,7 @@ export function projectCycleFilteredStatus(
       ...(cycleHumanRequiredCounters !== undefined ? { counters: cycleHumanRequiredCounters } : {}),
     };
   }
-  if (inFlight.length === 0 && candidateStages.length > 1) {
+  if (inFlight.length === 0) {
     // (Change D / STATIC-35) Legitimate Stage-to-Stage Rolling-Wave boundary:
     // the current cycle is OPEN (no legal matching terminal → provable
     // PRE_TERMINAL) and every same-cycle candidate carries an accepted-stage
@@ -2583,6 +4459,15 @@ export function projectCycleFilteredStatus(
       // projection-only CURRENT_PROJECT_READY terminal adjunct) — never
       // AUTHORITY_GAP and never an invented Stage; the public envelope still
       // reports `project_terminal=CURRENT_PROJECT_READY`.
+      //
+      // (terminal post-exit read repair; contracts §2.6.3) The SAME closed-cycle
+      // observation answers the ZERO-candidate shape: a cycle whose whole
+      // executing generation has legitimately left the active surface (the
+      // post-exit explicit address of its formal conclusion) carries NO
+      // same-cycle candidate at all. That is not a "missing in-flight candidate"
+      // — the cycle carries its own legal terminal, validated by the currentness
+      // oracle above and by the terminal projection below — so the honest
+      // project-level observation is the closed one, never AUTHORITY_GAP.
       return {
         cycle_id: currentCycle,
         observation: 'cycle-closed',
@@ -2593,22 +4478,72 @@ export function projectCycleFilteredStatus(
         ...(cycleHumanRequiredCounters !== undefined ? { counters: cycleHumanRequiredCounters } : {}),
       };
     }
-    return {
-      cycle_id: currentCycle,
-      observation: 'between-stage',
-      accepted_stage_support_ids: [...acceptedStages].sort(),
-      // (Reviewer Finding 2) between-Stage / PRE_TERMINAL still exposes
-      // the cycle-level human_required counter (unrelated Stage progress
-      // must not hide an open condition).
-      ...(cycleHumanRequiredCounters !== undefined ? { counters: cycleHumanRequiredCounters } : {}),
-    };
-  }
-  if (inFlight.length === 0) {
+    if (candidateStages.length > 1) {
+      return {
+        cycle_id: currentCycle,
+        observation: 'between-stage',
+        accepted_stage_support_ids: [...acceptedStages].sort(),
+        // (Reviewer Finding 2) between-Stage / PRE_TERMINAL still exposes
+        // the cycle-level human_required counter (unrelated Stage progress
+        // must not hide an open condition).
+        ...(cycleHumanRequiredCounters !== undefined ? { counters: cycleHumanRequiredCounters } : {}),
+      };
+    }
     statusAuthorityGap('no in-flight stage: every same-cycle candidate stage has a same-cycle accepted-stage support (missing in-flight candidate)');
   }
-  statusAuthorityGap(`ambiguous in-flight stage: ${inFlight.length} same-cycle candidate stages without accepted-stage support (${inFlight.join(', ')})`);
+  // (S95-A-T01 / PO-S95-A-01; E2E-101 ordinary parallel） ≥2 in-flight Stages are
+  // LEGAL work, but a bare call has no single Stage to name — the named refusal
+  // carries the internal cycle marker so the CYCLE-level flow judgement can still
+  // answer over the whole cycle (`projectFlowStopSignal` / blockers).
+  throw new MesStatusError(
+    `ambiguous in-flight stage: ${inFlight.length} same-cycle candidate stages without accepted-stage support (${inFlight.join(
+      ', ',
+    )})`,
+    'authority-gap',
+    { cycleId: currentCycle },
+  );
 }
 
+/**
+ * (S63-A-T01 / PO-S63-A-03, PO-S63-A-04) THE L2 `stage_finding_refs` projection:
+ * the exact `fact_id` set of the observed Stage's current-operational
+ * STAGE-ONLY Findings, ascending and de-duplicated.
+ *
+ * Candidates = the admitted facts (durable carriers + the owner-declared derived
+ * relation class) PLUS the Evidence-side Finding views of the named (stage,
+ * cycle) pairs handed in by the caller. Both sides are judged by the SAME
+ * Current Operational Basis (accepted generation + attempt currentness +
+ * "unverifiable is never current"), so an old-generation / relation-invalid /
+ * other-Stage / Slice-scoped Finding never enters the set — and an
+ * already-disposed Finding is NOT filtered out (a disposition closes the
+ * backlog, never the identity).
+ *
+ * Identity folding: a `fact_id` carried by both sides enters ONCE. The fold
+ * owner (`evidence/evidence-binding.ts` over the Review family's declared
+ * finding closure) refuses a same-identity different-origin / different
+ * operational-payload pair upstream, so a conflicting pair is a typed refusal
+ * and never two members here.
+ */
+function projectStageFindingRefs(
+  typed: readonly MesFactEnvelope[],
+  stageId: string,
+  opts: MesStatusProjectionOptions,
+): readonly string[] | undefined {
+  const evidenceViews = opts.stageFindingViews ?? [];
+  const cohort = evidenceViews.length === 0 ? typed : [...typed, ...evidenceViews];
+  const basis = buildCurrentOperationalBasis(cohort);
+  const ids = new Set<string>();
+  for (const fact of cohort) {
+    if (fact.fact_kind !== 'finding') continue;
+    if (typeof fact.fact_id !== 'string' || fact.fact_id.length === 0) continue;
+    if (fact.scope?.stage_id !== stageId) continue;
+    // Stage-only locality: a Slice/Task-scoped Finding is never a Stage Finding.
+    if (fact.scope?.slice_id !== undefined || fact.scope?.task_id !== undefined) continue;
+    if (!basis.isCurrentOperationalFact(fact)) continue;
+    ids.add(fact.fact_id);
+  }
+  return ids.size === 0 ? undefined : [...ids].sort();
+}
 /**
  * Cycle-filtered bounded detail (L2) view (S05-C-T02 / PO-S05-C-03): the
  * sparse cycle-filtered status plus ONLY the allowed detail fields the
@@ -2623,8 +4558,41 @@ export function projectCycleFilteredDetail(
   facts: unknown,
   opts: MesStatusProjectionOptions = {},
 ): MesDetailStatus {
-  const typed = expectValidatedFacts(facts, 'cycle-filtered detail', opts.derivedRelations);
+  const { typed } = expectValidatedFacts(facts, 'cycle-filtered detail', opts);
   const current = projectCycleFilteredStatus(typed, opts);
+  if (current.cycle_id === null) {
+    // (S82-A-T01 / PO-S82-A-02, PO-S82-A-07) The PRE-CYCLE `plan_candidate`
+    // observation is NOT idle: it carries the anchor's Stage attribution and the
+    // C3 value, and still no cycle, no phase, no slices / tasks (no
+    // cycle-bearing fact exists yet). The idle shape below is exactly the
+    // observation with NO Stage attribution.
+    if (current.scope !== undefined) {
+      const planningAdjunct = projectTerminalAdjunct(typed, opts);
+      return {
+        scope: current.scope,
+        observation: observationClassOf(current),
+        flow_stop: flowStopSignalFor(typed, current, opts),
+        ...(current.planning !== undefined ? { planning: current.planning } : {}),
+        ...(current.planning_cause !== undefined ? { planning_cause: current.planning_cause } : {}),
+        ...(current.counters !== undefined ? { counters: current.counters } : {}),
+        ...(planningAdjunct !== undefined ? { project_terminal: planningAdjunct } : {}),
+      };
+    }
+    // (S49-C-T01 / PO-S49-C-04) Idle detail: no per-Stage tuple, no slices /
+    // tasks, no generation identity — only the observable L1 counters plus the
+    // project-scoped open HUMAN_REQUIRED conditions (an unclosed decision is
+    // never hidden by the absence of a working set) and the `NONE` adjunct.
+    const idleAdjunct = projectTerminalAdjunct(typed, opts);
+    const idleConditions = resolveHumanRequiredConditions(typed);
+    const idleOpenHumanRequired = idleConditions.length > 0 ? projectOpenHumanRequired(idleConditions) : undefined;
+    return {
+      observation: observationClassOf(current),
+      flow_stop: flowStopSignalFor(typed, current, opts),
+      ...(current.counters !== undefined ? { counters: current.counters } : {}),
+      ...(idleOpenHumanRequired !== undefined ? { open_human_required: idleOpenHumanRequired } : {}),
+      ...(idleAdjunct !== undefined ? { project_terminal: idleAdjunct } : {}),
+    };
+  }
   // (Change D / STATIC-35 + post-terminal conformance audit repair) Legal
   // project-level observations with no unique in-flight Stage → no per-Stage
   // tuple: `between-stage` (OPEN cycle, PRE_TERMINAL) and `cycle-closed`
@@ -2637,11 +4605,16 @@ export function projectCycleFilteredDetail(
     // (Reviewer Finding 3) The public PRE_TERMINAL detail must NOT swallow
     // the cycle-level human_required counter NOR the open conditions (a
     // prior Stage's HUMAN_REQUIRED pause stays visible while unrelated
-    // Stages continue). Compute open conditions over the FULL current-cycle
-    // facts — same cycle filter as the L1 counter.
+    // Stages continue). Compute the PROJECT-SCOPED open conditions over the
+    // FULL validated facts (S49-B-T01 / PO-S49-B-03: `currentCycleId` is
+    // attribution only — a condition of another generation is still listed,
+    // with its own origin cycle, and is still blocking; the L1 counter is the
+    // ONE place that groups by generation).
     const openConditions = resolveHumanRequiredConditions(typed, { currentCycleId: current.cycle_id });
     const openHumanRequired = openConditions.length > 0 ? projectOpenHumanRequired(openConditions) : undefined;
     return {
+      observation: observationClassOf(current),
+      flow_stop: flowStopSignalFor(typed, current, opts),
       accepted_stage_support_ids: current.accepted_stage_support_ids ?? [],
       ...(current.counters !== undefined ? { counters: current.counters } : {}),
       ...(openHumanRequired !== undefined ? { open_human_required: openHumanRequired } : {}),
@@ -2651,6 +4624,10 @@ export function projectCycleFilteredDetail(
   const base: MesDetailStatus = {
     scope: current.scope,
     phase: current.phase,
+    // (S82-A-T01 / PO-S82-A-06) The C3 Planning-window value rides the SAME
+    // stage-scoped detail the other forms read, so human / JSON / detail cannot
+    // drift. Absent outside the open window (never `map_pending`).
+    ...(current.planning !== undefined ? { planning: current.planning } : {}),
   };
   // (EC-4 / CV S05-C-cv-1) The detail binding facts are resolved from the
   // SELECTED current stage + cycle only: a same-cycle PA/PVR of another
@@ -2688,18 +4665,16 @@ export function projectCycleFilteredDetail(
     }
     return candidatePvrs.length === 1 ? candidatePvrs[0] : undefined;
   })();
-  const extra: Record<string, string | MesGitBasis> = {};
+  const extra: Record<string, string> = {};
   if (paFact !== undefined) {
     const binding = paFact.plan_binding;
     if (binding !== undefined && binding.binding_stage === 'accepted') {
       extra.accepted_plan_ref = binding.accepted_plan_ref;
       if (binding.plan_digest !== undefined) extra.plan_digest = binding.plan_digest;
     }
-    if (paFact.git_basis !== undefined) extra.git_basis = paFact.git_basis;
-  } else if (pvrFact !== undefined && pvrFact.git_basis !== undefined) {
-    // Candidate-only state (PLAN_READY not yet accepted): the candidate
-    // binding's Git basis is the honest durable detail.
-    extra.git_basis = pvrFact.git_basis;
+    // (S77-B-T01 / PO-S77-B-01) The durable PA's Git basis is NOT an allowed L2
+    // detail field: the retired `git_basis` projection is never emitted, in
+    // either the accepted (PA) or the candidate-only (PVR) shape.
   }
   if (pvrFact !== undefined && pvrFact.plan_binding?.binding_stage === 'candidate') {
     extra.candidate_plan_ref = pvrFact.plan_binding.candidate_plan_ref;
@@ -2722,17 +4697,30 @@ export function projectCycleFilteredDetail(
       cycleOf(fact) === current.cycle_id &&
       fact.fact_kind !== 'project_ready',
   );
-  const execute = projectExecuteDetail(stageCycleFacts);
+  const execute = projectExecuteDetail(stageCycleFacts, opts.narrowCarry);
+  // (S63-A-T01 / PO-S63-A-03, PO-S63-A-04) The Stage-only Finding identity set
+  // of THIS observation: durable operational carriers + the owner-declared
+  // Evidence-side Finding views of the named (stage, cycle) pairs, both judged
+  // by ONE Current Operational Basis (accepted generation + attempt currentness).
+  // Disposed Findings stay in the set; an empty set omits the key.
+  const stageFindingRefs = projectStageFindingRefs(typed, current.scope as string, opts);
   // (Reviewer Finding 3) Stage-scoped detail ALSO carries the cycle-level
   // open conditions (a prior Stage's HUMAN_REQUIRED pause must stay visible
   // even though the observed Stage is unrelated and in flight).
+  // (S49-B-T01 / PO-S49-B-03) Project-scoped, like every other blocking read:
+  // the attribution hint never removes a condition, and each listed condition
+  // keeps its own origin cycle. The L1 counter is the only per-generation
+  // grouping.
   const openConditions = resolveHumanRequiredConditions(typed, { currentCycleId: current.cycle_id });
   const openHumanRequired = openConditions.length > 0 ? projectOpenHumanRequired(openConditions) : undefined;
   return {
     ...base,
+    observation: observationClassOf(current),
+    flow_stop: flowStopSignalFor(typed, current, opts),
     ...(current.counters !== undefined ? { counters: current.counters } : {}),
     slices: execute.slices,
     tasks: execute.tasks,
+    ...(stageFindingRefs !== undefined ? { stage_finding_refs: stageFindingRefs } : {}),
     ...(openHumanRequired !== undefined ? { open_human_required: openHumanRequired } : {}),
     ...(extra as Partial<MesDetailStatus>),
     ...(adjunct !== undefined ? { project_terminal: adjunct } : {}),
@@ -2740,7 +4728,7 @@ export function projectCycleFilteredDetail(
 }
 /**
  * Terminal (PROJECT_READY) read-only detail view (S04-C-T01,
- * PO-S04-C-01 / E2E-06 / .agents/contracts/framework/execution.md#/entities/stage-readiness).
+ * PO-S04-C-01 / E2E-06 / .agents/contracts/brain/automation/execution.md#/entities/stage-readiness).
  *
  * Deterministically projects the PROJECT_READY terminal state from the
  * SAME validated durable MES facts as `projectExecuteDetail`: whether a
@@ -2748,10 +4736,13 @@ export function projectCycleFilteredDetail(
  * `planned_stage_ids` (ascending canonical), the durable accepted-stage
  * support set (ascending canonical; machine-closed predicate
  * `isDurableAcceptedStageSupport` reused from terminal.ts — never
- * re-implemented here) and whether the two EXACTLY close.
+ * re-implemented here) and whether the planned set is COVERED by that support
+ * relation. (S49-B-T01 / PO-S49-B-02) The support set is a SUPERSET obligation,
+ * not an equality: an extra same-cycle support is no longer a projection
+ * failure.
  *
  * The projection NEVER fabricates a completion state (STATIC-10 /
- * HP-007): a broken relation (missing / extra / mismatched / duplicate
+ * HP-007): a broken relation (missing / mismatched / duplicate
  * support, malformed planned set, conflicting terminal facts, unknown
  * fact kind, non-envelope input) fails closed with a typed
  * `MesStatusError`. A durable set WITHOUT a terminal fact projects
@@ -2795,7 +4786,8 @@ export function projectTerminalDetail(
   facts: unknown,
   opts: MesStatusProjectionOptions = {},
 ): MesTerminalDetail {
-  const typed = expectValidatedFacts(facts, 'terminal detail', opts.derivedRelations);
+  const { typed, durableFactIds, backtrackOnlyTerminalIds } = expectValidatedFacts(facts, 'terminal detail', opts);
+  const supportScope = createSupportClosureScope({ durableFactIds });
 
   // (S06-A-T01 / PO-S06-A-01) Current-cycle identity follows the
   // currentness oracle: terminal validation precedes selection (participating
@@ -2805,7 +4797,7 @@ export function projectTerminalDetail(
   // PROJECT_READY); no cycle-bearing terminal means legacy history only
   // (currentCycle undefined). Pinned observations cross-check OPEN cycles and
   // the chain-tip cycle only — retained closed-cycle facts never poison.
-  const observation = observeCurrentness(typed);
+  const observation = observeCurrentness(typed, supportScope, addressedFactIdentities(opts), backtrackOnlyTerminalIds);
   let currentCycle: string | undefined;
   if (opts.currentCycleId !== undefined) {
     const pinned = opts.currentCycleId;
@@ -2852,7 +4844,7 @@ export function projectTerminalDetail(
   // duplicate Stage ID (a misbound support is a cohort member; a superseded one
   // is not) can never be projected as a closed terminal — it fails closed typed
   // AUTHORITY_GAP, exactly like the phase and adjunct projections.
-  assertUnambiguousCycleSupport(typed, currentCycle);
+  assertUnambiguousCycleSupport(typed, currentCycle, supportScope);
   const terminalOracle = classifyInvalidHistory(typed);
   const terminalNonAuthorizing = new Set<string>(terminalOracle.invalidFactIds);
   // Authorizing view: relation-invalid facts are excluded from closure
@@ -2907,17 +4899,19 @@ export function projectTerminalDetail(
     };
   }
 
-  // Every current-cohort terminal must EXACTLY close against the SAME
-  // persisted result set (submitted ∪ retained facts): planned set == the
+  // Every current-cohort terminal must close against the SAME persisted result
+  // set (submitted ∪ retained facts): the planned set must be COVERED by the
   // cycle-scoped accepted-stage support set, ascending canonical form.
-  // Missing / extra / mismatched / duplicate / malformed planned sets fail
-  // closed (RESULT_INVALID / RESULT_BINDING_MISMATCH, .agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules);
+  // Missing / mismatched / duplicate / malformed planned sets fail
+  // closed (RESULT_INVALID / RESULT_BINDING_MISMATCH, .agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules);
+  // an EXTRA same-cycle support is NOT a failure (superset obligation,
+  // S49-B-T01 / PO-S49-B-02);
   // CONFLICTING terminal facts (different planned sets in the same cycle)
   // cannot both close against one durable set, so at least one fails
   // closed deterministically (E2E-06 / STATIC-10 / PO-S05-C-02).
   let planned: readonly string[] = [];
   for (const pr of terminalFacts) {
-    const closureError = verifyProjectReadySupportError(pr, authorizingFacts);
+    const closureError = terminalSupportRelationError(pr, authorizingFacts, supportScope, addressedFactIdentities(opts));
     if (closureError !== undefined) {
       statusFail(closureError);
     }
@@ -2936,15 +4930,22 @@ export function projectTerminalDetail(
 }
 
 /**
- * Projection-only `project_terminal` adjunct states (.agents/contracts/framework/runtime.md#/entities/current-terminal-public-status): the
+ * Projection-only `project_terminal` adjunct states (.agents/contracts/brain/automation/runtime.md#/entities/current-terminal-public-status): the
  * current legal PROJECT_READY terminal, the unique open-cycle pre-terminal, or
  * a valid historical (legacy/no-cycle) terminal. The adjunct is NOT a MES fact,
  * phase, route, cache or second store (STATIC-14 / STATIC-30/31).
  */
-export type MesProjectTerminalState = 'CURRENT_PROJECT_READY' | 'HISTORICAL_PROJECT_READY' | 'PRE_TERMINAL';
+export type MesProjectTerminalState =
+  | 'CURRENT_PROJECT_READY'
+  | 'HISTORICAL_PROJECT_READY'
+  | 'PRE_TERMINAL'
+  // (S49-C-T01 / PO-S49-C-04) The ONE legal idle state: no Execute working set,
+  // no open cycle and no cycle-bearing terminal. It is NOT a completion
+  // conclusion and carries the closed empty shape below.
+  | 'NONE';
 
 /**
- * Projection-only `project_terminal` observation adjunct (.agents/contracts/framework/runtime.md#/entities/current-terminal-public-status
+ * Projection-only `project_terminal` observation adjunct (.agents/contracts/brain/automation/runtime.md#/entities/current-terminal-public-status
  * closed shape): `CURRENT_PROJECT_READY` (unique legal chain-tip terminal +
  * non-empty cycle + exact project_ready_ref + exact planned/support closure +
  * exact_closure: true), `PRE_TERMINAL` (unique open cycle — even when all
@@ -2980,7 +4981,8 @@ export function projectTerminalAdjunct(
   facts: unknown,
   opts: MesStatusProjectionOptions = {},
 ): MesProjectTerminalAdjunct | undefined {
-  const typed = expectValidatedFacts(facts, 'project_terminal adjunct', opts.derivedRelations);
+  const { typed, carrierCohort, durableFactIds, backtrackOnlyTerminalIds } = expectValidatedFacts(facts, 'project_terminal adjunct', opts);
+  const supportScope = createSupportClosureScope({ durableFactIds });
   // (cv-s06-r-c2 + S06 post-recovery Authority update / F1) Currentness and
   // closure are derived from the SAME cohort rules as every other projection and
   // as the write boundary: `verifyProjectReadySupportError` (closure cohort =
@@ -2996,7 +4998,7 @@ export function projectTerminalAdjunct(
   const adjunctOracle = classifyInvalidHistory(typed);
   const adjunctNonAuthorizing = new Set<string>(adjunctOracle.invalidFactIds);
   const authorizingFacts = typed.filter((fact) => !adjunctNonAuthorizing.has(fact.fact_id));
-  const obs = observeCurrentness(typed);
+  const obs = observeCurrentness(typed, supportScope, addressedFactIdentities(opts), backtrackOnlyTerminalIds);
   if (opts.currentCycleId !== undefined) {
     const pinned = opts.currentCycleId;
     if (pinned.length === 0) {
@@ -3018,7 +5020,7 @@ export function projectTerminalAdjunct(
     // Stage ID — the SAME single ambiguity-cohort gate as every other
     // closure-declaring projection (a superseded member is excluded; a misbound
     // member is not), so PRE_TERMINAL can never project duplicates.
-    assertUnambiguousCycleSupport(typed, cycle);
+    assertUnambiguousCycleSupport(typed, cycle, supportScope);
     return {
       state: 'PRE_TERMINAL',
       project_ready: false,
@@ -3040,7 +5042,7 @@ export function projectTerminalAdjunct(
     // boundary already refuses (terminal + current-generation support + misbound
     // support for one Stage) could still be projected as an exact closure here
     // while `projectTerminalDetail` / `projectCycleFilteredStatus` fail closed.
-    assertUnambiguousCycleSupport(typed, tip.delivery_cycle_id as string);
+    assertUnambiguousCycleSupport(typed, tip.delivery_cycle_id as string, supportScope);
     // (S42-A-T02 / PO-S42-A-10) Closed cycle + OPEN HUMAN_REQUIRED condition is
     // a TYPED ANOMALY, never project readiness.
     //
@@ -3062,22 +5064,60 @@ export function projectTerminalAdjunct(
     // `verifyProjectReadySupportError` — the open-condition set is NEVER folded into
     // the closure rule (doing so would make "file one more condition" a way to
     // re-open a closed cycle).
-    const openOnClosed = resolveHumanRequiredConditions(typed, {
-      currentCycleId: tip.delivery_cycle_id as string,
-    });
+    // (S49-B-T01 / PO-S49-B-03) The anomaly is PROJECT-SCOPED: any OPEN
+    // condition of any generation blocks the readiness conclusion. Each condition
+    // is reported with its OWN origin generation, so a condition that originated
+    // in another delivery cycle is never re-attributed to this terminal's cycle —
+    // the terminal identity and every finding's true cycle stay exact.
+    const openOnClosed = resolveHumanRequiredConditions(typed);
     if (openOnClosed.length > 0) {
       const conditionRefs = openOnClosed
         .map(
           (condition) =>
-            `${condition.qualifyingDispositionRefs.join('+')} (origin finding ${condition.finding.fact_id})`,
+            `${condition.qualifyingDispositionRefs.join('+')} (origin finding ${condition.finding.fact_id}, origin delivery cycle ${JSON.stringify(condition.originCycle)})`,
         )
         .join(', ');
       statusAuthorityGap(
-        `the delivery cycle ${JSON.stringify(tip.delivery_cycle_id)} is CLOSED by its legal terminal ${JSON.stringify(tip.fact_id)} yet it still carries ${openOnClosed.length} OPEN HUMAN_REQUIRED condition(s): ${conditionRefs} — status refuses to report project readiness for a closed cycle with an unresolved human decision (typed anomaly, read-only: the cycle is neither silently treated as closed nor automatically re-opened); the only legal exit is a same-origin RESUME of the existing condition (it closes the condition without appending a Plan generation or altering the accepted outcome chain)`,
+        `the delivery cycle ${JSON.stringify(tip.delivery_cycle_id)} is CLOSED by its legal terminal ${JSON.stringify(tip.fact_id)} yet the PROJECT still carries ${openOnClosed.length} OPEN HUMAN_REQUIRED condition(s): ${conditionRefs} — status refuses to report project readiness while an unresolved human decision exists in the project scope (typed anomaly, read-only: the closed cycle is neither silently treated as open nor automatically re-opened, and each condition keeps its own origin generation); the only legal exit is a same-origin RESUME of each existing condition (it closes the condition without appending a Plan generation or altering the accepted outcome chain)`,
       );
     }
+    // (S50-A-T01 / PO-S50-A-01 / PO-S50-A-02 / PO-S50-A-03) BARE observation:
+    // a retained legal chain tip is NOT re-projected as the public current
+    // conclusion. `status` reports the legal ready conclusion only as a
+    // read-only ECHO of an explicitly addressed unit (below); without that
+    // address the retained terminal stays a formal Evidence conclusion, the
+    // in-flight context continues unchanged (or the store is idle) and the
+    // adjunct carries the closed empty NONE shape. The anomaly above already
+    // ran, so damage / an unclosed condition is never hidden by NONE.
+    const addressed = addressedFactIdentities(opts);
+    if (addressed === undefined || !addressed.has(tip.fact_id)) {
+      return {
+        state: 'NONE',
+        project_ready: false,
+        planned_stage_ids: [],
+        accepted_stage_support_ids: [],
+        exact_closure: false,
+      };
+    }
+    // Addressed echo: the named unit's OWN conclusion, byte-identical to the
+    // S06-A ready shape. The state distinguishes whether the addressed
+    // conclusion is still the CURRENT one: while this cycle's Execute working
+    // set is still on the active face (pre-eviction), the addressed terminal is
+    // a previous conclusion — HISTORICAL — and the echo neither suppresses nor
+    // re-binds that work; once no work of the observed store is in flight the
+    // addressed terminal IS the current legal PROJECT_READY. The echo never
+    // changes `cycle_id` / `scope` / `phase`.
+    // (repair CV S50-A finding 3f91f1be) The in-flight question is the ONE the
+    // legal-idle verdict asks (`hasStageScopedExecuteCarrier` over the SAME
+    // carrier cohort): the Authority's discriminator is "有在办工作", not "some
+    // candidate Stage of the cycle is not accepted yet" — a legal terminal
+    // requires every planned Stage to be accepted, so the latter would make
+    // HISTORICAL unreachable and would project CURRENT alongside an in-flight
+    // STAGE_ACCEPTED tuple.
     return {
-      state: 'CURRENT_PROJECT_READY',
+      state: hasInFlightWorkSet(carrierCohort)
+        ? 'HISTORICAL_PROJECT_READY'
+        : 'CURRENT_PROJECT_READY',
       project_ready: true,
       project_ready_ref: tip.fact_id,
       delivery_cycle_id: tip.delivery_cycle_id as string,
@@ -3094,20 +5134,49 @@ export function projectTerminalAdjunct(
   // among the no-cycle supports — a superseded member never exists without a
   // cycle, so any same-Stage duplicate counts — can never be projected as an
   // exact legacy closure.
-  assertUnambiguousCycleSupport(typed, undefined);
+  assertUnambiguousCycleSupport(typed, undefined, supportScope);
   const legacy = typed.filter(
     (fact) => fact.fact_kind === 'project_ready' && (fact.delivery_cycle_id ?? undefined) === undefined,
   );
-  if (legacy.length === 0) return undefined;
   let planned: readonly string[] | undefined;
   for (const pr of legacy) {
-    const closureError = verifyProjectReadySupportError(pr, authorizingFacts);
+    const closureError = verifyProjectReadySupportError(pr, authorizingFacts, supportScope);
     if (closureError !== undefined) statusFail(closureError);
     const prPlanned = pr.planned_stage_ids ?? [];
     if (planned !== undefined && JSON.stringify(prPlanned) !== JSON.stringify(planned)) {
       statusFail('conflicting legacy project_ready facts with different planned Stage IDs');
     }
     planned = prPlanned;
+  }
+  // (S49-C-T01 / PO-S49-C-04) The ONE legal idle observation takes precedence
+  // over the legacy HISTORICAL detail: with no Execute working set, no open
+  // cycle and no cycle-bearing terminal, a retained no-cycle legacy terminal is
+  // HISTORY ONLY (no routing authority) and must never keep the store out of
+  // idle. The legacy relation was validated ABOVE, so a damaged / conflicting
+  // legacy relation stays a typed refusal instead of being read as `NONE`.
+  if (!hasStageScopedExecuteCarrier(carrierCohort)) {
+    return {
+      state: 'NONE',
+      project_ready: false,
+      planned_stage_ids: [],
+      accepted_stage_support_ids: [],
+      exact_closure: false,
+    };
+  }
+  if (legacy.length === 0) return undefined;
+  // (S50-A-T01 / PO-S50-A-02 / PO-S50-A-07) A valid no-cycle legacy terminal is
+  // echoed ONLY when the explicit address names that exact unit — the bare
+  // observation never re-projects retained history as a ready conclusion (the
+  // S49-C β-legacy working-set leg keeps the working set, not the conclusion).
+  const legacyAddressed = addressedFactIdentities(opts);
+  if (legacyAddressed === undefined || !legacyAddressed.has(legacy[0].fact_id)) {
+    return {
+      state: 'NONE',
+      project_ready: false,
+      planned_stage_ids: [],
+      accepted_stage_support_ids: [],
+      exact_closure: false,
+    };
   }
   return {
     state: 'HISTORICAL_PROJECT_READY',
@@ -3119,7 +5188,90 @@ export function projectTerminalAdjunct(
   };
 }
 
-/** Human renderer of the projection-only adjunct (.agents/contracts/framework/runtime.md#/entities/current-terminal-public-status: renders `project_terminal=<state>`). */
+/** Human renderer of the projection-only adjunct (.agents/contracts/brain/automation/runtime.md#/entities/current-terminal-public-status: renders `project_terminal=<state>`). */
 export function formatProjectTerminalAdjunct(adjunct: MesProjectTerminalAdjunct): string {
   return `project_terminal=${adjunct.state}`;
+}
+
+// ---------------------------------------------------------------------------
+// Public presentation seam (S49-B-T02 / PO-S49-B-08 / PO-S49-B-09)
+// ---------------------------------------------------------------------------
+
+/**
+ * The internal display basis that NEVER crosses the public seam.
+ *
+ * (S49-B-T02) The delivery generation identity (`cycle_id` /
+ * `delivery_cycle_id`), the enumerated accepted-stage support cohort
+ * (`accepted_stage_support_ids`) and the closure flag (`exact_closure`) are part
+ * of the Authority-owned INTERNAL projection shapes (`projectTerminalAdjunct`,
+ * `projectCycleFilteredStatus`, `projectCycleFilteredDetail`), which keep them
+ * byte for byte. Only the public presentation seam removes them: the plain
+ * `status --json` / `status --detail --json` result and the human renderers.
+ *
+ * The filter is deliberately a pure projection of an already-computed
+ * projection: it never re-derives a decision, never renames a field into an
+ * alias that carries the same generation, and is reusable by every public
+ * branch (including a future legal-idle branch).
+ */
+export const MES_PUBLIC_INTERNAL_DISPLAY_KEYS = [
+  'cycle_id',
+  'delivery_cycle_id',
+  'accepted_stage_support_ids',
+  'exact_closure',
+] as const;
+
+/** Public view of the terminal adjunct: no generation identity, no support cohort, no closure flag. */
+export type MesProjectTerminalPublic = Omit<
+  MesProjectTerminalAdjunct,
+  'delivery_cycle_id' | 'accepted_stage_support_ids' | 'exact_closure' | 'project_ready_ref'
+>;
+
+/** Public view of the bounded detail: no generation identity, no support cohort, filtered terminal adjunct. */
+export interface MesCycleFilteredDetailPublic
+  extends Omit<MesDetailStatus, 'accepted_stage_support_ids' | 'project_terminal'> {
+  readonly project_terminal?: MesProjectTerminalPublic;
+}
+
+/** Shallow key removal over the DECLARED public view (no re-derivation, no alias). */
+function omitPublicKeys<T extends object, K extends string>(value: T, keys: readonly K[]): Omit<T, K> {
+  const clone: Record<string, unknown> = { ...(value as unknown as Record<string, unknown>) };
+  for (const key of keys) {
+    delete clone[key];
+  }
+  return clone as unknown as Omit<T, K>;
+}
+
+/**
+ * Public projection of the terminal adjunct (PO-S49-B-08 / S49-SR-01 F6 /
+ * S49-SR08 F02 ruling — public surface must not carry support count / latest
+ * stage): `state` / `project_ready` / `planned_stage_ids` stay public; the
+ * internal generation identity, the enumerated support cohort, the closure flag
+ * AND the `project_ready_ref` fact id do not — that id embeds the generation
+ * (cycle) key, so publishing it leaked the cycle through an opaque-looking string.
+ * The internal projection keeps it (the β legs still assert it internally).
+ *
+ * NOTE (S49-SR08 F02): this adjunct carries NO `accepted_stage_support_count` and
+ * NO `latest_accepted_stage` field at all — the support set is an internal
+ * judgement basis and every one of its forms (ids, count, latest member) is barred
+ * from the public face. An earlier revision of this comment listed them as
+ * "stay public", which contradicted that ruling; the comment is corrected here and
+ * NO behaviour changes.
+ */
+export function projectPublicTerminalAdjunct(adjunct: MesProjectTerminalAdjunct): MesProjectTerminalPublic {
+  return omitPublicKeys(adjunct, [
+    'delivery_cycle_id',
+    'accepted_stage_support_ids',
+    'exact_closure',
+    'project_ready_ref',
+  ] as const);
+}
+
+/** Public projection of the bounded detail: generation identity / support cohort removed, terminal adjunct filtered. */
+export function projectPublicCycleDetail(detail: MesDetailStatus): MesCycleFilteredDetailPublic {
+  const terminal = detail.project_terminal;
+  const filtered = omitPublicKeys(detail, ['cycle_id', 'accepted_stage_support_ids'] as const);
+  return {
+    ...filtered,
+    ...(terminal !== undefined ? { project_terminal: projectPublicTerminalAdjunct(terminal) } : {}),
+  };
 }

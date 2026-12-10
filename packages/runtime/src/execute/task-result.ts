@@ -3,7 +3,7 @@
  * (S03-B-T01).
  *
  * Pure validation of the Worker Task Result envelope (worker-template Result
- * envelope schema + .agents/contracts/framework/execution.md#/entities/task-acceptance-barrier, E2E-19). The seam is a
+ * envelope schema + .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier, E2E-19). The seam is a
  * closed function: it never reads MES facts and never writes the store — the
  * durable write boundary for accepted results stays `MesSnapshotStore.write`
  * (owned by S03-A-T01) and the read-side acceptance mapping is
@@ -58,6 +58,10 @@ import {
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { MAINTENANCE_LANE_PLAN_REF, MAINTENANCE_LANE_STAGE } from '../mes/maintenance-seam';
 import { isNonEmptyString } from '../mes/semantic-event-common';
+import type {
+  EnvelopeFieldDeclaration,
+  EnvelopePresenceCondition,
+} from '../envelope/mechanism';
 
 /** Closed Worker Task Result execution modes (worker-template). */
 export const TASK_RESULT_MODES = ['NORMAL', 'MES_MAINTENANCE'] as const;
@@ -82,29 +86,81 @@ export const TASK_RESULT_OUTCOMES = [
 ] as const;
 export type TaskResultOutcome = (typeof TASK_RESULT_OUTCOMES)[number];
 
-/**
- * Canonical closed Worker Task Result field-name set (worker-template Result
- * envelope schema). This validator is the single schema source: it consumes
- * this exact list as its closed field set, and the envelope family re-exports
- * it (S15-J-T01 / PO-S15-J-01) — no second hand-maintained field list.
- */
-export const WORKER_RESULT_FIELDS: readonly string[] = [
-  'executionMode',
-  'stageId',
-  'sliceId',
-  'taskId',
-  'outcome',
-  'resultRef',
-  'changedFiles',
-  'verificationRuns',
-  'summary',
-  'planRef',
-  'authorityRefs',
-  'gitBasis',
-  'actionToken',
-  'resultId',
-  'maintenanceBinding',
+/** Closed nested `gitBasis` declaration (`{head, branch, worktree}`). */
+const TASK_RESULT_GIT_BASIS_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'head', presence: 'required', kind: { kind: 'string' } },
+  { name: 'branch', presence: 'required', kind: { kind: 'string' } },
+  { name: 'worktree', presence: 'required', kind: { kind: 'string' } },
 ];
+
+/** Closed nested `maintenanceBinding` declaration (worker-template camelCase tuple). */
+const TASK_RESULT_MAINTENANCE_BINDING_DECLARATION: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'frozenSnapshotRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'frozenSnapshotSha256', presence: 'required', kind: { kind: 'string' } },
+  {
+    name: 'frozenFactCount',
+    presence: 'required',
+    kind: {
+      kind: 'check',
+      check: (value) => (typeof value === 'number' && Number.isInteger(value) && value > 0 ? null : 'Expected a positive integer'),
+    },
+  },
+  { name: 'forensicRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'forensicSha256', presence: 'required', kind: { kind: 'string' } },
+  { name: 'auditRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'auditSha256', presence: 'required', kind: { kind: 'string' } },
+];
+
+/** `resultRef` presence: optional under NORMAL, forbidden under MES_MAINTENANCE. */
+const TASK_RESULT_RESULT_REF_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.executionMode === 'MES_MAINTENANCE' ? 'forbidden' : 'optional';
+
+/** `maintenanceBinding` presence: required exactly under MES_MAINTENANCE, forbidden under NORMAL. */
+const TASK_RESULT_MAINTENANCE_BINDING_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.executionMode === 'MES_MAINTENANCE' ? 'required' : 'forbidden';
+
+/** Declared field names, in declaration order (the closed field set). */
+function declaredNames(fields: readonly EnvelopeFieldDeclaration[]): readonly string[] {
+  return fields.map((field) => field.name);
+}
+
+/**
+ * Canonical closed Worker Task Result field DECLARATION (worker-template Result
+ * envelope schema): field name + requiredness + enum value set in ONE
+ * declarative source. This validator consumes the SAME declaration as its
+ * closed field set / mode closure, and the envelope registry links this exact
+ * object (S15-J-T01 / PO-S15-J-01 / S57-A-T01) — no second hand-maintained
+ * field list.
+ */
+export const WORKER_RESULT_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'executionMode', presence: 'required', kind: { kind: 'enum', values: TASK_RESULT_MODES } },
+  { name: 'stageId', presence: 'required', kind: { kind: 'string' } },
+  { name: 'sliceId', presence: 'required', kind: { kind: 'string' } },
+  { name: 'taskId', presence: 'optional', kind: { kind: 'string' } },
+  { name: 'outcome', presence: 'required', kind: { kind: 'enum', values: TASK_RESULT_OUTCOMES } },
+  { name: 'resultRef', presence: TASK_RESULT_RESULT_REF_PRESENCE, kind: { kind: 'string' } },
+  { name: 'changedFiles', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'verificationRuns', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'summary', presence: 'required', kind: { kind: 'string' } },
+  { name: 'planRef', presence: 'required', kind: { kind: 'string' } },
+  { name: 'authorityRefs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'gitBasis', presence: 'required', kind: { kind: 'object', fields: TASK_RESULT_GIT_BASIS_DECLARATION } },
+  { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
+  { name: 'resultId', presence: 'required', kind: { kind: 'opaque' } },
+  {
+    name: 'maintenanceBinding',
+    presence: TASK_RESULT_MAINTENANCE_BINDING_PRESENCE,
+    kind: { kind: 'object', fields: TASK_RESULT_MAINTENANCE_BINDING_DECLARATION },
+  },
+];
+
+/** Canonical closed Worker Task Result field-name set (derived from the declaration). */
+export const WORKER_RESULT_FIELDS: readonly string[] = declaredNames(WORKER_RESULT_DECLARATIONS);
+
+/** Worker Task Result fields whose presence is `required` (derived). */
+export const WORKER_RESULT_REQUIRED_FIELDS: readonly string[] = WORKER_RESULT_DECLARATIONS
+  .filter((field) => field.presence === 'required')
+  .map((field) => field.name);
 
 /** Closed sub-shapes: a per-task result, or a taskless slice-ready/repair result. */
 export type TaskResultSubShape = 'task' | 'taskless';
@@ -133,7 +189,7 @@ export interface TaskResultFieldError {
   readonly message: string;
 }
 
-/** Fail-closed typed error (.agents/contracts/framework/runtime.md#/entities/fail-closed-mechanical-rules: RESULT_INVALID / RESULT_BINDING_MISMATCH). */
+/** Fail-closed typed error (.agents/contracts/brain/automation/runtime.md#/entities/fail-closed-mechanical-rules: RESULT_INVALID / RESULT_BINDING_MISMATCH). */
 export class TaskResultValidationError extends Error {
   public readonly outcome: TaskResultValidationCode;
   public readonly fieldErrors: readonly TaskResultFieldError[];
@@ -433,7 +489,7 @@ export function validateWorkerTaskResult(
 
   // 4) Opaque lane / replay keys: non-empty, no control characters. The token
   //    is never derived from Link message id / Agent Name / pane / session —
-  //    it is opaque input only (.agents/contracts/framework/execution.md#/entities/task-acceptance-barrier).
+  //    it is opaque input only (.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier).
   const expectOpaque = (
     value: unknown,
     path: string,
@@ -505,7 +561,7 @@ export function validateWorkerTaskResult(
   //    enters the submitted digest, so a foreign/divergent ref cannot smuggle
   //    a different payload under the same replay identity (the fail-closed
   //    same-id-different-payload rule keeps holding).
-  if (executionMode === 'MES_MAINTENANCE' && record.resultRef !== undefined) {
+  if (TASK_RESULT_RESULT_REF_PRESENCE(record) === 'forbidden' && record.resultRef !== undefined) {
     pushError(
       errors,
       'result.resultRef',
@@ -516,13 +572,14 @@ export function validateWorkerTaskResult(
   //     under MES_MAINTENANCE, forbidden under NORMAL
   //     (no second schema, no smuggling).
   let maintenanceBinding: TaskResultMaintenanceBinding | undefined;
-  if (executionMode === 'MES_MAINTENANCE' && record.maintenanceBinding === undefined) {
+  const maintenancePresence = TASK_RESULT_MAINTENANCE_BINDING_PRESENCE(record);
+  if (maintenancePresence === 'required' && record.maintenanceBinding === undefined) {
     pushError(
       errors,
       'result.maintenanceBinding',
       'MES_MAINTENANCE Task Result requires a maintenanceBinding (frozen/forensic/audit exact tuple)',
     );
-  } else if (executionMode !== 'MES_MAINTENANCE' && record.maintenanceBinding !== undefined) {
+  } else if (maintenancePresence === 'forbidden' && record.maintenanceBinding !== undefined) {
     pushError(
       errors,
       'result.maintenanceBinding',
@@ -613,7 +670,7 @@ export function validateWorkerTaskResult(
       'gitBasis must be an object {head, branch, worktree}',
     );
   } else {
-    const GIT_BASIS_FIELDS = new Set(['head', 'branch', 'worktree']);
+    const GIT_BASIS_FIELDS = new Set(TASK_RESULT_GIT_BASIS_DECLARATION.map((field) => field.name));
     for (const key of Object.keys(basis)) {
       if (!GIT_BASIS_FIELDS.has(key)) {
         pushError(

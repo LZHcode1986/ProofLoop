@@ -1,23 +1,28 @@
 /**
  * @proofloop/runtime — mechanical catalog family: Execute Stage Review
- * (R5-A / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity /
- * §5.1, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary,
+ * (R5-A / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity /
+ * §5.1, .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary,
  * review-result-contract).
  *
  * ONE high-level semantic event `execute.stage_review` (E2E-33 case 3)
  * materializes the durable Stage Review outcome on the semantic-event seam:
  *
- *   - PASS: durable Review-owned `result` (stage-only scope) + the accepted
- *     `stage` fact atomically — the accepted stage's `result_ref`
- *     exact-resolves to that Review result and its `verification_result_ref`
- *     exact-resolves to the current accepted generation's durable PLAN_READY
- *     PVR (store-boundary closure, verifyAcceptedStageReviewResultSupport);
- *   - FINDINGS / BLOCKED: durable Review-owned `result` + the required
- *     `finding` fact(s), whose `finding_evidence_refs` carry the reviewer's
- *     submitted ORDERED evidence refs (event `basis_refs`) verbatim, so the
- *     owner re-reads the SAME refs from the durable Finding (review-result-
- *     contract) — Brain arbitration is a SEPARATE later event (R3-C),
- *     never materialized here.
+ *   - the shared handler DERIVES the durable Review outcome for BOTH consumers
+ *     (the Git Evidence publisher needs the durable Review `result`): PASS
+ *     derives a Review-owned `result` + accepted `stage` support fact;
+ *     FINDINGS / BLOCKED derives the `result` + the required `finding`
+ *     fact(s) whose `finding_evidence_refs` carry the reviewer's submitted
+ *     ORDERED evidence refs (event `basis_refs`) verbatim;
+ *   - the MES EXIT (`resolveStageReviewMesExit` below) decides what may be
+ *     persisted, by outcome + output facts: PASS (or an undeterminable
+ *     outcome) writes NOTHING to MES — the Review `result` and the accepted
+ *     `stage` support persist ONLY as Git Evidence (accepted-stage support /
+ *     Stage acceptance is carried by the Review Evidence unit, MES never
+ *     writes a Stage fact); FINDINGS / BLOCKED persist ONLY the operational
+ *     `finding`, and only with an explicit `evidence_binding` naming the
+ *     exact published Review unit of the SAME Review identity (result +
+ *     finding pairing). Brain arbitration stays a SEPARATE later event
+ *     (R3-C), never materialized here.
  *
  * Caller-owned (semantic sources that cannot be derived from current durable
  * state): the reviewer verdict + stage identity (`verdict`, `stage_id`), the
@@ -39,11 +44,13 @@ import {
   resolveCurrentAcceptedGeneration,
 } from './binding';
 import {
+  openCycleDurabilityOfContext,
   resolveCurrentOpenCycle,
 } from './cycle';
 import { materializeFail } from './materialization-error';
 import type {
   MesSemanticEvent,
+  MesSemanticEventMaterializationContext,
   MesSemanticEventCatalogEntry,
   MesSemanticEventHandler,
   MesSemanticEventMaterialization,
@@ -103,6 +110,47 @@ function reviewPayloadDigest(payload: Record<string, unknown>): string {
   return createHash('sha256').update(canonicalStringify(payload), 'utf8').digest('hex');
 }
 
+/**
+ * The ONE Stage-Review PASS no-write diagnostic (S91-A-T02 / PO-S91-A-04).
+ * Shared by the write-path pre-judgement and the MES-exit post rejection, so the
+ * two can never grow a second wording for the same refusal.
+ */
+export function stageReviewPassNoWriteMessage(eventKind: string, verdict: string | undefined): string {
+  return `semantic event ${eventKind} outcome ${typeof verdict === 'string' ? JSON.stringify(verdict) : 'PASS'} never writes MES: the Review result / accepted stage persist only as Git Evidence (owner evidence_binding ③) — no-write`;
+}
+
+/**
+ * The named Stage-Review PASS pre-judgement (S91-A-T02 / PO-S91-A-04).
+ *
+ * Runs once on the MES write path, AFTER the event is legal and its open
+ * delivery cycle is resolved and BEFORE any accepted-generation lookup: an
+ * all-PASS Review is a typed no-write there, for bound and unbound requests
+ * alike (a PASS has no authorized MES write, so its outcome must not depend on
+ * whether a generation happens to resolve). A non-PASS verdict returns without
+ * a decision — it still needs the current generation and the exact published
+ * Review unit before its operational Finding may persist.
+ *
+ * The MES exit keeps its post rejection as defense in depth; both emit the
+ * SAME diagnostic through `stageReviewPassNoWriteMessage`.
+ */
+export function assertStageReviewPassNotWritten(eventKind: string, verdict: unknown): void {
+  if (verdict !== 'PASS') return;
+  // The no-Finding rendering: the MES exit's own PASS case derives no finding
+  // verdict, so passing `undefined` here makes both call sites emit
+  // BYTE-IDENTICAL text for the same refusal.
+  materializeFail('binding-mismatch', stageReviewPassNoWriteMessage(eventKind, undefined), eventKind);
+}
+
+/**
+ * Is THIS handler invocation the MES write pass? The MES materializer marks its
+ * own invocation; the Git Evidence publisher invokes the SAME handler for unit
+ * derivation without the marker. Only the write path owns a MES outcome, so only
+ * it may apply the PASS pre-judgement.
+ */
+function isMesWritePath(context: MesSemanticEventMaterializationContext): boolean {
+  return (context as { readonly mesWritePath?: unknown }).mesWritePath === true;
+}
+
 /** Deterministic Review-owned payload of the review result fact. */
 function reviewResultEnvelope(
   eventKind: string,
@@ -145,7 +193,13 @@ function reviewResultEnvelope(
     materializeFail('invalid-field', `semantic event ${eventKind} PASS verdict must not carry a claimed_route_code — no-write`, eventKind);
   }
 
-  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, REVIEW_TEXTS);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, openCycleDurabilityOfContext(context), REVIEW_TEXTS);
+  // (S91-A-T02 / PO-S91-A-04) the ONE named PASS pre-judgement: on the MES
+  // write path only, after the open cycle resolves and before any
+  // accepted-generation lookup. The Git Evidence publisher invokes this same
+  // handler for unit derivation WITHOUT the write-path marker, so a PASS
+  // refusal (a MES-only outcome) never propagates onto that path.
+  if (isMesWritePath(context)) assertStageReviewPassNotWritten(eventKind, verdict);
   const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle, REVIEW_TEXTS);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
@@ -300,7 +354,7 @@ export const stageReviewHandler: MesSemanticEventHandler = (event, context) => {
 
 // ---------------------------------------------------------------------------
 // S33-B-T01 — the MES EXIT discrimination of the Stage-Review family
-// (.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner
+// (.agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner
 // evidence_binding ③ / ④; STATIC-48 / STATIC-29 / E2E-20).
 //
 // The ONE family handler above stays the shared producer for BOTH consumers
@@ -330,7 +384,12 @@ export const stageReviewHandler: MesSemanticEventHandler = (event, context) => {
 // ---------------------------------------------------------------------------
 
 const REVIEW_RESULT_FACT_PREFIX = 'mes:fact:result:';
-const REVIEW_FINDING_FACT_PREFIX = 'mes:fact:finding:';
+/**
+ * The canonical Review-side fact-id prefix. Exported (S98-C-T01 /
+ * PO-S98-C-03) so the Finding-disposition family can recognise a Review
+ * finding IDENTITY without a second copy of the prefix literal.
+ */
+export const REVIEW_FINDING_FACT_PREFIX = 'mes:fact:finding:';
 
 /** The Review identity embedded in one Review-side fact id (`<stageId>:<identity>`). */
 function reviewIdentityOf(factId: string, prefix: string): string | undefined {
@@ -375,7 +434,7 @@ export function resolveStageReviewMesExit(
   if (!nonPass) {
     materializeFail(
       'binding-mismatch',
-      `semantic event ${eventKind} outcome ${typeof verdict === 'string' ? JSON.stringify(verdict) : 'PASS'} never writes MES: the Review result / accepted stage persist only as Git Evidence (owner evidence_binding ③) — no-write`,
+      stageReviewPassNoWriteMessage(eventKind, typeof verdict === 'string' ? verdict : undefined),
       eventKind,
     );
   }

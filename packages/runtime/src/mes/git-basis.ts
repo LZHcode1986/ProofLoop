@@ -11,6 +11,7 @@
  * every existing consumer of `projectReadyClosedGitBasisError` keeps working.
  */
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
+import type { MesFactKind, MesGitBasis, MesPlanningGitBasis } from './types';
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -58,4 +59,93 @@ export function closedGitBasisShapeError(basis: unknown, label: string): string 
 
 export function projectReadyClosedGitBasisError(basis: unknown): string | undefined {
   return closedGitBasisShapeError(basis, 'project_ready');
+}
+
+// ---------------------------------------------------------------------------
+// (S79-A-T01 / PO-S79-A-01) Planning durable Git basis = head-only.
+// ---------------------------------------------------------------------------
+
+/**
+ * The fact kinds whose durable Git basis is the head-only Planning shape
+ * (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-
+ * succession). ONE declaration consumed by both validation entrances
+ * (`mes/binding.ts` fact binding + `mes/validate.ts` envelope) — never a
+ * second, per-entrance shape.
+ */
+export const PLANNING_GIT_BASIS_FACT_KINDS: readonly MesFactKind[] = [
+  'planning_verification_result',
+  'plan_acceptance',
+];
+
+/**
+ * Closed NORMAL Planning Git basis shape: HEAD-ONLY. `head` is required (the
+ * verified candidate commit/ref). A retained legacy complete triple
+ * (`head`, `branch`, `worktree`) stays readable — persisted history is never
+ * rewritten — under the ORIGINAL closed-basis rules. Any other key set (a lone
+ * branch/worktree, a partial triple, an unknown nested field) fails closed, so
+ * the retired branch/worktree placeholders can never be smuggled back in.
+ *
+ * Leaf predicate: it carries no fact-kind decision; the validators choose it
+ * via `PLANNING_GIT_BASIS_FACT_KINDS`.
+ */
+export function planningGitBasisShapeError(basis: unknown, label: string): string | undefined {
+  if (!isObject(basis)) {
+    return `${label} requires a git_basis object with a head`;
+  }
+  for (const key of Object.keys(basis)) {
+    if (key !== 'head' && key !== 'branch' && key !== 'worktree') {
+      return `${label} git_basis has unknown field ${JSON.stringify(key)} (the durable Planning shape is head-only)`;
+    }
+  }
+  // (CV-R3 / S79-A-CV-R3:LEGACY_VALID_UNICODE_GIT_REF_REJECTED) SHAPE FIRST,
+  // character rules SECOND: the head-only character restriction belongs to the
+  // NEW shape and must never be applied to the retained legacy triple. Git
+  // itself accepts `refs/heads/cv<U+2028>legacy` / `<U+2029>` (check-ref-format,
+  // update-ref, rev-parse --verify all succeed) and the pre-narrowing rules
+  // required only NON-EMPTY head / branch strings, so those are legal history.
+  const hasBranch = basis.branch !== undefined;
+  const hasWorktree = basis.worktree !== undefined;
+  if (hasBranch && hasWorktree) {
+    // Retained legacy complete triple: EXACTLY the pre-narrowing rules, never a
+    // narrower read of the retained history and no added character filtering.
+    if (typeof basis.head !== 'string' || basis.head.length === 0) {
+      return `${label} git_basis.head must be a non-empty string`;
+    }
+    if (typeof basis.branch !== 'string' || basis.branch.length === 0) {
+      return `${label} git_basis.branch must be a non-empty string`;
+    }
+    if (typeof basis.worktree !== 'string' || !isCanonicalWorktreeIdentity(basis.worktree)) {
+      return `${label} git_basis.worktree must be a canonical root-relative worktree path`;
+    }
+    return undefined;
+  }
+  if (hasBranch || hasWorktree) {
+    return `${label} git_basis must be head-only (branch/worktree are not part of the durable Planning shape) — a partial legacy triple is not readable`;
+  }
+  // NEW head-only shape: its own (stricter) rules, including the control-character
+  // restriction this shape introduced.
+  if (
+    typeof basis.head !== 'string' ||
+    basis.head.length === 0 ||
+    /[\u0000-\u001f\u007f\u2028\u2029]/.test(basis.head)
+  ) {
+    return `${label} git_basis.head must be a non-empty string without control characters`;
+  }
+  return undefined;
+}
+
+/**
+ * The ONE construction point of a durable NORMAL Planning Git basis VALUE:
+ * `{ head }` only. Every Planning producer (MES handler + both family
+ * rebuilds) goes through this function, so the retired `branch` / `worktree`
+ * placeholders can never be reintroduced at a construction site.
+ *
+ * The shared `MesFactEnvelope.git_basis` view stays `MesGitBasis` so every
+ * non-Planning consumer is unchanged; the runtime shape written here is the
+ * head-only `MesPlanningGitBasis` and `planningGitBasisShapeError` enforces it
+ * on every validation entrance.
+ */
+export function planningDurableGitBasis(head: string): MesGitBasis {
+  const basis: MesPlanningGitBasis = { head };
+  return basis as unknown as MesGitBasis;
 }

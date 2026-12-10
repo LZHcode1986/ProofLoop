@@ -34,7 +34,7 @@
  * structurally impossible (HP-021 forbidden shortcut). See
  * tech-spec/architecture.md §7 Hard Parts and Risk Register
  * (HP-002 Replan impact / three-layer binding) and
- * `.agents/contracts/framework/planning.md#/entities/thin-plan-machine-contract` / `.agents/contracts/framework/execution.md#/entities/jit-work-packet` plus `.agents/contracts/framework/execution.md#/entities/stage-readiness`.
+ * `.agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract` / `.agents/contracts/brain/automation/execution.md#/entities/jit-work-packet` plus `.agents/contracts/brain/automation/execution.md#/entities/stage-readiness`.
  *
  * Inputs are pure operational facts: an accepted Thin Plan snapshot (stage_id,
  * plan_ref, plan_digest, stage_contract_digest + stage_contract_semantics,
@@ -140,14 +140,19 @@ export interface ReplanStageContractInput {
   /** Identity/provenance of the Map entry source. Canonical + validity-checked
    *  at projection; a delta here is identity-only, not a semantic trigger. */
   readonly project_stage_map_ref: string;
-  /** SHA-256 of the Map entry goal text (stage-global requirement). */
+  /** SHA-256 of the Map entry `outcome` cell (stage-global requirement). */
   readonly goal_digest: string;
   /** SHA-256 of the Map entry entry_criteria text. */
   readonly entry_criteria_digest: string;
+  /** SHA-256 of the Map entry `boundary rationale` text. */
+  readonly boundary_rationale_digest: string;
+  /** SHA-256 of the Map entry `seam downstream` text. */
+  readonly seam_downstream_digest: string;
   /** Map entry stage-level depends_on cell text. */
   readonly stage_depends_on: string;
-  /** Canonical Authority refs carried by the Map entry. Attribute via the
-   *  normal ref-owner rule (unowned → unattributable global → stage-wide). */
+  /** Canonical Authority refs carried by the Map entry (`exit outcome` cell).
+   *  Attribute via the normal ref-owner rule (unowned → unattributable global
+   *  → stage-wide). */
   readonly map_authority_refs: readonly string[];
   /** Stage-global execution constraints applied to every Slice. */
   readonly shared_forbidden_paths: readonly string[];
@@ -203,7 +208,7 @@ export interface ReplanExecutionBindingInput {
 
 /**
  * Reliable accepted-outcome evidence for one completed predecessor Task
- * (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse impact basis / FR-013 / E2E-35 / E2E-38). The caller
+ * (.agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse impact basis / FR-013 / E2E-35 / E2E-38). The caller
  * supplies the re-readable acceptance conclusion (accepted durable Result ref +
  * payload digest), the ORIGINAL producer provenance (accepted Plan ref + Work
  * identity + Git basis) and the original evidence refs. The classifier never
@@ -391,6 +396,8 @@ const STAGE_CONTRACT_KEYS = [
   'project_stage_map_ref',
   'goal_digest',
   'entry_criteria_digest',
+  'boundary_rationale_digest',
+  'seam_downstream_digest',
   'stage_depends_on',
   'map_authority_refs',
   'shared_forbidden_paths',
@@ -496,6 +503,8 @@ function assertStageContractSemantics(value: unknown, name: string): void {
   }
   assertHexDigest(sc.goal_digest, `${name}.goal_digest`, SHA256_HEX_RE);
   assertHexDigest(sc.entry_criteria_digest, `${name}.entry_criteria_digest`, SHA256_HEX_RE);
+  assertHexDigest(sc.boundary_rationale_digest, `${name}.boundary_rationale_digest`, SHA256_HEX_RE);
+  assertHexDigest(sc.seam_downstream_digest, `${name}.seam_downstream_digest`, SHA256_HEX_RE);
   if (typeof sc.stage_depends_on !== 'string' || sc.stage_depends_on.length === 0) {
     throw new ReplanImpactError(`${name}.stage_depends_on must be a non-empty string`);
   }
@@ -1199,17 +1208,37 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
   // Stage by default. Completed Tasks outside the affected region with an
   // unchanged contract digest carry forward (acceptance example:
   // A/B=CURRENT, C=REPLAN, D=INVALIDATED).
-  const sliceWideOver = (targetSliceIds: ReadonlySet<string>): ReplanImpactDisposition => {
+  const sliceWideOver = (
+    targetSliceIds: ReadonlySet<string>,
+    changedRoots: readonly string[] = [],
+  ): ReplanImpactDisposition => {
     const downstream = computeDownstreamSlices([...targetSliceIds], prev, cand);
     const affected = new Set<string>([...targetSliceIds, ...downstream]);
-    const invalidated = taskIdsOfSlices(affected, prev, cand);
+    const invalidated = new Set<string>(taskIdsOfSlices(affected, prev, cand));
+    // (S103-A-T01 / E2E-38 / E2E-39 Case B/C) A Task-contract change OUTSIDE
+    // the attributable structural / boundary region is still a real Task-level
+    // impact root. Resolve its conclusion with the SAME task-level closure rule
+    // the task-local exit uses (changed Task + same-slice successors + task
+    // dependents + downstream Slices): a changed Task is never left in
+    // `changed_task_ids`-only limbo while its old accepted outcome is still
+    // owned by the current Plan — every completed Task gets exactly ONE carry
+    // or invalidate conclusion. Unaffected siblings keep their original
+    // accepted outcome. An unprovable closure fails closed exactly like the
+    // task-local exit (never guessed, never silently carried).
+    if (changedRoots.length > 0) {
+      const closure = computeDownstreamClosure(changedRoots, prev, cand);
+      if (closure === null) {
+        return buildDisposition(input, 'unresolved', [], [], [], 'CLOSURE_UNPROVABLE');
+      }
+      for (const taskId of closure) invalidated.add(taskId);
+    }
     const carry = computeCarryForwardOutsideInvalidated(
       reliableCompletion,
-      new Set(invalidated),
+      invalidated,
       prevTaskDigests,
       candTaskDigests,
     );
-    return buildDisposition(input, 'slice-wide', changedTaskIds, carry, invalidated);
+    return buildDisposition(input, 'slice-wide', changedTaskIds, carry, [...invalidated].sort());
   };
 
   // The Stage Contract fingerprint (adapter: stage-global fields ONLY) is a
@@ -1301,6 +1330,8 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
     const stageGlobalSemanticDelta =
       prevStage.goal_digest !== candStage.goal_digest ||
       prevStage.entry_criteria_digest !== candStage.entry_criteria_digest ||
+      prevStage.boundary_rationale_digest !== candStage.boundary_rationale_digest ||
+      prevStage.seam_downstream_digest !== candStage.seam_downstream_digest ||
       prevStage.stage_depends_on !== candStage.stage_depends_on ||
       !sameSet(prevStage.shared_forbidden_paths, candStage.shared_forbidden_paths) ||
       !sameSet(prevStage.default_required_skills, candStage.default_required_skills);
@@ -1407,7 +1438,7 @@ export function classifyReplanImpact(input: ClassifyReplanImpactInput): ReplanIm
       const declaredSlices = new Set<string>([...prevSliceIds, ...candSliceIds]);
       if ([...declaredSlices].every((sliceId) => affected.has(sliceId))) return stageWide();
     }
-    return sliceWideOver(boundaryTargets);
+    return sliceWideOver(boundaryTargets, changedTaskIds);
   }
 
   if (changedTaskIds.length === 0) {

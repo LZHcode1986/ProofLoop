@@ -1,6 +1,6 @@
 ---
 name: prototype
-description: Prototype Role Skill — validates one bounded Hard Part question in an isolated worktree; continuation via Herdr Link, returns `TECHNICAL_RESULT_READY` or `RESEARCH_REQUIRED` triggering a one-shot Researcher.
+description: Prototype Role Skill — validates one bounded Hard Part question in an isolated worktree; continuation via Herdr Link, returns `TECHNICAL_RESULT_READY` or `RESEARCH_REQUIRED` triggering an independent Researcher task.
 disable-model-invocation: true
 ---
 
@@ -13,15 +13,15 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 ## Goal
 
 在 packet 指定的 worktree 中用一个最小实验回答一个 bounded Hard Part 可行性问题，返回 `VALIDATED` 或
-`ASSUMPTION_REJECTED`；缺少外部事实时返回 `RESEARCH_REQUIRED` 触发 one-shot Researcher，再按原 binding 继续。
+`ASSUMPTION_REJECTED`；缺少外部事实时返回 `RESEARCH_REQUIRED` 触发一个独立的 Researcher 研究任务，再按原 binding 继续。
 实验代码不进入生产分支。
 
 ## Entry conditions
 
-- Brain 派发一个 bounded prototype request，packet 字段、类型与必填以 `.agents/contracts/brain/prototype.md` §Required fields 为唯一来源；
-- `.agents/contracts/brain/prototype.md` 是字段与结果的唯一 Contract；
-  `.agents/contracts/brain/technical-unknown.md` 定义 Brain 的跨阶段路由与结果吸收边界；Prototype 不直接写 Architecture Authority；
-- lifecycle 为 continuation：见 `.agents/contracts/brain/agent-lifecycle.md` §5（含 §5.3 研究分支）；本 Skill
+- Brain 派发一个 bounded prototype request，packet 字段、类型与必填以 `.agents/contracts/brain/shared/prototype.md` §Required fields 为唯一来源；
+- `.agents/contracts/brain/shared/prototype.md` 是字段与结果的唯一 Contract；
+  `.agents/contracts/brain/automation/technical-unknown.md` 定义 Brain 的跨阶段路由与结果吸收边界；Prototype 不直接写 Architecture Authority；
+- lifecycle 为 continuation：见 `.agents/contracts/brain/automation/agent-lifecycle.md` §5（含 §5.3 研究分支）；本 Skill
   只引用、不定义 lifecycle；
 - 缺 binding 字段或 Hard Part question 时返回 typed blocker，不从对话记忆或旧实验推断替代值。
 
@@ -30,21 +30,27 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 1. 读取 Hard Part question、成功/失败标准、环境约束和 packet 指定的 worktree/branch 绑定。
 2. 查阅本地代码、版本和依赖；缺少外部事实时返回 `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED`。
 3. 构造最小实验或 fixture，执行实际命令并记录 expected/actual result、约束和 remaining unknowns。
-4. 返回契约规定的结构化 Result（schema 见 `.agents/contracts/brain/prototype.md` §Expected results）；无法得出结论或需要研究/遇到运行环境失败时返回对应的 typed blocker（触发时机见下节）。
+4. 返回契约规定的结构化 Result（schema 见 `.agents/contracts/brain/shared/prototype.md` §Expected results）；无法得出结论或需要研究/遇到运行环境失败时返回对应的 typed blocker（触发时机见下节）。
 
 ## Mode / branch
 
 字段与枚举读 Contract，不在此复制第二份 schema：
 
-- 正常完成：`TECHNICAL_RESULT_READY`（producer=`Prototype`）+ `status` 闭集；`ASSUMPTION_REJECTED` 是实验结果，Brain 按 `technical-unknown.md` 路由并由当前 owner 吸收。完整字段/闭集见 `.agents/contracts/brain/prototype.md` §Normal completion。
+- 正常完成：`TECHNICAL_RESULT_READY`（producer=`Prototype`）+ `status` 闭集；`ASSUMPTION_REJECTED` 是实验结果，Brain 按 `technical-unknown.md` 路由并由当前 owner 吸收。完整字段/闭集见 `.agents/contracts/brain/shared/prototype.md` §Normal completion。
 - `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED`：见下节。
-- `TECHNICAL_UNKNOWN / PROTOTYPE_INCONCLUSIVE`、`RUNTIME_BLOCKER`：typed blocker，字段/闭集见 `.agents/contracts/brain/prototype.md` §Expected results。
+- `TECHNICAL_UNKNOWN / PROTOTYPE_INCONCLUSIVE`、`RUNTIME_BLOCKER`：typed blocker，字段/闭集见 `.agents/contracts/brain/shared/prototype.md` §Expected results。
 
 ## RESEARCH_REQUIRED 与原绑定 continuation
 
-- Prototype 返回 `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED` 时，Brain 以独立 one-shot lifecycle 调度 `researcher`（见 lifecycle §5.3）。Result 字段、`suggested_owner`/`resume_target` 规则见 `.agents/contracts/brain/prototype.md` §Research required。
-- Researcher 返回并被验证后，只有原 prototype binding（Prototype ID、Hard Part、worktree、Base Ref、Validation Question、Plan/Authority、snapshot）仍 current 时，原 Prototype 才可 continuation；否则 fresh/recovery。currentness 规则见 `.agents/contracts/brain/prototype.md` §Research continuation 与 lifecycle §5.3。
+- Prototype 返回 `TECHNICAL_UNKNOWN / RESEARCH_REQUIRED` 时，Brain 调度独立的 `researcher` 研究任务（其自身是 continuation，见 lifecycle §5.3）。Result 字段、`suggested_owner`/`resume_target` 规则见 `.agents/contracts/brain/shared/prototype.md` §Research required。
+- Researcher 返回并被验证后，只有原 prototype binding（Prototype ID、Hard Part、worktree、Base Ref、Validation Question、Plan/Authority、snapshot）仍 current 时，原 Prototype 才可 continuation；否则 fresh/recovery。currentness 规则见 `.agents/contracts/brain/automation/prototype.md` §Research continuation 与 lifecycle §5.3。
 - Researcher 不变成长驻协作者，也不通过第二通道返回；Prototype 不在等待研究期间自行推进或臆造结论。
+
+## Non-compliant dispatch handback (receive side)
+
+收到不合规派发时——形态对不上（缺必填字段、出现 owner 声明之外的字段、缺 `cwd`、首行 Role Skill 指针不匹配），或整个信封解析不到——**不静默继续、不死路报错、不猜测补全**，回传派发者三件事：**哪里不合规**（具名缺失字段；闭集外字段连同该层合法闭集）、**该读哪一节**（.agents/contracts/brain/shared/prototype.md §Required fields（`prototype_dispatch`），以及框架级通则 `tech-spec/contracts.md#3.0`「不合规派发的可恢复回传」）、**需要补什么**（按该节修正后的最小重发清单）。
+
+已登记 packet kind 的形态拒绝由该 kind 的同源 family 接收入口给出 typed `RESULT_INVALID` 与具名字段诊断；本 Role 的未登记分支（若有）由本 Skill 文本持有同一义务。本节只补「接不到怎么办」的接收侧处理，不新增第二套消息框架，不放宽本 Skill 的发送/派发边界，也不以文本存在冒充真实接收证据。
 
 ## Mutation boundary
 
@@ -71,13 +77,13 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 - 实验与问题一一对应，实际结果可复核，结论明确为 `VALIDATED` 或 `ASSUMPTION_REJECTED`；或已返回明确的 typed
   blocker。
 - `INCONCLUSIVE`、需要研究或运行环境失败时不改 Authority，返回对应 typed blocker。
-- 完整 Result 已通过 schema/binding 校验并被正确 Runtime/Brain consumer 接纳。以下均不能单独算完成：Agent
+- 完整 Result 已通过 schema/binding 校验并**发送给派发者**；是否被接纳由 Runtime/Brain consumer 判定，不是本 Skill 的完成条件。以下均不能单独算完成：Agent
   `idle`/`done`、Link `status: sent`、模型摘要或实验命令跑通但无 Result。
 
 ## Result discipline
 
 - Result 字段、枚举和 route code 只读 Prototype Contract，不发明第二份 schema。
-- 机械接口：Prototype Dispatch/Result（normal completion 与三类 route）的发送前构造/校验与接收端校验经 `packages/runtime/src/envelope/research-prototype-message.ts` 同源入口（同一 schema 驱动 construct/validate；字段闭集、status 枚举与路由对见 `.agents/contracts/brain/prototype.md`，本 Skill 不复制）。
+- 机械接口：Prototype Dispatch/Result（normal completion 与三类 route）的发送前构造/校验与接收端校验经 `packages/runtime/src/envelope/research-prototype-message.ts` 同源入口（同一 schema 驱动 construct/validate；字段闭集、status 枚举与路由对见 `.agents/contracts/brain/shared/prototype.md`，本 Skill 不复制）。
 - `actionToken` 与当前 dispatch 一致；不自行发明、复用旧 token 或用 message id 代替。
 - 跨 Agent 只经 Herdr Link 回复原 dispatch；Link envelope 保持 `herdr-link/1` opaque，Agent Name、pane/session
   与 Link message id 只用于临时路由，不写入 Runtime-owned authority。

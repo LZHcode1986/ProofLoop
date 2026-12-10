@@ -8,7 +8,7 @@
  * 以及 Brain mode 下向 system prompt 追加一段短固定 Brain pointer。
  * 它不读取、不注入任何 Brain workflow 正文；route / dispatch / recovery /
  * arbitration 语义由 canonical Brain Workflow Contract
- * （.agents/contracts/brain/workflow.md）定义，不在本 extension 中复制。
+ * （.agents/contracts/brain/hitl/workflow.md 与 .agents/contracts/brain/automation/workflow.md）定义，不在本 extension 中复制。
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -16,7 +16,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 const MODE_ENTRY_TYPE = "proofloop:brain_mode";
 
 // Canonical Brain 事实来源路径（仅作 prompt pointer 引用，不读取文件内容）。
-const BRAIN_WORKFLOW_CONTRACT = ".agents/contracts/brain/workflow.md";
+const BRAIN_WORKFLOW_CONTRACT = ".agents/contracts/brain/hitl/workflow.md for HITL events / .agents/contracts/brain/automation/workflow.md for automation events";
 
 interface ModeState {
 	enabled: boolean;
@@ -36,7 +36,12 @@ interface PersistedModeState {
 // M0/M1 历史注入与 `ctx_reduce` / `ctx_search` / `ctx_note` 工具保持可用。
 const BRAIN_MODE_PROMPT = `You are the Proofloop Brain. Follow the canonical Brain workflow at \`${BRAIN_WORKFLOW_CONTRACT}\`.
 
-FRESH-READ guard: before any Brain-owned control decision (route/dispatch/authorization) driven by a new control-relevant observation (MES/status, Role Result/Finding, verdict, transaction/Git result), fresh-read that event's local owner via the workflow's §3.1 pointer table. Never rely on conversation memory or Runtime-suggested next actions; no per-turn full-workflow reread (trigger details: workflow.md §3.1).
+FRESH-READ guard: before each Brain-owned control decision (including stopping):
+1. Run \`proofloop status --json\` to observe the current state.
+2. Identify the current event and fresh-read its \`WHEN → READ\` owner in §3.1 of the workflow side that owns that event (\`.agents/contracts/brain/hitl/workflow.md\` for HITL events, \`.agents/contracts/brain/automation/workflow.md\` for automation events) — use the current pointer, not memory or Runtime-suggested next actions.
+3. Before deciding whether to continue or stop, read §7 of that same workflow side and use its conclusion: the event's §3.1 READ owner never substitutes for §7, and an earlier reading never substitutes for the current one.
+4. Decide and act on the current evidence, the owner contract and that §7 conclusion — continue only while the next action, its owner and basis are re-readable and the current §7 carries no applicable stop condition; when one applies, state the stop reason, the continuable next step and the required input.
+Within an unchanged Flow, reuse the current reading of the §3.1 READ owner — that reuse never covers §7, which is read before the decision it governs.
 
 <!-- magic-context: skip -->`;
 export default function (pi: ExtensionAPI): void {

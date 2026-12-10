@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — mechanical catalog family: HUMAN_REQUIRED resolution
- * (R5-C / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/human-required-condition /
- * §5.1, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
+ * (R5-C / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/brain/automation/runtime.md#/entities/human-required-condition /
+ * §5.1, .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary).
  *
  * Brain-owned Finding-level HUMAN_REQUIRED condition closure. ONE high-level
  * semantic event `human_required.resolve` makes the Runtime:

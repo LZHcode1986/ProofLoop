@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — MES high-level semantic-event seam.
  *
- * Ownership (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / architecture
+ * Ownership (.agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary / architecture
  * #/entities/mes-operational-transaction-boundary; ADR-026 / E2E-33 /
  * STATIC-41): Brain/Host expresses only WHAT semantic outcome it accepted or
  * authorized, plus the evidence/basis that cannot be derived from current
@@ -27,6 +27,17 @@
  */
 import type { MesFactEnvelope, MesFactKind, MesGitBasis } from './types';
 import type { MesEvidenceBinding } from '../evidence/evidence-binding';
+import {
+  MES_EVIDENCE_BINDING_KEYS,
+  MES_EVIDENCE_REF_KEYS,
+  MES_EVIDENCE_SUBJECT_KEYS,
+} from '../evidence/evidence-binding';
+import type {
+  EnvelopeFieldDeclaration,
+  EnvelopePresenceCondition,
+  EnvelopeValueRule,
+} from '../envelope/mechanism';
+import { AUTHORIZED_EXECUTION_BASIS_FIELDS, MES_GIT_BASIS_FIELDS } from './types';
 import {
   LANE_START_ENTRY,
   LANE_START_EVENT_KIND,
@@ -116,7 +127,100 @@ export const MES_SEMANTIC_EVENT_BINDING_KEYS: readonly string[] = [
 ];
 
 /**
- * Brain-confirmed authorized execution basis (.agents/contracts/framework/runtime.md#/entities/git-worktree-mechanical-ownership /
+ * One owner-declared nested member of a payload / binding value: its name plus
+ * the metadata the owner declaration really carries (requiredness, closed enum
+ * values, closed sub-members, snake/camel aliases). The shape query renders
+ * exactly this metadata — it never invents a second presence table
+ * (contracts §1.1 嵌套闭集条款).
+ */
+export interface MesSemanticEventNestedFieldDeclaration {
+  readonly name: string;
+  /**
+   * Declared requiredness of the nested member: a literal verdict, the query's
+   * `conditional` marker (the owner validator decides per request), or the
+   * family's own presence condition function (e.g. the `carrying_*` rule).
+   */
+  readonly presence: 'required' | 'optional' | 'conditional' | EnvelopePresenceCondition;
+  readonly kind: EnvelopeValueRule;
+  /** Snake/camel aliases the family handler accepts for this field (pick order). */
+  readonly aliases?: readonly string[];
+  /** Closed sub-members of this field's value. */
+  readonly members?: readonly MesSemanticEventNestedFieldDeclaration[];
+  /** Whether `members` describes the object value or every list element. */
+  readonly members_form?: 'object' | 'list-element';
+}
+
+/**
+ * A payload-layer declaration link (contracts §1.1 owner table `mes-materialize`
+ * row + 嵌套闭集条款 ①③): the catalog entry names WHICH owner declaration
+ * describes a payload field. Two forms — `nested` (the declaration describes ONE
+ * payload field's closed sub-members, e.g. `integration_result`) and
+ * `attributes` (the declaration declares presence / enum metadata for the
+ * payload fields carrying the same names, e.g. the `carrying_*` condition). No
+ * field list is copied here.
+ */
+export interface MesSemanticEventPayloadFieldDeclaration {
+  /** The payload caller field whose VALUE the `nested` form describes. */
+  readonly field?: string;
+  /** Closed sub-members of that field's value (nested form). */
+  readonly nested?: readonly MesSemanticEventNestedFieldDeclaration[];
+  /** Flat owner declaration matched by payload field name (attributes form). */
+  readonly attributes?: readonly EnvelopeFieldDeclaration[];
+  /** Owner-declared notes rendered verbatim on the payload layer. */
+  readonly layer_notes?: readonly string[];
+}
+
+/** One binding-layer declaration link (same owner row / 嵌套闭集条款 ②). */
+export interface MesSemanticEventBindingNestedFieldDeclaration {
+  readonly field: string;
+  readonly nested: readonly MesSemanticEventNestedFieldDeclaration[];
+}
+
+/**
+ * Name-only nested members: the binding owners declare the closed NAME set and
+ * leave per-request requiredness to their own validators (the query reports
+ * `conditional` with that note instead of a second presence table).
+ */
+function nestedNameFields(names: readonly string[]): MesSemanticEventNestedFieldDeclaration[] {
+  const declarations: MesSemanticEventNestedFieldDeclaration[] = [];
+  for (const name of names) declarations.push({ name, presence: 'conditional', kind: { kind: 'string' } });
+  return declarations;
+}
+
+/**
+ * The binding layer's nested closed sets (contracts §1.1 嵌套闭集条款 ②):
+ * `git_basis` / `authorized_execution_basis` / `evidence_binding` including the
+ * `evidence_refs` element and the `subject` sub-fields. EVERY member name is
+ * derived from the owner declaration the owner table lists (`MES_GIT_BASIS_FIELDS`
+ * / `AUTHORIZED_EXECUTION_BASIS_FIELDS` / `MES_EVIDENCE_*`); this array holds no
+ * second hand-written copy.
+ */
+export const MES_SEMANTIC_EVENT_BINDING_NESTED_FIELDS: readonly MesSemanticEventBindingNestedFieldDeclaration[] = [
+  { field: 'git_basis', nested: nestedNameFields(MES_GIT_BASIS_FIELDS) },
+  { field: 'authorized_execution_basis', nested: nestedNameFields(AUTHORIZED_EXECUTION_BASIS_FIELDS) },
+  {
+    field: 'evidence_binding',
+    nested: [
+      {
+        name: MES_EVIDENCE_BINDING_KEYS[0],
+        presence: 'conditional',
+        kind: { kind: 'string' },
+        members: nestedNameFields(MES_EVIDENCE_REF_KEYS),
+        members_form: 'list-element',
+      },
+      {
+        name: MES_EVIDENCE_BINDING_KEYS[1],
+        presence: 'conditional',
+        kind: { kind: 'string' },
+        members: nestedNameFields(MES_EVIDENCE_SUBJECT_KEYS),
+        members_form: 'object',
+      },
+    ],
+  },
+];
+
+/**
+ * Brain-confirmed authorized execution basis (.agents/contracts/brain/automation/runtime.md#/entities/git-worktree-mechanical-ownership /
  * E2E-19): the accepted Plan text basis A is used ONLY to read and verify the
  * exact accepted Plan blob; the execution basis is the code baseline the Brain
  * explicitly confirms carries the required, already-accepted dependency
@@ -176,7 +280,7 @@ export interface MesSemanticEventBinding {
   readonly authorized_execution_basis?: MesAuthorizedExecutionBasis;
   /**
    * Optional closed explicit evidence binding (owner:
-   * `.agents/contracts/framework/runtime.md#/entities/flow-evidence-owner` —
+   * `.agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner` —
    * subfields: `evidence_refs` + `subject`). ONLY when explicitly provided:
    * handler context and the transaction validation baseline are extended with
    * the trusted relation set derived from the named exact Evidence refs
@@ -234,6 +338,8 @@ export interface MesSemanticEventCatalogEntry {
   readonly replay_identity: readonly string[];
   /** Deterministic field canonicalization rules applied before materialization. */
   readonly canonicalization: readonly string[];
+  /** Owner payload declaration links (nested closed sets / conditional presence metadata). */
+  readonly payload_field_declarations?: readonly MesSemanticEventPayloadFieldDeclaration[];
 }
 
 /** The durable fact delta one handler derives from the event + current state. */
@@ -258,6 +364,15 @@ export interface MesSemanticEventMaterialization {
    * accepted-Plan structure declares no `execution_scope`).
    */
   readonly jitReadSet?: unknown;
+  /**
+   * (S72-A-T01 / PO-S72-A-03, acceptance E2E-85) Optional family-produced
+   * NON-DURABLE ready-selection description: for EVERY candidate Task of the
+   * stable accepted-Plan order, whether it is the selected ready Task and the
+   * CLOSED typed reason (`describeReadySelection`, the SAME owner
+   * `selectNextReadyTask` projects). It carries no route / next action, is never
+   * durable and is absent on the replay path.
+   */
+  readonly describeReadySelection?: unknown;
 }
 
 /** Read-only context handed to a family handler (the single current-state read). */

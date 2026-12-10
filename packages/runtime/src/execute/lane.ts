@@ -20,7 +20,12 @@ import type {
   MesPlanBinding,
   MesTaskStatus,
 } from '../mes/types';
-import { validateMesFactBinding, isCanonicalRootRelativeRef } from '../mes/binding';
+import {
+  validateMesFactBinding,
+  isCanonicalRootRelativeRef,
+  resolvePlanTextBasisHead,
+  resolveAcceptedGenerationCycle,
+} from '../mes/binding';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { validateMesFactEnvelope, isExecuteResult } from '../mes/validate';
 // (S43-A-T01 / PO-S43-A-01..03) The Evidence owner's read-only source
@@ -38,7 +43,16 @@ import {
 } from './effective-outcome';
 import type { AcceptedOutcomeCheckInput, PlanSuccession, TaskEffectiveStatus } from './effective-outcome';
 
-import { hasAcceptedPlanReaderProvenance } from '../mes/accepted-plan-reader';
+import {
+  hasAcceptedPlanReaderProvenance,
+  readAcceptedPlanReaderProvenance,
+  readAcceptedPlanSliceObligationFingerprints,
+} from '../mes/accepted-plan-reader';
+import type {
+  AcceptedPlanObligationFingerprints,
+  AcceptedPlanSliceObligationFingerprint,
+  AcceptedPlanTaskObligationFingerprint,
+} from '../mes/accepted-plan-reader';
 import {
   computeGraphDigest,
   isAcceptedPlanTaskGraph,
@@ -47,13 +61,16 @@ import {
 import {
   isDependencySatisfiedInConsumerBasis,
   isLaneBasisActuallyCheckedOut,
+  observeHistoricalSliceOutputAvailability,
   SuccessorBarrierError,
 } from './successor-barrier';
+import { readGitHead } from '../git-source';
 import {
   classifySliceProofImpact,
   SliceProofBindingError,
   type ClassifySliceProofImpactInput,
 } from './slice-proof-binding';
+import { deriveSliceProofImpact, SliceProofProjectionError } from './slice-proof-projection';
 
 /** Closed lane milestone names. */
 export const LANE_MILESTONES = [
@@ -115,7 +132,7 @@ export interface LaneWorkFactInput {
   readonly authority_refs: readonly string[];
   readonly plan_binding: MesPlanBinding;
   readonly git_basis: MesGitBasis;
-  /** (Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness) Optional Work-attempt successor edge (null = lineage root). */
+  /** (Change C / .agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness) Optional Work-attempt successor edge (null = lineage root). */
   readonly supersedes_work_ref?: string | null;
   /** Dispatch token is accepted as projection input but never emitted in the fact. */
   readonly actionToken?: string;
@@ -130,7 +147,7 @@ export interface LaneWorkFactInputCamel {
   readonly authorityRefs: readonly string[];
   readonly planBinding: MesPlanBinding;
   readonly gitBasis: MesGitBasis;
-  /** (Change C / .agents/contracts/framework/execution.md#/entities/work-attempt-currentness) Optional Work-attempt successor edge (null = lineage root). */
+  /** (Change C / .agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness) Optional Work-attempt successor edge (null = lineage root). */
   readonly supersedesWorkRef?: string | null;
   readonly actionToken?: string;
 }
@@ -185,7 +202,7 @@ export interface ExecutionReadyForReviewInput {
   readonly plannedSlices?: readonly string[];
   readonly durableFacts: readonly unknown[];
   /**
-   * (Framework Maintenance C3, .agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §5.1) The in-process
+   * (Framework Maintenance C3, .agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read / §5.1) The in-process
    * accepted-Plan task-graph capability minted AND sealed by the bounded
    * accepted-Plan reader. It is the ONLY source of the pure/mixed
    * `EXISTING_SEAM` Task classification; a plain JSON / cloned / deserialized
@@ -220,7 +237,7 @@ export interface ExecutionReadyForReviewInput {
     readonly worktree: string;
   };
   /**
-   * (Framework Maintenance C3 / .agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse) RAW replan-impact facts
+   * (Framework Maintenance C3 / .agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse) RAW replan-impact facts
    * consumed when a planned Slice's only durable integration Git fact binds an
    * OLDER accepted Plan generation. It is the ONE impact owner's own input
    * (`ClassifySliceProofImpactInput`): the previous / current accepted-Plan
@@ -648,7 +665,7 @@ export function hasAcceptedDurableResult(proofValue: unknown, expectedTaskId?: s
 }
 
 /**
- * Forward-monotonic Task status progression (.agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse / §4.3 / §5.1):
+ * Forward-monotonic Task status progression (.agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse / §4.3 / §5.1):
  * the enum is retained as a real-event record, NOT an independent permission
  * chain. Completion is authorized by the closed TASK_COMPLETE proof
  * (`hasAcceptedDurableResult`), so any non-complete status may complete directly
@@ -940,7 +957,7 @@ function planBindingKey(ref: string, digest: string): string {
 
 /**
  * Close the optional accepted-Plan task-graph capability accepted by the Stage
- * execution milestone (Framework Maintenance C3 / .agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §5.1).
+ * execution milestone (Framework Maintenance C3 / .agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read / §5.1).
  *
  * The ONLY accepted value is the in-process branded capability minted by the
  * bounded accepted-Plan reader; a plain JSON object, a deserialized shape or ANY
@@ -975,7 +992,7 @@ function closeAcceptedPlanGraph(value: unknown): AcceptedPlanTaskGraph | undefin
   // hash-verified), so a public-builder graph whose `task_obligations` claim a
   // pure/mixed `EXISTING_SEAM` under a matching `graph_digest` (the frozen
   // formula covers only task ids / edges) can never supply the readiness
-  // classification (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §4.3 / §5.1).
+  // classification (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read / §4.3 / §5.1).
   if (!hasAcceptedPlanReaderProvenance(graph)) {
     laneFail(
       'RESULT_BINDING_MISMATCH',
@@ -1064,6 +1081,563 @@ type HistoricalIntegrationOutcome =
   | { readonly kind: 'unprovable'; readonly detail: string };
 
 /**
+ * (S93-H-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg`) One planned
+ * Slice's narrow-carry answer: `carried` when the closed obligation fingerprint
+ * is proven equal across every strictly older fact-bound generation AND the
+ * Slice's historical produced output is proven usable in the current consumer
+ * basis, otherwise `not-applicable` with the exact input that could not be proven.
+ */
+type NarrowCarryOutcome =
+  | { readonly kind: 'carried'; readonly planDigests: readonly string[] }
+  | { readonly kind: 'not-applicable'; readonly detail: string };
+
+/** Canonical JSON equality of ONE closed fingerprint field (order-sensitive). */
+function sameFingerprintValue(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+/** Per-Task closed-field differences (empty ⇒ the Task's obligations are unchanged). */
+function taskObligationFingerprintDiff(
+  factBound: AcceptedPlanTaskObligationFingerprint,
+  current: AcceptedPlanTaskObligationFingerprint,
+): string[] {
+  if (factBound.task_id !== current.task_id) {
+    return [`Task id ${JSON.stringify(factBound.task_id)} ≠ ${JSON.stringify(current.task_id)} (Task added / removed / reordered)`];
+  }
+  const label = `Task ${factBound.task_id}`;
+  const diff: string[] = [];
+  if (factBound.goal !== current.goal) diff.push(`${label} goal text changed`);
+  if (factBound.done !== current.done) diff.push(`${label} done text changed`);
+  if (factBound.stop !== current.stop) diff.push(`${label} stop text changed`);
+  for (const field of ['dependencies', 'blocked_by', 'verification_refs', 'required_skills', 'code_anchors', 'authority_refs'] as const) {
+    if (!sameFingerprintValue(factBound[field], current[field])) diff.push(`${label} ${field} changed`);
+  }
+  if (factBound.obligation_state !== current.obligation_state) {
+    diff.push(`${label} obligation_state ${factBound.obligation_state} ≠ ${current.obligation_state}`);
+  }
+  if (!sameFingerprintValue(factBound.execution_scope, current.execution_scope)) {
+    diff.push(`${label} execution_scope changed`);
+  }
+  return diff;
+}
+
+/** Per-Slice closed-field differences (empty ⇒ the Slice's obligations are unchanged). */
+function sliceObligationFingerprintDiff(
+  factBound: AcceptedPlanSliceObligationFingerprint,
+  current: AcceptedPlanSliceObligationFingerprint,
+): string[] {
+  const diff: string[] = [];
+  if (factBound.goal !== current.goal) diff.push('Slice goal text changed');
+  if (!sameFingerprintValue(factBound.depends_on, current.depends_on)) diff.push('Slice depends_on changed');
+  if (!sameFingerprintValue(factBound.authority_refs, current.authority_refs)) diff.push('Slice authority_refs changed');
+  if (!sameFingerprintValue(factBound.task_ids, current.task_ids)) {
+    diff.push(`Slice Task set / declaration order ${JSON.stringify(factBound.task_ids)} ≠ ${JSON.stringify(current.task_ids)}`);
+  }
+  const shared = Math.min(factBound.tasks.length, current.tasks.length);
+  for (let index = 0; index < shared; index += 1) {
+    diff.push(...taskObligationFingerprintDiff(factBound.tasks[index], current.tasks[index]));
+  }
+  return diff;
+}
+
+/**
+ * The Plan-text Git basis of ONE accepted Plan generation is resolved by the ONE
+ * binding owner (`resolvePlanTextBasisHead`): a generation blob is never read
+ * from a guessed commit, the worktree file or Git recency.
+ */
+
+/**
+ * (S93-H-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 1–2 条)
+ * Resolve, per historical Slice, whether the窄 carry leg is a SUFFICIENT proof
+ * that its durable integration evidence still stands under the CURRENT accepted
+ * generation.
+ *
+ * Requirements, all mechanical from trusted persisted facts + the two EXACT
+ * Plan blobs (caller supplies NO generation / blob / fingerprint / graph /
+ * impact input):
+ *   - every integration fact of the Slice binds a generation that the ONE
+ *     succession owner put STRICTLY OLDER than the current generation in the
+ *     same (stage, cycle) `plan_acceptance` chain (a fact bound two or more
+ *     generations back is therefore `carried` exactly like a direct-predecessor
+ *     one — the comparison base is the fact's OWN binding, never the direct
+ *     predecessor);
+ *   - each of those generations' blobs is read AT that generation's own
+ *     `plan_acceptance` Git basis and digest-verified (the worktree file is
+ *     never substituted);
+ *   - the closed per-Slice obligation fingerprint (see the reader's projection)
+ *     is field-for-field equal to the current generation's.
+ *
+ * ANY unprovable precondition (chain unresolvable, binding not a strict-older
+ * member, blob unreadable, digest mismatch, Slice absent, fingerprint
+ * difference) makes the leg NOT applicable for that Slice: it produces no
+ * impacted / invalidated disposition and leaves the existing branch (the
+ * supplied §2.0 classification, or its exact typed gap) unchanged.
+ */
+/** The integration facts' OWN plan_binding digests, in the existing canonical fact_id order (never newest-wins). */
+function orderedIntegrationPlanDigests(
+  facts: readonly MesFactEnvelope[],
+  sliceId: string,
+  cohort: ReadonlySet<string>,
+): readonly string[] {
+  const integrationFacts = facts
+    .filter(
+      (fact) =>
+        fact.fact_kind === 'git' &&
+        fact.git_subkind === 'integration' &&
+        fact.scope?.slice_id === sliceId,
+    )
+    .slice()
+    .sort((left, right) => (left.fact_id < right.fact_id ? -1 : left.fact_id > right.fact_id ? 1 : 0));
+  const digests: string[] = [];
+  for (const fact of integrationFacts) {
+    const binding = fact.plan_binding;
+    if (binding === undefined || binding.binding_stage !== 'accepted') continue;
+    if (typeof binding.accepted_plan_ref !== 'string' || typeof binding.plan_digest !== 'string') continue;
+    if (!cohort.has(planBindingKey(binding.accepted_plan_ref, binding.plan_digest))) continue;
+    if (!digests.includes(binding.plan_digest)) digests.push(binding.plan_digest);
+  }
+  return digests;
+}
+/**
+ * (S100-K-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 8 条,
+ * ADR-092) The CURRENT accepted generation identity the closed obligation
+ * fingerprint comparison is closed against: its Plan ref / digest plus the
+ * Plan-text Git basis head that generation's OWN `plan_acceptance` fact names.
+ */
+interface NarrowCarryCurrentGeneration {
+  readonly planRef: string;
+  readonly planDigest: string;
+  readonly basisHead: string | undefined;
+}
+
+function resolveNarrowCarryLeg(input: {
+  readonly current: NarrowCarryCurrentGeneration;
+  readonly succession: PlanSuccession | undefined;
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly gitRoot: string | undefined;
+  readonly consumerBasis: { readonly head: string; readonly worktree: string } | undefined;
+  readonly historicalCohorts: ReadonlyMap<string, ReadonlySet<string>>;
+}): ReadonlyMap<string, NarrowCarryOutcome> {
+  const { current, succession, gitRoot, stageId, historicalCohorts } = input;
+  const notApplicableToAll = (detail: string): ReadonlyMap<string, NarrowCarryOutcome> => {
+    const all = new Map<string, NarrowCarryOutcome>();
+    for (const sliceId of historicalCohorts.keys()) all.set(sliceId, { kind: 'not-applicable', detail });
+    return all;
+  };
+
+  if (gitRoot === undefined) {
+    return notApplicableToAll('no canonical gitRoot read basis was supplied, so neither generation exact Plan blob can be read');
+  }
+  if (succession === undefined || !succession.currentResolved) {
+    return notApplicableToAll(
+      `the accepted-Plan succession chain of stage ${JSON.stringify(stageId)} / the current delivery cycle cannot be resolved from the durable plan_acceptance relation, so no fact-bound generation can be proven STRICTLY older than the current one`,
+    );
+  }
+  if (current.basisHead === undefined) {
+    return notApplicableToAll('the current accepted generation has no unique Plan-text Git basis in its own (stage, cycle) plan_acceptance relation, so the current generation blob has no read basis');
+  }
+  const olderGenerations = new Map<string, { readonly planRef: string; readonly planDigest: string }>();
+  for (const generation of succession.generations.slice(1)) {
+    olderGenerations.set(planBindingKey(generation.planRef, generation.planDigest), generation);
+  }
+  if (olderGenerations.size === 0) {
+    return notApplicableToAll('the current accepted Plan generation has no strictly older generation in the durable plan_acceptance chain');
+  }
+
+  const readFingerprints = (
+    label: string,
+    planRef: string,
+    planDigest: string,
+    basisHead: string | undefined,
+  ): AcceptedPlanObligationFingerprints | { readonly failure: string } => {
+    if (basisHead === undefined) {
+      return { failure: `${label} has no unique Plan-text Git basis in the same (stage, cycle) plan_acceptance relation` };
+    }
+    try {
+      return readAcceptedPlanSliceObligationFingerprints({
+        gitRoot,
+        acceptedPlanRef: planRef,
+        expectedPlanDigest: planDigest,
+        gitBasisHead: basisHead,
+      });
+    } catch (error) {
+      return {
+        failure: `${label} exact Plan blob cannot be read / digest-verified at its own Git basis: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  };
+
+  const currentFingerprints = readFingerprints(
+    `the CURRENT accepted generation (${current.planRef} / ${current.planDigest})`,
+    current.planRef,
+    current.planDigest,
+    current.basisHead,
+  );
+  if ('failure' in currentFingerprints) return notApplicableToAll(currentFingerprints.failure);
+
+  const generationFingerprints = new Map<string, AcceptedPlanObligationFingerprints | { readonly failure: string }>();
+  const resolution = new Map<string, NarrowCarryOutcome>();
+  /**
+   * (read-closure currentness) The Slices THIS SAME derivation has already proven
+   * carried, consumed by the ONE availability owner as its established currentness
+   * conclusion — never a second, more conservative re-judgement. A later accepted
+   * Result of an already-carried Slice may vouch for a shared file; a Slice that is
+   * NOT established carried never does (fail closed).
+   *
+   * The conclusion is order-independent: a Slice whose availability only needs
+   * same-generation acceptances is established first, then the remaining Slices are
+   * re-observed against the grown set until no further Slice is proven. The answer
+   * therefore never depends on the fact-array / cohort iteration order.
+   */
+  const establishedCarried = new Set<string>();
+  const pendingAvailability: Array<{
+    readonly sliceId: string;
+    readonly cohort: ReadonlySet<string>;
+    readonly implementationTaskIds: readonly string[];
+  }> = [];
+  for (const [sliceId, cohort] of historicalCohorts) {
+    let detail: string | undefined;
+    const factBoundFingerprints: AcceptedPlanSliceObligationFingerprint[] = [];
+    for (const key of cohort) {
+      const [planRef, planDigest] = key.split('\u0000');
+      const generation = olderGenerations.get(key);
+      if (generation === undefined) {
+        detail = `the integration fact binding ${JSON.stringify(planRef)} / ${JSON.stringify(planDigest)} is NOT a strictly older generation of the same (stage, cycle) accepted-Plan succession chain`;
+        break;
+      }
+      let fingerprints = generationFingerprints.get(key);
+      if (fingerprints === undefined) {
+        fingerprints = readFingerprints(
+          `the fact-bound accepted generation (${generation.planRef} / ${generation.planDigest})`,
+          generation.planRef,
+          generation.planDigest,
+          resolvePlanTextBasisHead(input.facts, stageId, generation.planRef, generation.planDigest),
+        );
+        generationFingerprints.set(key, fingerprints);
+      }
+      if ('failure' in fingerprints) {
+        detail = fingerprints.failure;
+        break;
+      }
+      const factBound = fingerprints.slices[sliceId];
+      if (factBound === undefined) {
+        detail = `Slice ${sliceId} does not exist in the fact-bound accepted generation ${JSON.stringify(generation.planDigest)} — the Slice itself was added by the revision`;
+        break;
+      }
+      factBoundFingerprints.push(factBound);
+    }
+    if (detail !== undefined) {
+      resolution.set(sliceId, { kind: 'not-applicable', detail });
+      continue;
+    }
+    const currentSlice = currentFingerprints.slices[sliceId];
+    if (currentSlice === undefined) {
+      resolution.set(sliceId, {
+        kind: 'not-applicable',
+        detail: `Slice ${sliceId} does not exist in the CURRENT accepted generation ${JSON.stringify(current.planDigest)} — the Slice itself was removed by the revision`,
+      });
+      continue;
+    }
+    let mismatch: string | undefined;
+    for (const factBound of factBoundFingerprints) {
+      const diff = sliceObligationFingerprintDiff(factBound, currentSlice);
+      if (diff.length > 0) {
+        mismatch = `the closed obligation fingerprint of ${sliceId} differs between the fact-bound generation and the current generation: ${diff.join('; ')}`;
+        break;
+      }
+    }
+    if (mismatch !== undefined) {
+      resolution.set(sliceId, { kind: 'not-applicable', detail: mismatch });
+      continue;
+    }
+    // (S100-K-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 8 条)
+    // An unchanged closed fingerprint is NOT yet the Slice's sufficient
+    // currentness / availability conclusion: the historical produced output must
+    // be ACTUALLY usable in the current consumer execution basis, judged by the
+    // SAME availability owner the dependency-satisfaction decision consumes (the
+    // single composition `execute/successor-barrier.ts` exports for this leg).
+    // 产出不可用 / 无法证明 ⇒ this leg is NOT applicable and the existing typed
+    // path (the full projection, or its exact typed gap) decides. The check reads
+    // the durable accepted outcomes of the Slice's own implementation Tasks; an
+    // `EXISTING_SEAM` obligation is re-proven at the current basis separately and
+    // never asks for output availability.
+    pendingAvailability.push({
+      sliceId,
+      cohort,
+      implementationTaskIds: currentSlice.tasks
+        .filter((task) => task.obligation_state !== 'EXISTING_SEAM')
+        .map((task) => task.task_id),
+    });
+  }
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (let index = pendingAvailability.length - 1; index >= 0; index -= 1) {
+      const entry = pendingAvailability[index];
+      const availability = observeHistoricalSliceOutputAvailability({
+        facts: input.facts,
+        gitRoot,
+        consumerBasis: input.consumerBasis,
+        acceptedPlanRef: current.planRef,
+        acceptedPlanDigest: current.planDigest,
+        taskIds: entry.implementationTaskIds,
+        establishedCarriedSlices: [...establishedCarried],
+      });
+      if (!availability.proven) continue;
+      resolution.set(entry.sliceId, {
+        kind: 'carried',
+        planDigests: orderedIntegrationPlanDigests(input.facts, entry.sliceId, entry.cohort),
+      });
+      establishedCarried.add(entry.sliceId);
+      pendingAvailability.splice(index, 1);
+      progress = true;
+    }
+  }
+  for (const entry of pendingAvailability) {
+    // Still pending after the fixed point: the output depends on an acceptance
+    // this derivation could NOT establish as carried ⇒ the leg stays NOT
+    // applicable with the availability owner's exact (final-state) detail.
+    const availability = observeHistoricalSliceOutputAvailability({
+      facts: input.facts,
+      gitRoot,
+      consumerBasis: input.consumerBasis,
+      acceptedPlanRef: current.planRef,
+      acceptedPlanDigest: current.planDigest,
+      taskIds: entry.implementationTaskIds,
+      establishedCarriedSlices: [...establishedCarried],
+    });
+    resolution.set(entry.sliceId, {
+      kind: 'not-applicable',
+      detail: `the historical produced output of Slice ${entry.sliceId} is NOT proven usable in the current consumer execution basis, so the narrow carry leg is not a sufficient availability conclusion: ${availability.detail}`,
+    });
+  }
+  // Keep the ORIGINAL cohort order in the returned map: the fixed point may
+  // establish Slices in a different order, and every consumer's answer must stay
+  // independent of both the fact-array order and the establishment order.
+  const ordered = new Map<string, NarrowCarryOutcome>();
+  for (const sliceId of historicalCohorts.keys()) {
+    const outcome = resolution.get(sliceId);
+    if (outcome !== undefined) ordered.set(sliceId, outcome);
+  }
+  return ordered;
+}
+
+/** One Slice the narrow carry leg proved carried: its consumed integration-binding Plan digests (canonical fact order). */
+export interface NarrowCarrySliceObservation {
+  readonly slice_id: string;
+  readonly plan_digests: readonly string[];
+}
+
+/**
+ * (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
+ * The READ-side narrow-carry observation for ONE current (stage, cycle): the SAME
+ * `resolveNarrowCarryLeg` conclusion and the SAME exact digest-verified blob
+ * readers the Stage readiness judgement uses, but reported per Slice so a pure
+ * status projection can consume it without re-judging readiness.
+ *
+ * Caller zero input beyond the trusted persisted fact closure + the exact
+ * accepted-Plan identity + the canonical root: never a generation, blob,
+ * fingerprint, graph or impact input. Any unprovable precondition simply omits
+ * that Slice (the caller keeps its existing projection); this function never
+ * guesses, never hand-assembles and never returns a fabricated digest.
+ */
+function deriveNarrowCarryReadObservations(input: {
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly gitRoot: string | undefined;
+  readonly acceptedPlanRef: string;
+  readonly acceptedPlanDigest: string;
+  /** The bounded-reader exact-blob provenance of the CURRENT accepted generation. */
+  readonly basisHead: string | undefined;
+}): readonly NarrowCarrySliceObservation[] {
+  const historicalCohorts = collectHistoricalIntegrationCohorts(
+    input.facts,
+    input.stageId,
+    planBindingKey(input.acceptedPlanRef, input.acceptedPlanDigest),
+  );
+  if (historicalCohorts.size === 0) return [];
+  let succession: PlanSuccession;
+  try {
+    succession = resolvePlanSuccession(input.facts, {
+      planRef: input.acceptedPlanRef,
+      planDigest: input.acceptedPlanDigest,
+    });
+  } catch {
+    return [];
+  }
+  const resolution = resolveNarrowCarryLeg({
+    current: {
+      planRef: input.acceptedPlanRef,
+      planDigest: input.acceptedPlanDigest,
+      basisHead: input.basisHead,
+    },
+    succession,
+    facts: input.facts,
+    stageId: input.stageId,
+    gitRoot: input.gitRoot,
+    consumerBasis: integratedConsumerBasis(input.gitRoot),
+    historicalCohorts,
+  });
+  const observations: NarrowCarrySliceObservation[] = [];
+  for (const [sliceId, outcome] of resolution) {
+    if (outcome.kind === 'carried') observations.push({ slice_id: sliceId, plan_digests: outcome.planDigests });
+  }
+  return observations;
+}
+
+/**
+ * (S100-K-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 8 条)
+ * The SAME `resolveNarrowCarryLeg` conclusion the Stage readiness judgement and
+ * the status / work-item read face consume, reported as the carried Slice set so
+ * the Execute transaction can derive it ONCE and hand it to the ONE successor
+ * barrier's ready-selection / dependency-satisfaction judgement and to the JIT
+ * derivation — neither of which may read the accepted Plan (they sit BELOW this
+ * module in the runtime graph). It needs no Plan graph and no caller-supplied
+ * impact input: the current accepted generation identity and the canonical root
+ * are all it needs (the same exact digest-verified blob readers, the same
+ * succession owner, the same availability owner).
+ *
+ * Any unprovable precondition simply omits the Slice — the barrier then keeps its
+ * existing §2.0 / typed path. It never guesses and never fabricates a carry.
+ */
+export function deriveNarrowCarrySliceConclusions(input: {
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly gitRoot: string | undefined;
+  readonly acceptedPlanRef: string;
+  readonly acceptedPlanDigest: string;
+  readonly consumerBasis: { readonly head: string; readonly worktree: string } | undefined;
+}): ReadonlySet<string> {
+  const historicalCohorts = collectHistoricalIntegrationCohorts(
+    input.facts,
+    input.stageId,
+    planBindingKey(input.acceptedPlanRef, input.acceptedPlanDigest),
+  );
+  if (historicalCohorts.size === 0) return new Set<string>();
+  let succession: PlanSuccession;
+  try {
+    succession = resolvePlanSuccession(input.facts, {
+      planRef: input.acceptedPlanRef,
+      planDigest: input.acceptedPlanDigest,
+    });
+  } catch {
+    return new Set<string>();
+  }
+  const resolution = resolveNarrowCarryLeg({
+    current: {
+      planRef: input.acceptedPlanRef,
+      planDigest: input.acceptedPlanDigest,
+      basisHead: resolvePlanTextBasisHead(input.facts, input.stageId, input.acceptedPlanRef, input.acceptedPlanDigest),
+    },
+    succession,
+    facts: input.facts,
+    stageId: input.stageId,
+    gitRoot: input.gitRoot,
+    consumerBasis: input.consumerBasis,
+    historicalCohorts,
+  });
+  const carried = new Set<string>();
+  for (const [sliceId, outcome] of resolution) {
+    if (outcome.kind === 'carried') carried.add(sliceId);
+  }
+  return carried;
+}
+
+/**
+ * The REAL integrated basis a pure READ-side availability observation reads: the
+ * canonical project root checked out at its ACTUAL HEAD, with the canonical `.`
+ * lane. Unreadable / absent root ⇒ no read basis (the availability owner then
+ * reports `unproven`, never a grant).
+ */
+function integratedConsumerBasis(
+  gitRoot: string | undefined,
+): { readonly head: string; readonly worktree: string } | undefined {
+  if (gitRoot === undefined) return undefined;
+  try {
+    return { head: readGitHead(gitRoot), worktree: '.' };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Every Slice of the ADDRESSED Stage whose durable integration Git facts bind at
+ * least one accepted generation OTHER than the supplied current generation — the
+ * historical cohort shape the narrow carry leg is about. Currentness is
+ * per-(stage, cycle), so a fact of another Stage never joins this cohort. Read
+ * leniently (an invalid envelope is skipped) because this is the OBSERVATION
+ * path; the readiness judgement closes the same facts strictly on its own path.
+ */
+function collectHistoricalIntegrationCohorts(
+  facts: readonly MesFactEnvelope[],
+  stageId: string,
+  currentKey: string,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const integrationCohort = new Map<string, Set<string>>();
+  for (const raw of facts) {
+    if (isOwnerDerivedPlanningRelationView(raw)) continue;
+    let fact: MesFactEnvelope;
+    try {
+      fact = validateMesFactEnvelope(raw);
+    } catch {
+      continue;
+    }
+    if (fact.fact_kind !== 'git' || fact.git_subkind !== 'integration') continue;
+    const sliceId = fact.scope?.slice_id;
+    if (typeof sliceId !== 'string') continue;
+    // currentness is per-(stage, cycle): a fact of ANOTHER Stage never joins this
+    // Stage's historical cohort (it can never be explained by this chain).
+    if (fact.scope?.stage_id !== stageId) continue;
+    const binding = fact.plan_binding;
+    if (binding === undefined || binding.binding_stage !== 'accepted') continue;
+    if (typeof binding.accepted_plan_ref !== 'string' || typeof binding.plan_digest !== 'string') continue;
+    const cohort = integrationCohort.get(sliceId) ?? new Set<string>();
+    cohort.add(planBindingKey(binding.accepted_plan_ref, binding.plan_digest));
+    integrationCohort.set(sliceId, cohort);
+  }
+  const historicalCohorts = new Map<string, ReadonlySet<string>>();
+  for (const [sliceId, cohort] of integrationCohort) {
+    if (!cohort.has(currentKey)) historicalCohorts.set(sliceId, cohort);
+  }
+  return historicalCohorts;
+}
+
+
+/**
+ * (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
+ * The READ-side narrow-carry observation for ONE current (stage, cycle):
+ * the SAME `resolveNarrowCarryLeg` conclusion and the SAME exact digest-verified
+ * blob readers the Stage readiness judgement uses, but reported per Slice so a
+ * pure status projection can consume it without re-judging readiness.
+ *
+ * Caller zero input beyond the trusted persisted fact closure + the exact
+ * accepted-Plan identity + the canonical root: never a generation, blob,
+ * fingerprint, graph or impact input. Any unprovable precondition simply omits
+ * that Slice (the caller keeps its existing projection); this function never
+ * guesses, never hand-assembles and never returns a fabricated digest.
+ */
+export function deriveNarrowCarryObservations(input: {
+  readonly graph: AcceptedPlanTaskGraph;
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly gitRoot: string | undefined;
+}): readonly NarrowCarrySliceObservation[] {
+  // The implementation lives in the ONE availability/dependency owner (the
+  // successor barrier) so readiness, status/work-item and the barrier share ONE
+  // derived conclusion without a runtime module cycle; this entry only closes the
+  // exact-blob provenance the accepted graph carries.
+  return deriveNarrowCarryReadObservations({
+    facts: input.facts,
+    stageId: input.stageId,
+    gitRoot: input.gitRoot,
+    acceptedPlanRef: input.graph.accepted_plan_ref,
+    acceptedPlanDigest: input.graph.accepted_plan_digest,
+    basisHead: readAcceptedPlanReaderProvenance(input.graph)?.git_basis_head,
+  });
+}
+
+/**
  * (S43-A-T02 / PO-S43-A-09..12) The lane's ONLY generation-source seam: the
  * same read-side currentness owner resolves the current accepted generation from
  * the validated durable facts PLUS the owner-qualified Evidence-route relations.
@@ -1096,7 +1670,7 @@ function resolveCurrentAcceptedPlanSuccession(
 /**
  * Resolve, per historical Slice, whether an OLDER-generation durable integration
  * Git fact is provably unaffected by the current accepted Plan revision
- * (Framework Maintenance C3 / .agents/contracts/framework/execution.md#/entities/outcome-recording-and-reuse).
+ * (Framework Maintenance C3 / .agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse).
  *
  * The classification itself is delegated to the ONE impact owner
  * (`classifySliceProofImpact`) — never a second classifier, a caller
@@ -1313,8 +1887,114 @@ function resolveHistoricalIntegrations(
 }
 
 /**
+ * (S100-J repair / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 8 条 /
+ * `tech-spec/contracts.md#/entities/slice-proof-projection-input-contract` 第 9 条)
+ * The produced-output availability precondition of a DERIVED §2.0 carry-forward
+ * conclusion.
+ *
+ * An unchanged closed obligation fingerprint — or an unaffected pairwise
+ * classification — proves the HISTORICAL obligation only. It does NOT prove that
+ * the producer's accepted output is still usable in the CURRENT consumer
+ * execution basis, and a carried Slice releases its dependent Slice (readiness,
+ * `work-item`'s `obligation_satisfied`, the successor barrier). So the DERIVED
+ * conclusion — the only shape the READ faces consume — must also pass the SAME
+ * produced-output availability owner the dependency-satisfaction decision
+ * consumes: the single composition
+ * `execute/successor-barrier.ts#observeHistoricalSliceOutputAvailability` (which
+ * delegates to the ONE availability owner inside that module). 没有第二套
+ * availability / currentness / impact 判定，也不从 caller boolean、worktree 文件名、
+ * Git 新近度或 newest-wins 选择里推断可用性。
+ *
+ * `unavailable` AND `unproven` both mean "not proven usable" ⇒ the Slice is NOT
+ * carried and the EXISTING typed gap decides (fail closed; a genuinely available
+ * accepted outcome stays carried). A pure `EXISTING_SEAM` Slice owns no
+ * implementation output — its seam is re-proven at the current integrated basis
+ * separately — so it never asks for output availability.
+ *
+ * A caller-SUBMITTED raw `replanImpact` is deliberately NOT gated here: that is
+ * the Execute transaction's own re-closed pairwise input, whose dependency
+ * availability is owned by the successor barrier (the read faces never submit
+ * one — `execute/stage-readiness.ts` always derives).
+ */
+function proveDerivedHistoricalOutputUsable(
+  resolution: ReadonlyMap<string, HistoricalIntegrationOutcome>,
+  graph: AcceptedPlanTaskGraph,
+  facts: readonly MesFactEnvelope[],
+  gitRoot: string | undefined,
+  consumerBasis: { readonly head: string; readonly worktree: string } | undefined,
+): ReadonlyMap<string, HistoricalIntegrationOutcome> {
+  if (gitRoot === undefined || consumerBasis === undefined) return resolution;
+  const gated = new Map<string, HistoricalIntegrationOutcome>();
+  /**
+   * (read-closure currentness) The §2.0 classification carried these Slices, and
+   * the SAME cell then proves their produced output usable in THIS basis. A Slice
+   * established available here is a currentness conclusion the ONE availability
+   * owner consumes for a later accepted Result covering another Slice's shared
+   * file; a Slice that is NOT established never vouches (fail closed). The fixed
+   * point makes the answer independent of the resolution-map / fact order.
+   */
+  const carriedCandidates = [...resolution.entries()].filter(([, outcome]) => outcome.kind === 'carried');
+  const establishedAvailable = new Set<string>();
+  const settled = new Set<string>();
+  const lastDetail = new Map<string, string>();
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (const [sliceId] of carriedCandidates) {
+      if (settled.has(sliceId)) continue;
+      const implementationTasks = graph.task_ids.filter(
+        (taskId) =>
+          taskSliceOf(taskId) === sliceId &&
+          graph.task_obligations[taskId]?.obligation_state !== 'EXISTING_SEAM',
+      );
+      if (implementationTasks.length === 0) {
+        // A pure EXISTING_SEAM Slice owns no implementation output; its seam is
+        // re-proven at the current basis separately, so it asks for no output
+        // availability and never becomes a produced-output carrier.
+        settled.add(sliceId);
+        continue;
+      }
+      const availability = observeHistoricalSliceOutputAvailability({
+        facts,
+        gitRoot,
+        consumerBasis,
+        acceptedPlanRef: graph.accepted_plan_ref,
+        acceptedPlanDigest: graph.accepted_plan_digest,
+        taskIds: implementationTasks,
+        establishedCarriedSlices: [...establishedAvailable],
+      });
+      lastDetail.set(sliceId, availability.detail);
+      if (!availability.proven) continue;
+      establishedAvailable.add(sliceId);
+      settled.add(sliceId);
+      progress = true;
+    }
+  }
+  for (const [sliceId, outcome] of resolution) {
+    if (outcome.kind !== 'carried' || settled.has(sliceId)) {
+      gated.set(sliceId, outcome);
+      continue;
+    }
+    gated.set(sliceId, {
+      kind: 'unprovable',
+      detail: `the produced output of the unchanged historical Slice is NOT proven usable in the current consumer execution basis, so the §2.0 carry-forward classification is not a carry conclusion: ${
+        lastDetail.get(sliceId) ?? 'the availability owner could not prove it'
+      }`,
+    });
+  }
+  return gated;
+}
+
+// (S93-A-T01 / PO-S93-A-01, PO-S93-A-02) The ONE per-Slice outcome token of the
+// EXISTING readiness judgement. It is the SAME classification the boolean
+// `isExecutionReadyForReview` has always computed; naming the two not-ready
+// cases only makes the answer locatable (which Slice, which reason) for the
+// read-only `proofloop stage-readiness` query. It adds no second judgement.
+type PlannedSliceOutcome = 'ready' | 'PENDING_INTEGRATION' | 'IMPACTED';
+
+/**
  * Evaluate ONE planned Slice against the accepted-Plan obligation
- * classification (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read / §5.1 / Framework Maintenance C3):
+ * classification (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read / §5.1 / Framework Maintenance C3):
  *   - implementation-missing (any `IMPLEMENTATION_MISSING` Task) requires the
  *     Slice's real durable integration Git fact;
  *   - a pure `EXISTING_SEAM` Slice (every Task `EXISTING_SEAM`) never requires
@@ -1324,7 +2004,7 @@ function resolveHistoricalIntegrations(
  * basis; a missing read basis / graph coverage is a precise bounded gap, never
  * a grant, and absence of classification is never read as pure seam.
  */
-function evaluatePlannedSliceReady(
+function evaluatePlannedSliceOutcome(
   sliceId: string,
   graph: AcceptedPlanTaskGraph | undefined,
   facts: readonly unknown[],
@@ -1333,10 +2013,12 @@ function evaluatePlannedSliceReady(
   integrated: ReadonlySet<string>,
   historicalCohorts: ReadonlyMap<string, ReadonlySet<string>>,
   historicalResolution: ReadonlyMap<string, HistoricalIntegrationOutcome> | undefined,
-): boolean {
+  narrowCarry: ReadonlyMap<string, NarrowCarryOutcome> | undefined,
+  fullProjectionFailure: string | undefined,
+): PlannedSliceOutcome {
   // Retained legacy: no accepted-Plan classification was supplied, so every
   // planned Slice stays IMPLEMENTATION_MISSING and needs a real integration.
-  if (graph === undefined) return integrated.has(sliceId);
+  if (graph === undefined) return integrated.has(sliceId) ? 'ready' : 'PENDING_INTEGRATION';
 
   const sliceTasks = graph.task_ids.filter((taskId) => taskSliceOf(taskId) === sliceId);
   if (sliceTasks.length === 0) {
@@ -1350,35 +2032,69 @@ function evaluatePlannedSliceReady(
   const seamTaskIds = sliceTasks.filter((taskId) => graph.task_obligations[taskId]?.obligation_state === 'EXISTING_SEAM');
   const implementationMissing = sliceTasks.length !== seamTaskIds.length;
   if (implementationMissing && !integrated.has(sliceId)) {
-    const outcome = historicalResolution?.get(sliceId);
-    if (outcome?.kind === 'carried') {
-      // Provably unaffected older integration: the Slice's own durable
-      // integration evidence is retained (no fabricated Work/Task/Result/Git
-      // history). A mixed Slice still re-proves its EXISTING_SEAM obligations
-      // below at the current integrated basis.
-    } else if (outcome?.kind === 'impacted') {
-      // Genuine §2.0 impact: the older integration does not stand, so the Slice
-      // must be re-implemented and re-integrated normally (not ready now).
-      return false;
-    } else if (outcome?.kind === 'unprovable') {
-      laneFail(
-        'PLAN_GAP',
-        `execution_milestone planned Slice ${sliceId} needs new implementation and its only durable integration Git fact binds an older accepted Plan generation — the §2.0 impact classification could not prove the unaffected carry-forward: ${outcome.detail} (the historical fact stays legitimate and is never invalidated by digest alone; no guessed carry-forward, no boolean/reuse credential)`,
-      );
-    } else if (historicalCohorts.has(sliceId)) {
-      // Raw §2.0 impact facts were not supplied: the unchanged-outcome
-      // carry-forward is a semantic-impact judgement this seam has no
-      // re-readable input for. Report the precise observable gap (no
-      // digest-only invalidation, no guessed carry-forward).
-      laneFail(
-        'PLAN_GAP',
-        `execution_milestone planned Slice ${sliceId} needs new implementation but its only durable integration Git fact binds a different accepted Plan generation than the supplied accepted graph — the historical fact stays legitimate and is not invalidated by digest alone, but the unchanged-outcome carry-forward requires §2.0 semantic-impact evidence this seam cannot read (no forged-history finding, no guessed carry-forward)`,
-      );
+    // (S93-H-T01 / PO-S93-H-01, PO-S93-H-02 / `tech-spec/contracts.md#/entities/narrow-carry-leg`;
+    // E2E-85 ⑥) The FIRST sufficient-condition branch of the unchanged-outcome
+    // proof: every integration fact of the Slice binds a STRICTLY OLDER
+    // generation of the same succession chain, and the closed obligation
+    // fingerprint is equal between that fact-bound generation and the current
+    // one (both read from the EXACT digest-verified blob at each generation's own
+    // plan_acceptance Git basis). The Slice's own durable integration evidence is
+    // retained — no fabricated Work/Task/Result/Git history, no disposition, no
+    // currentness rewrite. It is checked BEFORE the §2.0 pairwise classification
+    // (a provably unchanged obligation needs no full projection); a mixed Slice
+    // still re-proves its EXISTING_SEAM obligations below at the CURRENT
+    // integrated basis.
+    const narrowCarryOutcome = narrowCarry?.get(sliceId);
+    if (narrowCarryOutcome?.kind === 'carried') {
+      // Carried: the durable integration evidence stands as-is.
     } else {
-      return false;
+      const outcome = historicalResolution?.get(sliceId);
+      if (outcome?.kind === 'carried') {
+        // Provably unaffected older integration under the §2.0 pairwise
+        // classification: the Slice's own durable integration evidence is
+        // retained (no fabricated Work/Task/Result/Git history). A mixed Slice
+        // still re-proves its EXISTING_SEAM obligations below at the current
+        // integrated basis.
+      } else if (outcome?.kind === 'impacted') {
+        // Genuine §2.0 impact: the older integration does not stand, so the
+        // Slice must be re-implemented and re-integrated normally (not ready now).
+        return 'IMPACTED';
+      } else if (outcome?.kind === 'unprovable') {
+        laneFail(
+          'PLAN_GAP',
+          `execution_milestone planned Slice ${sliceId} needs new implementation and its only durable integration Git fact binds an older accepted Plan generation — the §2.0 impact classification could not prove the unaffected carry-forward: ${outcome.detail} (the historical fact stays legitimate and is never invalidated by digest alone; no guessed carry-forward, no boolean/reuse credential)`,
+        );
+      } else if (historicalCohorts.has(sliceId)) {
+        // (S72-A-T01 / PO-S72-A-05, 台账 D2; S97 H-1..H-7) Neither the narrow
+        // carry leg nor the §2.0 full projection could prove the carry-forward.
+        // The full projection is NO LONGER caller-hand-assembled: the public
+        // derivation entry derives it from durable facts + the two EXACT
+        // digest-verified Plan blobs (and their own Git-basis Map / Authority
+        // bytes), caller zero input. When even THAT cannot prove an input, this
+        // is the explicit observable gap: the historical fact stays legitimate,
+        // nothing is invalidated by digest alone, and recovery is the EXISTING
+        // structural-order rule (exclude the light paths first — bounded repair /
+        // in-place fix — and treat only a genuine "Plan revision after the
+        // Stage's first Slice integration" as a replan; this seam never decides a
+        // replan itself).
+        const narrowCarrySuffix =
+          narrowCarryOutcome !== undefined && narrowCarryOutcome.kind === 'not-applicable'
+            ? ` The narrow carry leg is NOT applicable either: ${narrowCarryOutcome.detail}.`
+            : '';
+        const fullProjectionSuffix =
+          fullProjectionFailure !== undefined
+            ? ` The §2.0 full projection derivation entry could not prove the input either: ${fullProjectionFailure}.`
+            : '';
+        laneFail(
+          'PLAN_GAP',
+          `execution_milestone planned Slice ${sliceId} needs new implementation but its only durable integration Git fact binds a different accepted Plan generation than the supplied accepted graph — the unchanged-outcome carry-forward requires the §2.0 FULL projection (previous + candidate accepted-Plan projection facts), derived mechanically from the durable facts + the two exact digest-verified Plan blobs; calling no derivation entry, hand-assembling the projection is forbidden (self-manufactured evidence) and silently degrading to \`unknown\` is forbidden too. The historical fact stays legitimate and is not invalidated by digest alone. Typed gap: no carry-forward is guessed, no forged-history finding is claimed, and no business write happens on this path. Recovery is the existing structural-order rule — exclude the light paths (bounded repair / in-place fix) first, and only a genuine "Plan revision after the Stage's first Slice integration" is a replan; this seam never decides one${narrowCarrySuffix}${fullProjectionSuffix}`,
+        );
+      } else {
+        return 'PENDING_INTEGRATION';
+      }
     }
   }
-  if (seamTaskIds.length === 0) return true;
+  if (seamTaskIds.length === 0) return 'ready';
 
   // Every existing seam of the Slice is re-proven at the CURRENT integrated
   // snapshot basis; a missing read basis is a bounded gap, never a grant.
@@ -1388,11 +2104,32 @@ function evaluatePlannedSliceReady(
       `execution_milestone Slice ${sliceId} carries EXISTING_SEAM obligations but no gitRoot / integratedBasis read basis was supplied — the seam is not proven actually available in the integrated code reality (fail closed; a caller boolean is never evidence)`,
     );
   }
-  return seamTaskIds.every((taskId) => existingSeamSatisfied(taskId, facts, graph, gitRoot, integratedBasis));
+  return seamTaskIds.every((taskId) => existingSeamSatisfied(taskId, facts, graph, gitRoot, integratedBasis))
+    ? 'ready'
+    : 'PENDING_INTEGRATION';
 }
 
 /**
- * Stage execution milestone guard (.agents/contracts/framework/execution.md#/entities/stage-readiness `EXECUTION_READY_FOR_REVIEW`).
+ * (S93-A-T01 / PO-S93-A-01, PO-S93-A-02) One planned Slice's line of the
+ * readiness view: the SAME judgement's per-Slice answer, so the read-only
+ * `proofloop stage-readiness` query can locate the gap without re-deriving the
+ * classification. `reason` names the outcome the judgement already produced.
+ */
+export interface ExecutionReadinessSliceView {
+  readonly slice_id: string;
+  readonly ready: boolean;
+  readonly reason?: 'PENDING_INTEGRATION' | 'IMPACTED';
+}
+
+/** The EXISTING Stage readiness judgement plus its per-Slice answer. */
+export interface ExecutionReadinessView {
+  readonly state: 'EXECUTION_READY_FOR_REVIEW';
+  readonly ready: boolean;
+  readonly slices: readonly ExecutionReadinessSliceView[];
+}
+
+/**
+ * Stage execution milestone guard (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness `EXECUTION_READY_FOR_REVIEW`).
  *
  * A planned Slice is ready when its accepted-Plan obligation is complete in the
  * current integrated code reality:
@@ -1416,7 +2153,10 @@ function evaluatePlannedSliceReady(
  * owner (`classifySliceProofImpact`) proves its implementation Tasks provably
  * unaffected; a genuine impact, an unprovable carry-forward or an absent input
  * stays a precise `PLAN_GAP` / not-ready — never called forged and never
- * auto-carried-forward by guessing.
+ * auto-carried-forward by guessing. When the narrow carry leg is inapplicable,
+ * the §2.0 FULL projection is derived by the public derivation entry
+ * (`execute/slice-proof-projection.ts`) from the same durable facts + the two
+ * exact Plan blobs and classified by the ONE impact owner below.
  *
  * Without a supplied accepted graph the retained legacy default applies: every
  * planned Slice is `IMPLEMENTATION_MISSING`, so the integration fact is still
@@ -1428,7 +2168,12 @@ function evaluatePlannedSliceReady(
  * any unknown input field (e.g. a smuggled review verdict) fails closed, and
  * nothing here writes MES or fabricates Work/Task/Result/Git history.
  */
-function evaluateExecutionReady(value: unknown): boolean {
+
+/**
+ * The EXISTING Stage execution-milestone guard, returning its per-Slice answer.
+ * Behaviour is unchanged: every exported entry above consumes `.ready`.
+ */
+function evaluateExecutionReadiness(value: unknown): ExecutionReadinessView {
   const input = isObject(value) ? value : undefined;
   if (input === undefined) laneFail('RESULT_INVALID', 'execution milestone input must be an object');
   ensureNoUnknownFields(
@@ -1519,6 +2264,11 @@ function evaluateExecutionReady(value: unknown): boolean {
     durableFacts.push(fact);
     if (fact.fact_kind !== 'git' || fact.git_subkind !== 'integration') continue;
     const scope = ensureSliceScope(fact, 'integration Git fact');
+    // (read-closure currentness) The integration cohort is per-ADDRESSED Stage:
+    // a Slice-level integration fact of another Stage never enters this Stage's
+    // cohort, so the addressed Stage's succession chain never has to "explain" a
+    // foreign Stage's generation (and can never fail closed on one).
+    if (scope.stageId !== stageId) continue;
     if (fact.scope?.task_id !== undefined) laneFail('RESULT_INVALID', 'integration Git fact must be Slice-scoped, not Task-scoped');
     ensureNormalAcceptedBinding(fact, 'integration Git fact');
     const planBinding = isObject(fact.plan_binding) ? (fact.plan_binding as Record<string, unknown>) : undefined;
@@ -1545,8 +2295,12 @@ function evaluateExecutionReady(value: unknown): boolean {
   // current-generation Integration fact. Without a supplied graph — and for every
   // fact set that carries no resolvable relation — the untouched legacy fallback
   // applies (the owner decides that, not the lane).
+  let succession: PlanSuccession | undefined;
   if (graph !== undefined) {
-    resolveCurrentAcceptedPlanSuccession(relationFacts, graph, 'execution_milestone');
+    // The resolved succession is RETAINED (S93-H-T01): the narrow carry leg's
+    // strict-older membership question is answered by this ONE owner, never by a
+    // second chain walk.
+    succession = resolveCurrentAcceptedPlanSuccession(relationFacts, graph, 'execution_milestone');
   }
 
   // 3) Current-generation integration (order-independent): a Slice counts as
@@ -1568,28 +2322,130 @@ function evaluateExecutionReady(value: unknown): boolean {
     }
   }
 
-  // 3a) (FM C3 §2.0 impact closure) A historical cohort is resolved through the
-  //     RAW replan-impact facts the caller supplied (previous / candidate
-  //     accepted-Plan projection facts + completed Task ids + reliable
-  //     accepted-outcome evidence). The ONE impact owner classifies; the lane
-  //     only re-closes every root / scope / current-graph / Git / ref / digest
-  //     binding. No facts supplied → the per-Slice historical PLAN_GAP applies.
-  const historicalResolution =
-    graph !== undefined && historicalCohorts.size > 0 && input.replanImpact !== undefined
-      ? resolveHistoricalIntegrations(input.replanImpact, graph, stageId, gitRoot, integratedBasis, historicalCohorts, relationFacts)
+  // 3a) (S93-H-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg`) The FIRST proof
+  //     form of an unchanged older integration: the ONE sufficient-condition
+  //     narrow carry leg, which needs NO caller input. EVERY integration fact of
+  //     the Slice must bind a STRICTLY OLDER generation of the SAME succession
+  //     chain, and the Slice's closed obligation fingerprint must be
+  //     field-for-field EQUAL between that fact-bound generation and the CURRENT
+  //     accepted generation — both sides read from the EXACT digest-verified Plan
+  //     blob at each generation's own `plan_acceptance` Git basis (never the
+  //     worktree file). It runs BEFORE the §2.0 full projection: a provably
+  //     unchanged obligation never needs the pairwise proof.
+  const narrowCarry =
+    graph !== undefined && historicalCohorts.size > 0 && input.replanImpact === undefined
+      ? resolveNarrowCarryLeg({
+          current: {
+            planRef: graph.accepted_plan_ref,
+            planDigest: graph.accepted_plan_digest,
+            basisHead: readAcceptedPlanReaderProvenance(graph)?.git_basis_head,
+          },
+          succession,
+          facts: relationFacts,
+          stageId,
+          gitRoot,
+          consumerBasis: integratedBasis,
+          historicalCohorts,
+        })
       : undefined;
 
+  // 3b) (FM C3 §2.0 impact closure / S97 H-1..H-7) A historical cohort the narrow
+  //     leg cannot carry is resolved through the ONE §2.0 impact classification:
+  //       - a caller-supplied RAW `replanImpact` keeps its existing path (the lane
+  //         only re-closes every root / scope / current-graph / Git / ref / digest
+  //         binding);
+  //       - otherwise the public full-projection derivation entry
+  //         (`execute/slice-proof-projection.ts`) mechanically derives the SAME
+  //         closed input from durable facts + the two EXACT digest-verified Plan
+  //         blobs and their own Git-basis Map / Authority bytes — caller zero
+  //         input, no hand-assembly, no silent `unknown`. The derived input then
+  //         goes through the SAME re-closure and the SAME single impact owner.
+  //     A derivation that cannot prove an input leaves the existing per-Slice
+  //     typed gap in place (its unprovable input is appended there), never a
+  //     guessed carry-forward.
+  let historicalResolution: ReadonlyMap<string, HistoricalIntegrationOutcome> | undefined;
+  let fullProjectionFailure: string | undefined;
+  if (graph !== undefined && historicalCohorts.size > 0) {
+    if (input.replanImpact !== undefined) {
+      historicalResolution = resolveHistoricalIntegrations(
+        input.replanImpact,
+        graph,
+        stageId,
+        gitRoot,
+        integratedBasis,
+        historicalCohorts,
+        relationFacts,
+      );
+    } else if ([...historicalCohorts.keys()].some((sliceId) => narrowCarry?.get(sliceId)?.kind !== 'carried')) {
+      const cycleId = resolveAcceptedGenerationCycle(
+        relationFacts,
+        stageId,
+        graph.accepted_plan_ref,
+        graph.accepted_plan_digest,
+      );
+      if (gitRoot === undefined) {
+        fullProjectionFailure =
+          'no canonical gitRoot read basis was supplied, so neither generation exact Plan blob can be read for the §2.0 full projection';
+      } else if (cycleId === undefined) {
+        fullProjectionFailure =
+          'the unique delivery cycle of the current accepted generation cannot be resolved from the durable plan_acceptance relation, so the full projection has no (stage, cycle) relation to read';
+      } else {
+        try {
+          const derived = deriveSliceProofImpact({ gitRoot, facts: relationFacts, stageId, cycleId });
+          // The DERIVED projection is the READ-FACE conclusion: a `carried`
+          // answer only stands once the SAME produced-output availability owner
+          // proves the historical output usable in this consumer execution basis
+          // (the submitted raw-impact path above keeps its own barrier-owned
+          // availability, and the read faces never submit one).
+          historicalResolution = proveDerivedHistoricalOutputUsable(
+            resolveHistoricalIntegrations(
+              derived.impact,
+              graph,
+              stageId,
+              gitRoot,
+              integratedBasis,
+              historicalCohorts,
+              relationFacts,
+            ),
+            graph,
+            relationFacts,
+            gitRoot,
+            integratedBasis,
+          );
+        } catch (error) {
+          if (error instanceof SliceProofProjectionError) {
+            fullProjectionFailure = `${error.code}: ${error.message}`;
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
+  }
+
   // 4) Per-Slice readiness (pure / mixed / implementation classification).
-  return planned.every((sliceId) => evaluatePlannedSliceReady(
-    sliceId,
-    graph,
-    relationFacts,
-    gitRoot,
-    integratedBasis,
-    integrated,
-    historicalCohorts,
-    historicalResolution,
-  ));
+  const slices = planned.map((sliceId) => {
+    const outcome = evaluatePlannedSliceOutcome(
+      sliceId,
+      graph,
+      relationFacts,
+      gitRoot,
+      integratedBasis,
+      integrated,
+      historicalCohorts,
+      historicalResolution,
+      narrowCarry,
+      fullProjectionFailure,
+    );
+    return outcome === 'ready'
+      ? { slice_id: sliceId, ready: true as const }
+      : { slice_id: sliceId, ready: false as const, reason: outcome };
+  });
+  return {
+    state: 'EXECUTION_READY_FOR_REVIEW',
+    ready: slices.every((slice) => slice.ready),
+    slices,
+  };
 }
 
 /**
@@ -1600,12 +2456,12 @@ function evaluateExecutionReady(value: unknown): boolean {
  * requires the integration fact for every planned Slice.
  */
 export function isExecutionReadyForReview(value: unknown): boolean {
-  return evaluateExecutionReady(value);
+  return evaluateExecutionReadiness(value).ready;
 }
 
 /** Assert and return the closed Stage execution milestone. */
 export function assertExecutionReadyForReview(value: unknown): 'EXECUTION_READY_FOR_REVIEW' {
-  if (!evaluateExecutionReady(value)) {
+  if (!evaluateExecutionReadiness(value).ready) {
     laneFail('RESULT_INVALID', 'EXECUTION_READY_FOR_REVIEW requires every implementation-missing planned Slice to be INTEGRATED and every pure/mixed EXISTING_SEAM obligation to be re-proven at the current integrated snapshot basis');
   }
   return 'EXECUTION_READY_FOR_REVIEW';
@@ -1613,10 +2469,25 @@ export function assertExecutionReadyForReview(value: unknown): 'EXECUTION_READY_
 
 /** Explicit readiness view for the stage-level barrier. */
 export function checkExecutionReadyForReview(value: unknown): { readonly state: LaneMilestone; readonly ready: boolean } {
+  const view = evaluateExecutionReadiness(value);
   return {
-    state: 'EXECUTION_READY_FOR_REVIEW',
-    ready: evaluateExecutionReady(value),
+    state: view.state,
+    ready: view.ready,
   };
+}
+
+/**
+ * (S93-A-T01 / PO-S93-A-01, PO-S93-A-02) The read-only Stage readiness view.
+ *
+ * It is the SAME judgement `isExecutionReadyForReview` / `assertExecutionReadyForReview`
+ * / `checkExecutionReadyForReview` expose — one evaluation, no second classifier —
+ * reporting additionally WHICH planned Slice is not ready and the outcome token
+ * the judgement produced for it. Every typed failure (unknown input field, an
+ * omitted planned Slice, an unprovable seam / historical cohort, …) keeps its
+ * existing code and message.
+ */
+export function describeExecutionReadyForReview(value: unknown): ExecutionReadinessView {
+  return evaluateExecutionReadiness(value);
 }
 
 /** Aliases for generic lane consumers. */

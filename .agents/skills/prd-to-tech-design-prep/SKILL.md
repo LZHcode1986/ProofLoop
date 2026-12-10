@@ -11,14 +11,14 @@ disable-model-invocation: true
 - 定位: 统一 Propose 内按需加载的澄清方法（不拥有独立 phase，不做独立 phase checkpoint，不发独立完成 Gate）
 - Prerequisite: PRD contribution 就绪，且存在阻塞 Propose 架构步骤的产品级技术问题
 - Completion: 澄清结果并入同一 Propose；最终完成信号仍是 `PROPOSE_READY`
-- Handoff: 澄清产物直接作为 `prd-to-ai-architecture` 的输入；用户确认不是本方法的前置
-- Rollback: 澄清结果需要修改时继续本方法；PRD 本身需要修改时回到 `ai-structured-prd`
+- Handoff: 澄清产物直接作为 `tech-spec` 的输入；用户确认不是本方法的前置
+- Rollback: 澄清结果需要修改时继续本方法；PRD 本身需要修改时回到 `prd`
 
 Prepare the transition from a PRD contribution that is ready to technical design without forcing non-technical users to write architecture. Convert product facts into plain-language technical clarification questions, glossary explanations, and a clean handoff brief for a later technical design workflow.
 
 ## Use after PRD contribution is ready
 
-This method assumes the PRD contribution or PRD Context already exists inside the current Propose. If the user still has only a rough idea or an unreviewed PRD, use the PRD-building/review workflow first (`ai-structured-prd`).
+This method assumes the PRD contribution or PRD Context already exists inside the current Propose. If the user still has only a rough idea or an unreviewed PRD, use the PRD-building/review workflow first (`prd`).
 
 ## Core boundaries
 
@@ -29,7 +29,7 @@ Do:
 - Identify domain terminology conflicts.
 - Use scenario pressure tests for ambiguous roles, data visibility, permissions, fallback behavior, and integrations.
 - Produce a technical design input brief that another AI or developer can use.
-- Hand off to `prd-to-ai-architecture` if the conversation moves into architecture trade-offs, framework choices, data ownership, API contracts, or state design.
+- Hand off to `tech-spec` if the conversation moves into architecture trade-offs, framework choices, data ownership, API contracts, or state design.
 
 Do not:
 - Choose a framework, database, hosting provider, architecture pattern, schema, or API contract unless the user explicitly asks to proceed into technical design.
@@ -75,8 +75,8 @@ Do not:
    - This is not an architecture document; it is input for one.
 
 7. **Propose 内交接**
-   - 澄清产物并入同一 Propose，直接作为 `prd-to-ai-architecture` 的输入；不产生独立 phase checkpoint，也不需要用户为澄清单独确认。
-   - 用户要求修改澄清结果时继续本方法；PRD 需要修改时回到 `ai-structured-prd`。
+   - 澄清产物并入同一 Propose，直接作为 `tech-spec` 的输入；不产生独立 phase checkpoint，也不需要用户为澄清单独确认。
+   - 用户要求修改澄清结果时继续本方法；PRD 需要修改时回到 `prd`。
    - 本方法不发独立完成信号；Propose 的最终完成信号是 `PROPOSE_READY`。
 
 ## Output options
@@ -96,7 +96,7 @@ Output:
 2. Glossary and term conflicts.
 3. Scenario pressure tests used.
 4. Technical Design Input Brief.
-5. Recommended next step: continue in the same Propose (prd-to-ai-architecture produces the tech-spec package), or return to PRD review (ai-structured-prd).
+5. Recommended next step: continue in the same Propose (the `tech-spec` role produces the tech-spec package), or return to PRD review (`prd`).
 
 ## Question format
 

@@ -2,8 +2,8 @@
  * @proofloop/runtime — Researcher / Prototype one-shot message family
  * single-source envelope (S15-D-T02 / PO-S15-D-02).
  *
- * Wires the canonical one-shot message shapes of `.agents/contracts/brain/
- * research.md` and `.agents/contracts/brain/prototype.md` through the
+ * Wires the canonical one-shot message shapes of
+ * `.agents/contracts/brain/shared/research.md` and `.agents/contracts/brain/shared/prototype.md` through the
  * S15-A-T01 envelope mechanism as the SINGLE live schema: canonical
  * closed-set declarations plus a same-source construct/validate pair per
  * shape, executed by the same mechanism (construct output always passes
@@ -168,7 +168,7 @@ export const RESEARCHER_RESULT_NORMAL_SCHEMA = defineEnvelopeSchema({
   fields: [
     { name: 'result', presence: 'required', kind: { kind: 'enum', values: [...RESEARCHER_RESULT_VALUES] } },
     { name: 'producer', presence: 'required', kind: { kind: 'enum', values: [...RESEARCHER_PRODUCER_VALUES] } },
-    { name: 'hard_part_id', presence: 'required', kind: { kind: 'string' } },
+    { name: 'hard_part_id', presence: 'optional', kind: { kind: 'string' } },
     { name: 'findings', presence: 'required', kind: { kind: 'string' } },
     { name: 'sources', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
     { name: 'conclusion', presence: 'required', kind: { kind: 'string' } },
@@ -193,7 +193,7 @@ export const RESEARCHER_ROUTE_SCHEMA = defineEnvelopeSchema({
       kind: { kind: 'enum', values: [...RESEARCHER_ROUTE_CODE_PAIRS.map(([, subtype]) => subtype)] },
     },
     { name: 'finding_id', presence: 'optional', kind: { kind: 'string' } },
-    { name: 'hard_part_id', presence: 'required', kind: { kind: 'string' } },
+    { name: 'hard_part_id', presence: 'optional', kind: { kind: 'string' } },
     { name: 'evidence', presence: 'required', kind: { kind: 'string' } },
     { name: 'reason', presence: 'required', kind: { kind: 'string' } },
     { name: 'suggested_owner', presence: 'required', kind: { kind: 'enum', values: [...RESEARCHER_SUGGESTED_OWNERS] } },

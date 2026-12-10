@@ -155,7 +155,14 @@ export function deriveEnginePublicationProvenance(input: {
  */
 export function assertLegalTargetRoot(targetRoot: string, canonicalRoot: string): { readonly git_root: string } {
   if (!isNonEmptyString(targetRoot)) fail('ADMISSION.REQUEST_INVALID', 'target root must be a non-empty path');
-  if (!isNonEmptyString(canonicalRoot)) fail('ADMISSION.REQUEST_INVALID', 'canonical root must be a non-empty path');
+  // S53-A-T01 / PO-S53-A-01: the canonical root side is a LOCATOR value supplied
+  // by the flow/Host context. Its refusals name that locator value explicitly so
+  // an illegal locator (empty / non-toplevel / unresolvable) is never readable as
+  // a target-root identity failure. Message layer only: the closed code set and
+  // every judgment stay byte-identical.
+  if (!isNonEmptyString(canonicalRoot)) {
+    fail('ADMISSION.REQUEST_INVALID', 'the supplied canonical root locator value must be a non-empty path');
+  }
 
   // (1) identity: exact Git toplevel.
   let gitRoot: string;
@@ -180,7 +187,7 @@ export function assertLegalTargetRoot(targetRoot: string, canonicalRoot: string)
   try {
     canonicalGitRoot = resolveExactGitToplevel(canonicalRoot);
   } catch {
-    fail('ADMISSION.REQUEST_INVALID', `canonical root is not the exact Git toplevel of a worktree: ${canonicalRoot}`);
+    fail('ADMISSION.REQUEST_INVALID', `the supplied canonical root locator value is not the exact Git toplevel of a worktree: ${canonicalRoot}`);
   }
   let targetReal: string;
   let canonicalReal: string;
@@ -188,7 +195,7 @@ export function assertLegalTargetRoot(targetRoot: string, canonicalRoot: string)
     targetReal = fs.realpathSync(gitRoot);
     canonicalReal = fs.realpathSync(canonicalGitRoot);
   } catch {
-    fail('ADMISSION.ROOT_UNIDENTIFIABLE', `cannot resolve realpaths for target/canonical roots: ${gitRoot} / ${canonicalGitRoot}`);
+    fail('ADMISSION.ROOT_UNIDENTIFIABLE', `cannot resolve realpaths for the target root / the supplied canonical root locator value: ${gitRoot} / ${canonicalGitRoot}`);
   }
   if (targetReal !== canonicalReal && sameGitCommonRepository(gitRoot, canonicalGitRoot)) {
     fail('ADMISSION.ROOT_CANONICAL', `target root is not the canonical root itself but shares the canonical root's Git common repository (a lane/worktree of the canonical engineering repo is not an isolated target root): ${gitRoot}`);

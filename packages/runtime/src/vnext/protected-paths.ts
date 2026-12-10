@@ -21,7 +21,17 @@ export interface ProtectedScopeInput {
   readonly protectedRoots: readonly string[];
 }
 
-export const CANONICAL_PROTECTED_ROOTS: readonly string[] = ['.proofloop', '.git', 'delivery/archive'] as const;
+export const CANONICAL_PROTECTED_ROOTS: readonly string[] = [
+  '.proofloop',
+  '.git',
+  'delivery/archive',
+  // `delivery/archive` also carries the current Map archive face
+  // (`project-stage-map-<NN>.md`, ADR-045): only the controlled `map-archive`
+  // pure-rename transaction may create a NEW numbered destination there.
+  // `delivery/stage-map-archive` is the ADR-044 legacy generation-directory
+  // root: a historical snapshot, read-only for EVERY writer.
+  'delivery/stage-map-archive',
+] as const;
 
 function fail(code: VNextHandoffError['code'], message: string): never {
   throw new VNextHandoffError(code, message);

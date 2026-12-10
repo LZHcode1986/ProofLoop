@@ -1,5 +1,5 @@
 /**
- * HUMAN_REQUIRED condition oracle (A4 / .agents/contracts/framework/runtime.md#/entities/human-required-condition).
+ * HUMAN_REQUIRED condition oracle (A4 / .agents/contracts/brain/automation/runtime.md#/entities/human-required-condition).
  *
  * Pure projection predicate — NO durable open fact is created. The durable
  * basis of a HUMAN_REQUIRED condition is the Brain arbitration event: an
@@ -10,14 +10,23 @@
  * WITHOUT closing the condition); the ONLY durable close is a Finding-level
  * `human_required_resolution` relation (REPLAN / RESUME).
  *
- * `resolveHumanRequiredConditions(facts, { currentCycleId })` returns the
- * OPEN conditions whose origin belongs to the current relevant delivery
- * cycle. Consumers:
- *   - status L1 `human_required` counter = distinct OPEN Finding count
- *     (deriveStageAnomalyCounters);
- *   - status L2 affected-work projection (semantic_owner / waiting_for);
- *   - PROJECT_READY terminal guard (no open HUMAN_REQUIRED condition in the
- *     cycle being terminated → materialize; otherwise no-write).
+ * `resolveHumanRequiredConditions(facts, { currentCycleId })` returns ALL OPEN
+ * conditions over the durable fact set — the PROJECT-WIDE blocking set
+ * (.agents/contracts/brain/automation/runtime.md#/entities/human-required-condition:
+ * an unresolved human decision blocks the completion conclusion regardless of
+ * the delivery generation that originated it; rulings C1–C5 / PO-S49-B-03).
+ * `currentCycleId` is an ATTRIBUTION hint only: every returned condition carries
+ * its own `originCycle`, and a caller that needs a per-generation COUNT groups
+ * on it itself. It never removes a condition from the blocking set.
+ * Consumers:
+ *   - status L1 `human_required` counter = distinct OPEN Finding count OF THE
+ *     CURRENT GENERATION (`countOpenHumanRequiredFindings` groups by
+ *     `originCycle`; the counter never decides completion);
+ *   - status L2 affected-work projection (semantic_owner / waiting_for), which
+ *     lists the project-wide set;
+ *   - PROJECT_READY terminal guard (any open HUMAN_REQUIRED condition blocks the
+ *     terminal → no-write; the condition set is project-scoped, so a historical
+ *     generation's unresolved decision cannot be silently outrun).
  *
  * The origin validation is the own-generation historical-origin predicate
  * (Authority F2): it is rebuilt purely from durable facts on restart — never
@@ -225,12 +234,28 @@ export function uniqueFindingClassification(
       isHistoricallyValidDisposition(d, finding, facts),
   );
   if (accepted.length === 0) return undefined;
+  return uniqueAcceptedRouteCode(accepted);
+}
+
+/**
+ * The classification SET SEMANTICS alone (Authority F1), over the ACCEPTED
+ * dispositions the caller already scoped: distinct `accepted_route_code` == 1
+ * → that route; same-route duplicates collapse; distinct > 1 → `undefined`
+ * (ambiguity, fail closed — never pick one, never newest-wins).
+ *
+ * Extracted from `uniqueFindingClassification` so every consumer of the SAME
+ * rule — the HUMAN_REQUIRED origin / replan counter (which additionally filter
+ * by historical validity) and the CV currentness exclusion predicates, which
+ * classify the dispositions bound to one finding BEFORE any of them may
+ * exclude a round (S93-F-T02 / PO-S93-F-03) — uses ONE implementation.
+ */
+export function uniqueAcceptedRouteCode(dispositions: readonly MesFactEnvelope[]): string | undefined {
   const distinct = new Set<string>();
-  for (const d of accepted) {
+  for (const d of dispositions) {
     if (typeof d.accepted_route_code === 'string') distinct.add(d.accepted_route_code);
   }
   if (distinct.size > 1) return undefined; // classification ambiguity → fail closed
-  return [...distinct][0];
+  return distinct.size === 1 ? [...distinct][0] : undefined;
 }
 
 /**
@@ -240,9 +265,10 @@ export function uniqueFindingClassification(
  *   1. F has at least one historically-valid ACCEPTED USER_DECISION_REQUIRED
  *      disposition (origin), and the F1 set semantics yield the single
  *      USER_DECISION_REQUIRED classification (no ambiguity);
- *   2. origin delivery_cycle_id == current relevant cycle (when
- *      `currentCycleId` is supplied; conditions from other cycles are
- *      historical / auditable and never pollute the current counter);
+ *   2. the condition is NOT filtered by delivery generation: the returned set is
+ *      PROJECT-SCOPED and every condition reports its own origin generation
+ *      (`originCycle`). `currentCycleId` is attribution only and never removes a
+ *      condition (S49-B-T01 / PO-S49-B-03);
  *   3. no valid Finding-level `human_required_resolution` closes F.
  */
 
@@ -396,7 +422,7 @@ export function resolveHumanRequiredResolutionLegalityError(
 
 export function resolveHumanRequiredConditions(
   facts: readonly MesFactEnvelope[],
-  opts: { currentCycleId?: string } = {},
+  _opts: { currentCycleId?: string } = {},
 ): HumanRequiredOpenCondition[] {
   const findings = facts.filter((f) => f.fact_kind === 'finding');
   const dispositions = facts.filter((f) => f.fact_kind === 'finding_disposition');
@@ -419,7 +445,11 @@ export function resolveHumanRequiredConditions(
       .sort((a, b) => (a.fact_id < b.fact_id ? -1 : a.fact_id > b.fact_id ? 1 : 0));
     if (qualifying.length === 0) continue;
     const originCycle = qualifying[0].plan_binding !== undefined ? (qualifying[0].plan_binding as MesPlanBinding).delivery_cycle_id : undefined;
-    if (opts.currentCycleId !== undefined && originCycle !== opts.currentCycleId) continue; // historical cycle
+    // (S49-B-T01 / PO-S49-B-03) PROJECT-SCOPED blocking set: the generation that
+    // originated a condition is REPORTED (`originCycle`) but never filters the
+    // blocking judgement — an unresolved human decision of ANY generation blocks
+    // the completion conclusion. A caller that needs a per-generation COUNT
+    // groups on `originCycle` itself (`countOpenHumanRequiredFindings`).
     const resolved = resolutions.some(
       (r) => r.source_finding_ref === finding.fact_id && resolveHumanRequiredResolutionLegalityError(r, facts) === undefined,
     );
@@ -433,10 +463,21 @@ export function resolveHumanRequiredConditions(
   return open.sort((a, b) => (a.finding.fact_id < b.finding.fact_id ? -1 : a.finding.fact_id > b.finding.fact_id ? 1 : 0));
 }
 
-/** distinct OPEN Finding count for the L1 `human_required` counter. */
+/**
+ * Distinct OPEN Finding count for the L1 `human_required` counter, restricted to
+ * ONE delivery generation.
+ *
+ * (S49-B-T01 / PO-S49-B-03) The grouping lives HERE and nowhere else: the
+ * blocking oracle (`resolveHumanRequiredConditions`) is project-scoped, and this
+ * counter is the ONE caller that needs the current generation's share. The
+ * count is an L1 observation — it never participates in the completion
+ * judgement (that reads the project-scoped set).
+ */
 export function countOpenHumanRequiredFindings(
   facts: readonly MesFactEnvelope[],
   currentCycleId: string | undefined,
 ): number {
-  return resolveHumanRequiredConditions(facts, { currentCycleId }).length;
+  return resolveHumanRequiredConditions(facts).filter(
+    (condition) => currentCycleId === undefined || condition.originCycle === currentCycleId,
+  ).length;
 }

@@ -43,7 +43,18 @@
  * and the MES_MAINTENANCE-only `maintenance_binding` as closed nested objects,
  * `verification_type` / `expected_result` / `execution_mode` reusing the
  * existing CV closed sets, executed by the same mechanism as a same-source
- * construct/validate pair.
+ * construct/validate pair. The dispatch closure (S62-E-T01 / PO-S62-E-01) also
+ * requires the Slice goal ref to resolve to the DISPATCHED Plan entry
+ * (`<thin_plan_ref>#<slice_id>`) and the bound PO pointer set (`po_ids`) to be
+ * non-empty, canonical and unique, so CV can never be dispatched with an
+ * unaddressable goal or an ambiguous PO set.
+ *
+ * It also owns the CV per-PO refutation closure (S62-E-T01 / PO-S62-E-01): the
+ * per-PO record declaration (`po_id` + closed `VERIFIED | FAILED`) and the ONE
+ * derivation over the dispatch `po_ids` plus the CV result's obligation-level
+ * lists, taken from the code-verifier template §逐 PO 反驳 / §允许的结果. It adds
+ * no message kind and rewrites no existing result rule: the existing
+ * `validateCvResult` stays the sole result schema source.
  *
  * It also owns the structured `worker_blocker` (S15-I-T01 / PO-S15-I-01): the
  * owner worker-template「允许结果」five-field closed set, where `route_code`
@@ -74,7 +85,7 @@ import {
   ACK_CONTINUATION_DISPOSITIONS,
 } from '../execute/task-result-ack';
 import type { TaskResultAck, TaskResultAckInput } from '../execute/task-result-ack';
-import { validateCvResult, CV_VERDICTS, CV_VERIFICATION_TYPES, CV_EXECUTION_MODES, CV_CLAIMED_ROUTE_CODES } from '../execute/cv-result';
+import { validateCvResult, validateCvResultReceipt, CV_VERDICTS, CV_VERIFICATION_TYPES, CV_EXECUTION_MODES, CV_CLAIMED_ROUTE_CODES } from '../execute/cv-result';
 export { CV_RESULT_FIELDS } from '../execute/cv-result';
 import type { CvResultEnvelope } from '../execute/cv-result';
 import {
@@ -86,7 +97,8 @@ import {
 import { validateMesFactEnvelope } from '../mes/validate';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { isCanonicalRootRelativeRef } from '../mes/binding';
-import { MES_ROUTE_CODES, MES_RESUME_TARGETS } from '../mes/types';
+import { MES_ROUTE_CODES, MES_RESUME_TARGETS, CV_PO_REFUTATION_STATUSES } from '../mes/types';
+import type { CvPoRefutation } from '../mes/types';
 import type { MesFactEnvelope, MesRouteCode } from '../mes/types';
 
 // ---------------------------------------------------------------------------
@@ -129,7 +141,7 @@ export const ACK_LEGAL_COMBINATIONS: readonly (readonly [string, string])[] = [
 /**
  * Closed `worker_blocker` `route_code` set: DERIVED from the existing MES
  * route-code owner (`mes/types.ts` MES_ROUTE_CODES; pointer
- * `.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract`)
+ * `.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract`)
  * minus the owner-declared `AUTHORITY_GAP` exclusion — a Worker never claims
  * Product→Technical `AUTHORITY_GAP` (worker SKILL.md Forbidden actions). It is
  * derived at module load, never a copied literal list (single schema source).
@@ -185,6 +197,33 @@ function isPositiveInteger(value: unknown): string | null {
     ? null
     : 'Expected a positive integer';
 }
+
+/** Canonical accepted-Plan PO identity (same grammar as the bounded Plan reader). */
+function isCanonicalPoId(value: unknown): string | null {
+  return typeof value === 'string' && /^PO-[A-Z0-9-]+$/.test(value)
+    ? null
+    : 'Expected a canonical accepted-Plan PO identity (PO-[A-Z0-9-]+)';
+}
+
+/**
+ * A Plan-resolvable pointer: `<root-relative-plan-ref>#<identity>` — the same
+ * `<path>#<identity>` shape the Map / Plan pointers already use. A bare ref id
+ * never resolves to an accepted Plan entry and fails closed.
+ */
+function planEntryRefParts(value: unknown): { planRef: string; entry: string } | null {
+  if (isRootRelativeRef(value) !== null) return null;
+  const ref = value as string;
+  const hash = ref.indexOf('#');
+  if (hash <= 0 || hash === ref.length - 1) return null;
+  const planRef = ref.slice(0, hash);
+  const entry = ref.slice(hash + 1);
+  // The identity segment must be a single clean token (no nested fragments).
+  if (entry.includes('#')) return null;
+  return { planRef, entry };
+}
+
+/** Canonical Slice identity carried by a per-Slice evidence ref (`S<digits>-<GROUPS>`). */
+const SLICE_ATTRIBUTION_RE = /^S\d+-[A-Z]+(?:-[A-Z]+)?$/;
 
 // ---------------------------------------------------------------------------
 // TASK_RESULT_ACK schema — declared through the T01 mechanism (single
@@ -378,9 +417,18 @@ export const CV_DISPATCH_SCHEMA = defineEnvelopeSchema({
     { name: 'slice_id', presence: 'required', kind: { kind: 'string' } },
     { name: 'project_root', presence: 'required', kind: { kind: 'string' } },
     { name: 'thin_plan_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
-    { name: 'slice_goal_ref', presence: 'required', kind: { kind: 'string' } },
+    { name: 'slice_goal_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+    {
+      name: 'po_ids',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'check', check: isCanonicalPoId }, nonEmpty: true },
+    },
     { name: 'authority_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
-    { name: 'acceptance_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+    {
+      name: 'acceptance_refs',
+      presence: 'required',
+      kind: { kind: 'list', element: { kind: 'string' }, nonEmpty: true },
+    },
     {
       name: 'maintenance_binding',
       presence: cvDispatchMaintenanceBindingPresence,
@@ -426,6 +474,41 @@ export const CV_DISPATCH_MAINTENANCE_BINDING_FIELDS = declaredFieldNames(CV_DISP
 export const CV_DISPATCH_GIT_BASIS_FIELDS = declaredFieldNames(CV_DISPATCH_SCHEMA, 'git_basis');
 
 /**
+ * Cross-field closure of the CV dispatch — executed by BOTH construct and
+ * validate (one source): the Slice goal ref must resolve to the DISPATCHED Plan
+ * entry, i.e. exactly `<thin_plan_ref>#<slice_id>`, and the PO pointers are
+ * unique. A bare ref id, another Plan or another Slice never resolves, so the CV
+ * can never be dispatched with an unaddressable goal or an ambiguous PO set
+ * (code-verifier template §派发数据包 / §逐 PO 反驳).
+ */
+function assertCvDispatchClosure(envelope: EnvelopePayload): EnvelopePayload {
+  const goalRef = envelope.slice_goal_ref;
+  const expected = `${String(envelope.thin_plan_ref)}#${String(envelope.slice_id)}`;
+  const parts = planEntryRefParts(goalRef);
+  if (parts === null || parts.planRef !== envelope.thin_plan_ref || parts.entry !== envelope.slice_id) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      `cv_dispatch.slice_goal_ref ${JSON.stringify(goalRef)} must resolve to the dispatched Plan entry \`<thin_plan_ref>#<slice_id>\` (${JSON.stringify(expected)})`,
+      [{ path: 'cv_dispatch.slice_goal_ref', message: 'Slice goal ref must be `<thin_plan_ref>#<slice_id>`' }],
+    );
+  }
+  const poIds = envelope.po_ids as readonly string[];
+  if (new Set(poIds).size !== poIds.length) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'cv_dispatch.po_ids must not repeat a PO pointer',
+      [{ path: 'cv_dispatch.po_ids', message: 'Duplicate PO pointer' }],
+    );
+  }
+  return envelope;
+}
+
+/** The single closed-set executor shared by construct and validate (cv_dispatch). */
+function assertCvDispatchClosedSet(value: unknown): EnvelopePayload {
+  return assertCvDispatchClosure(CV_DISPATCH_SCHEMA.validate(value));
+}
+
+/**
  * `worker_blocker` single-source schema (worker-template「允许结果」): the
  * owner's five required structured-blocker fields. `route_code` /
  * `resume_target` reuse the existing MES closed-set owners (derived /
@@ -466,12 +549,12 @@ export const WORKER_BLOCKER_FIELDS = declaredFieldNames(WORKER_BLOCKER_SCHEMA);
  * and preserves every binding value byte for byte.
  */
 export function constructCvDispatchEnvelope(input: unknown): EnvelopePayload {
-  return CV_DISPATCH_SCHEMA.construct(input);
+  return assertCvDispatchClosedSet(CV_DISPATCH_SCHEMA.construct(input));
 }
 
-/** Receive-side check: the same owner declaration is the sole schema source. */
+/** Receive-side check: the same owner declaration + closure is the sole schema source. */
 export function validateCvDispatchEnvelope(value: unknown): EnvelopePayload {
-  return CV_DISPATCH_SCHEMA.validate(value);
+  return assertCvDispatchClosedSet(value);
 }
 
 // --- worker_blocker (S15-I-T01 / PO-S15-I-01) ---
@@ -491,3 +574,203 @@ export function constructWorkerBlockerEnvelope(input: unknown): EnvelopePayload 
 export function validateWorkerBlockerEnvelope(value: unknown): EnvelopePayload {
   return WORKER_BLOCKER_SCHEMA.validate(value);
 }
+
+// --- CV per-PO refutation (S62-E-T01 / PO-S62-E-01) ---
+//
+// The verification side of the Plan↔Execute field contract: the CV must refute
+// EVERY bound PO and the result must distinguish the CHECKED POs from the FAILED
+// POs. The owner texts are the code-verifier template §逐 PO 反驳 (record fields /
+// closed statuses / which obligation-level lists the closure reads) and
+// §允许的结果 (the two obligation-level lists the existing `validateCvResult`
+// already bounds). This module executes ONE closure over them — no second result
+// schema, no new message kind, no MES/Git/file write.
+
+/**
+ * Closed per-PO refutation statuses + record of the code-verifier template
+ * §逐 PO 反驳. The tuple is DECLARED ONCE, in the MES durable envelope owner
+ * (`mes/types.ts`), because the durable `result` fact carries the record; this
+ * module imports it for the declaration below and re-exports the SAME tuple as
+ * the CV-side same-source entry (no second hand-maintained copy, and no
+ * validate → envelope import edge).
+ */
+export { CV_PO_REFUTATION_STATUSES } from '../mes/types';
+export type { CvPoRefutation, CvPoRefutationStatus } from '../mes/types';
+
+/**
+ * The per-PO refutation record — ONE declaration executed by the same mechanism
+ * for construct (derivation self-check) and validate (received content).
+ */
+export const CV_PO_REFUTATION_SCHEMA = defineEnvelopeSchema({
+  name: 'cv_po_refutation',
+  fields: [
+    { name: 'po_id', presence: 'required', kind: { kind: 'check', check: isCanonicalPoId } },
+    { name: 'status', presence: 'required', kind: { kind: 'enum', values: [...CV_PO_REFUTATION_STATUSES] } },
+  ],
+});
+
+/** Closed per-PO refutation field-name set (derived from the declaration above). */
+export const CV_PO_REFUTATION_FIELDS = declaredFieldNames(CV_PO_REFUTATION_SCHEMA);
+
+/**
+ * The obligation-level lists the per-PO closure reads (template §逐 PO 反驳):
+ * the dispatch's PO pointers plus the CV result's checked / failed obligation
+ * lists. Declared, not copied: the closure below consumes exactly these.
+ */
+export const CV_PO_REFUTATION_INPUT_FIELDS = ['po_ids', 'acceptance_refs_checked', 'failed_acceptance_refs'] as const;
+
+/** The derived per-PO refutation set of one CV session (dispatch order preserved). */
+export interface CvPoRefutationDerivation {
+  readonly po_refutations: readonly CvPoRefutation[];
+}
+
+/**
+ * Receive-side check of one per-PO refutation record (same declaration the
+ * derivation emits through).
+ *
+ * @throws {EnvelopeValidationError} on any closed-set violation.
+ */
+export function validateCvPoRefutation(value: unknown): CvPoRefutation {
+  return CV_PO_REFUTATION_SCHEMA.validate(value) as unknown as CvPoRefutation;
+}
+
+/**
+ * Derive the per-PO refutation outcome from the dispatch's PO pointers and the
+ * CV result's obligation-level lists — the SAME closure for construct and
+ * recheck (single source), fail-closed:
+ *
+ *   - every bound PO pointer is canonical, unique and present in
+ *     `acceptance_refs_checked` (an unrefuted bound PO can never read VERIFIED);
+ *   - every PO-shaped entry of `acceptance_refs_checked` / `failed_acceptance_refs`
+ *     belongs to the bound set (a foreign or smuggled PO id is not a basis);
+ *   - `PASS` carries no failed obligation; `FINDINGS` carries at least one
+ *     (the existing `validateCvResult` already closes `failed_acceptance_refs ⊆
+ *     acceptance_refs_checked`, so the closure reuses it instead of re-checking).
+ *
+ * @throws {EnvelopeValidationError} on any closure violation.
+ */
+export function deriveCvPoRefutations(input: unknown): CvPoRefutationDerivation {
+  const received = (input ?? {}) as { po_ids?: unknown; cv_result?: unknown };
+  const poIds = received.po_ids;
+  if (!Array.isArray(poIds) || poIds.length === 0) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'cv_po_refutation.po_ids must be the non-empty bound PO pointer set of the dispatch',
+      [{ path: 'cv_po_refutation.po_ids', message: 'Expected the dispatch PO pointer set' }],
+    );
+  }
+  poIds.forEach((poId, index) => {
+    const problem = isCanonicalPoId(poId);
+    if (problem !== null) {
+      throw new EnvelopeValidationError('RESULT_INVALID', `cv_po_refutation.po_ids[${index}]: ${problem}`, [
+        { path: `cv_po_refutation.po_ids[${index}]`, message: problem },
+      ]);
+    }
+  });
+  const bound = new Set(poIds as readonly string[]);
+  if (bound.size !== poIds.length) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'cv_po_refutation.po_ids must not repeat a bound PO pointer',
+      [{ path: 'cv_po_refutation.po_ids', message: 'Duplicate PO pointer' }],
+    );
+  }
+
+  // The existing CV result validator is the sole schema source of the result.
+  // Shape selects the rule: a frozen legacy receipt (either removed key
+  // present) is validated by the old recheck rule, exactly like the receive
+  // side; the per-PO closure therefore also sees a bound-PO legacy receipt.
+  const result = validateCvResultReceipt(received.cv_result);
+  const checked = result.acceptance_refs_checked;
+  for (const poId of checked) {
+    if (/^PO-/.test(poId) && !bound.has(poId)) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `cv_po_refutation.po_ids: checked PO ${JSON.stringify(poId)} is not a bound PO pointer of the dispatch`,
+        [{ path: 'cv_po_refutation.po_ids', message: `Unbound PO id ${poId}` }],
+      );
+    }
+  }
+  for (const poId of poIds as readonly string[]) {
+    if (!checked.includes(poId)) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `cv_po_refutation.po_ids: bound PO ${JSON.stringify(poId)} is missing from acceptance_refs_checked (unrefuted PO)`,
+        [{ path: 'cv_po_refutation.po_ids', message: `Unrefuted bound PO ${poId}` }],
+      );
+    }
+  }
+  for (const failedRef of result.failed_acceptance_refs) {
+    if (/^PO-/.test(failedRef) && !bound.has(failedRef)) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `cv_po_refutation.po_ids: failed PO ${JSON.stringify(failedRef)} is not a bound PO pointer of the dispatch`,
+        [{ path: 'cv_po_refutation.po_ids', message: `Unbound failed PO ${failedRef}` }],
+      );
+    }
+  }
+  if (result.verdict === 'PASS' && result.failed_acceptance_refs.length > 0) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'cv_po_refutation: a PASS result must not carry a failed obligation',
+      [{ path: 'cv_po_refutation.po_ids', message: 'PASS requires an empty failed set' }],
+    );
+  }
+  if (result.verdict === 'FINDINGS' && result.failed_acceptance_refs.length === 0) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'cv_po_refutation: a FINDINGS result requires at least one failed obligation',
+      [{ path: 'cv_po_refutation.po_ids', message: 'FINDINGS requires a failed entry' }],
+    );
+  }
+
+  const failed = new Set(result.failed_acceptance_refs);
+  const poRefutations = (poIds as readonly string[]).map((poId) =>
+    CV_PO_REFUTATION_SCHEMA.validate({
+      po_id: poId,
+      status: failed.has(poId) ? 'FAILED' : 'VERIFIED',
+    }) as unknown as CvPoRefutation,
+  );
+  return { po_refutations: poRefutations };
+}
+
+/**
+ * Presence of the `po_refutations` MES payload claimant.
+ *
+ * The Slice dispatch's PO binding decides it — ONE closed record per bound PO is
+ * REQUIRED on a PO-bound dispatch, and a submitted record is FORBIDDEN on the
+ * unbound / legacy binding form — and that binding is Runtime-derived from the
+ * digest-verified accepted Plan, so no payload value can decide it (the
+ * `acceptance_refs_checked` list a legacy submission carries is not a PO
+ * binding). This declaration therefore states no static verdict of its own: the
+ * shape query renders a non-literal presence as `conditional`, and the MES
+ * closure (`assertCvPoRefutationClosure`) stays the acceptance authority.
+ */
+export const CV_PO_REFUTATIONS_PRESENCE: EnvelopePresenceCondition = () => 'optional';
+
+/**
+ * The payload-LAYER declaration link of the `po_refutations` claimant
+ * (contracts §1.1 嵌套闭集条款 ①③): the value's closed record members, the
+ * closed `VERIFIED | FAILED` status set and the claimant's presence all come
+ * from the SAME `CV_PO_REFUTATION_SCHEMA` declaration the construct/validate
+ * entry executes — no second field list, no second enum. The element rule
+ * reuses the schema's field declaration array BY REFERENCE.
+ */
+export const CV_PO_REFUTATIONS_PAYLOAD_DECLARATION = {
+  field: 'po_refutations',
+  nested: CV_PO_REFUTATION_SCHEMA.declaration.fields.map((field) => ({
+    name: field.name,
+    presence:
+      field.presence === 'required' || field.presence === 'optional' ? field.presence : ('conditional' as const),
+    kind: field.kind,
+  })),
+  attributes: [
+    {
+      name: 'po_refutations',
+      presence: CV_PO_REFUTATIONS_PRESENCE,
+      kind: {
+        kind: 'list' as const,
+        element: { kind: 'object' as const, fields: CV_PO_REFUTATION_SCHEMA.declaration.fields },
+      },
+    },
+  ],
+} as const;

@@ -3,8 +3,8 @@
  * owner: per-Task effective accepted outcome, Plan succession, direct
  * predecessor, Work lineage and accepted-outcome cross-check.
  *
- * Authority: `.agents/contracts/framework/execution.md#/entities/effective-outcome-currentness`,
- * `.agents/contracts/framework/execution.md#/entities/effective-outcome-read-side-owner`,
+ * Authority: `.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness`,
+ * `.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-read-side-owner`,
  * PRD FR-013 Case 10, 整改方案 §4–§6 (`effective-outcome.ts`),
  * `packages/runtime/test/fm-effective-outcome-currentness.test.ts` (RED→GREEN).
  *
@@ -16,7 +16,7 @@
  * successor barrier, dependency availability and Stage readiness MUST all
  * consume THIS owner — there is no second currentness algorithm anywhere.
  *
- * Resolution (.agents/contracts/framework/execution.md#/entities/effective-outcome-currentness / 整改方案 §4.3): per Task, walk the accepted
+ * Resolution (.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness / 整改方案 §4.3): per Task, walk the accepted
  * Plan succession from the CURRENT generation backward; inside each generation
  * resolve the effective Result by Work lineage (tip first, then predecessor
  * attempts); the first generation with a uniquely provable reliable Result wins
@@ -27,11 +27,26 @@ import type { MesFactEnvelope } from '../mes/types';
 import { MES_TASK_ID_RE } from '../mes/types';
 import { isExecuteResult, validateMesFactEnvelope } from '../mes/validate';
 import {
+  closedGitBasisShapeError,
   isCanonicalRootRelativeRef,
   resolveCanonicalAcceptanceRelation,
   resolveWorkLineageTips,
   workLineageKeyOf,
 } from '../mes/binding';
+// (S85-A-T01 / PO-S85-A-02..05, E2E-89 ②③④⑤) The ONE durable
+// `finding_disposition` carry relation of a bounded repair re-acceptance. The
+// write side (`execute.task_result.accept` / `finding.disposition`) consumes the
+// very same module, so the read side can never disagree with what was written.
+// It is a MEMBERSHIP relation over durable facts: `git_basis.head` equality is
+// an identity relation inside one Work attempt (every Result inherits the Work
+// basis), never an ordering key.
+import { resolveAttemptCarryCurrent } from './repair-disposition-carry';
+// (S52-A-T01 / PO-S52-A-01) The accepted_outcomes projection target is the
+// EXISTING closed classifier input shape (`ReplanAcceptedOutcomeInput`): this
+// owner projects INTO it and never re-declares a second accepted-outcome
+// schema. The import is type-only, so the runtime module graph is unchanged.
+import type { ReplanAcceptedOutcomeInput } from '../vnext/replan-impact';
+
 // (S23-B-T01 / B2) The lane work-id grammar lives in the leaf module
 // `./constants`, so this module no longer participates in the old
 // effective-outcome ↔ lane require cycle.
@@ -46,9 +61,9 @@ export const DURABLE_ACCEPTED_TASK_STATUS = 'TASK_COMPLETE' as const;
 
 /** Typed fail-closed error of the effective-outcome owner (nothing is guessed). */
 export class EffectiveOutcomeError extends Error {
-  public readonly code: 'INVALID_FACT' | 'AMBIGUOUS_WORK_LINEAGE' | 'AMBIGUOUS_PLAN_ACCEPTANCE';
+  public readonly code: 'INVALID_FACT' | 'AMBIGUOUS_WORK_LINEAGE' | 'AMBIGUOUS_PLAN_ACCEPTANCE' | 'UNPROJECTABLE_OUTCOME';
 
-  constructor(code: 'INVALID_FACT' | 'AMBIGUOUS_WORK_LINEAGE' | 'AMBIGUOUS_PLAN_ACCEPTANCE', message: string) {
+  constructor(code: 'INVALID_FACT' | 'AMBIGUOUS_WORK_LINEAGE' | 'AMBIGUOUS_PLAN_ACCEPTANCE' | 'UNPROJECTABLE_OUTCOME', message: string) {
     super(message);
     this.name = 'EffectiveOutcomeError';
     this.code = code;
@@ -65,20 +80,34 @@ function isObject(value: unknown): value is Record<string, unknown> {
  *
  * Every entry keeps its EXISTING input shape, and a genuine durable Planning fact
  * keeps proving itself through the COMPLETE `MesFactEnvelope` validation — nothing
- * here widens a durable rule. The one admitted exception is the Planning relation
- * the Evidence owner reconstructed from the exact Git-backed read
- * (`resolveEvidenceBindingViews`), which is source-qualified by identity and
- * carries sparse relation content on purpose (it never fabricates
- * `work_id` / `action_token` / `authority_refs` / `worktree` to pass the durable
- * gate).
+ * here widens a durable rule. The admitted exception is the Planning relation the
+ * Evidence owner reconstructed from the exact Git-backed read
+ * (`resolveEvidenceBindingViews`). Its guard is the owner's OBJECT-IDENTITY
+ * qualification (a module-private WeakSet), NOT a shape difference: a copy is a
+ * different object the owner never qualified. The rebuilt PVR view is deliberately
+ * sparse in the identity fields (no fabricated `work_id` / `action_token`); the
+ * rebuilt PA view IS shape-complete since the durable Planning basis narrowed to
+ * head-only (S79-A-T01), which is exactly why the durable shape may not be used as
+ * a guard.
+ *
+ * The durable route's input contract is durable facts — the facts read from the MES
+ * snapshot. Planning facts are NOT persistable: planning-owner.md
+ * planning-acceptance-succession says new PVR/PA are never written as MES durable
+ * facts and only retained legacy ones stay read-only compatible. So there is no
+ * production writer of a "head-only durable planning fact", and a rebuilt view
+ * re-declared as a durable input is indistinguishable from a durable fact by shape
+ * — it is NOT refused here (this owner judges relation SOURCE, never provenance).
+ *
+ * Retained legacy PVR/PA facts (complete head/branch/worktree basis) stay accepted
+ * under exactly the pre-narrowing rules; they are the only Planning shape that
+ * exists as a durable MES fact.
  *
  * Any OTHER sparse Planning-shaped entry — a pure projection, a spread /
  * structuredClone / JSON round-trip / Symbol copy, a hand-written lookalike or a
  * caller-side `derivedRelations` declaration — is neither durable nor qualified,
- * so it is a typed fail-closed here instead of silently shaping Plan succession
- * and effective outcomes. Qualification is a source proof only: it never makes a
- * relation valid, current, authorized or ready (the original owners still decide
- * that).
+ * so it is a typed fail-closed here.
+ * Qualification is a source proof only: it never makes a relation valid,
+ * current, authorized or ready (the original owners still decide that).
  */
 function assertPlanningRelationSource(facts: readonly MesFactEnvelope[], entry: string): void {
   for (const fact of facts) {
@@ -129,11 +158,34 @@ export interface EffectiveOutcome {
   /** Present only for `result` facts — a bare task fact has no Result identity. */
   readonly resultRef: string | undefined;
   readonly resultPayloadDigest: string | undefined;
+  /**
+   * The re-readable acceptance evidence refs of THIS outcome: the SAME single
+   * derivation the dependency-evidence owner uses (`resultRef ?? resultFactId`).
+   * A bare `TASK_COMPLETE` fact therefore cites its own durable task-fact
+   * identity — re-readable evidence, never a stand-in for a Result identity.
+   */
+  readonly evidenceRefs: readonly string[];
   readonly gitHead: string;
+  /** The producer's OWN recorded git branch (durable `git_basis.branch`). */
+  readonly branch: string;
   readonly worktree: string | undefined;
   readonly producedFiles: readonly string[];
   readonly producedFileDigests: readonly (string | null)[] | undefined;
   readonly explicitZeroFileOutput: boolean;
+  /**
+   * (S94-F-T01 / restart-published-output-availability) Whether this outcome was
+   * produced by a Work attempt that the SAME lineage has already superseded — a
+   * same-generation restart / rebuild, never a superseded accepted generation
+   * (that is the impact owner's separate question).
+   *
+   * `false` covers both the lineage tip and a legacy attempt without lineage
+   * evidence, so a plain in-attempt state keeps its pre-existing treatment. The
+   * consumers use it to re-open ONLY such an attempt's completion for the ONE
+   * produced-output availability owner: an unaffected outcome stays exactly as
+   * recorded, while an outcome this rebuilt basis provably cannot serve becomes a
+   * decided redo (the real new-Work acceptance path).
+   */
+  readonly workAttemptSuperseded: boolean;
 }
 
 /** Per-Task currentness status of the resolver (fail-closed on indeterminacy). */
@@ -348,7 +400,7 @@ function assertPlanSourcesAgree(
 
 /**
  * Resolve the accepted-Plan succession from the read-side sources
- * (.agents/contracts/framework/execution.md#/entities/effective-outcome-currentness):
+ * (.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness):
  * the current generation is the unique chain tip bound to `current`; earlier
  * generations are walked strictly through `supersedes_plan_acceptance_ref`
  * (never timestamp / Git recency / insertion order).
@@ -442,7 +494,7 @@ export interface EffectiveImpact {
 }
 
 /**
- * The ONE current/impact decision over the effective outcome (.agents/contracts/framework/execution.md#/entities/effective-outcome-currentness):
+ * The ONE current/impact decision over the effective outcome (.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness):
  * current-generation effective → `valid`; otherwise the pairwise impact
  * disposition decides carry (`valid`) / invalidate (`invalid`); no evidence →
  * `unknown` (typed fail-closed, never an automatic redo).
@@ -461,7 +513,7 @@ export function classifyEffectiveOutcome(
   return 'unknown';
 }
 
-/** The caller-submitted accepted-outcome projection (.agents/contracts/framework/execution.md#/entities/effective-outcome-currentness input). */
+/** The caller-submitted accepted-outcome projection (.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness input). */
 export interface AcceptedOutcomeCheckInput {
   readonly task_id: string;
   readonly accepted_result_ref: string;
@@ -526,6 +578,95 @@ export function crossCheckAcceptedOutcomes(
   return undefined;
 }
 
+/**
+ * (S52-A-T01 / PO-S52-A-01, E2E-39 Case K) The ONE projection from a per-Task
+ * effective outcome to the EXISTING `accepted_outcomes` closed input shape
+ * (.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness
+ * 未提交分支的同恒等式投影). Every projected field is the durable producer
+ * fact's OWN value — never a caller value, a default, or a placeholder.
+ *
+ * Projection rules (each read off the SAME durable fact the outcome comes from):
+ *   - `task_id`               — the effective outcome's Task identity;
+ *   - `accepted_result_ref`   — the durable `result` fact's `result_ref`;
+ *   - `result_payload_digest` — the durable `result` fact's payload digest;
+ *   - `producer_binding`      — the producer's OWN accepted Plan ref, Work id and
+ *                               Git basis (`head` / `branch` / `worktree`);
+ *   - `evidence_refs`         — the re-readable acceptance evidence refs of THIS
+ *                               outcome (the ONE dependency-evidence derivation:
+ *                               the durable Result ref, or a bare task fact's
+ *                               own durable identity).
+ *
+ * A placeholder IS "被记录的假证据", so anything that is not the durable fact's
+ * own closed value is a typed no-write (fail closed, nothing is guessed):
+ * an empty / non-canonical evidence or Result ref, a missing producer branch or
+ * worktree, a non-digest payload, evidence refs that do not name THIS Result's
+ * evidence identity, and a bare `TASK_COMPLETE` fact that carries no Result
+ * identity / payload digest at all (the registered record gap). `evidence_refs`
+ * never substitutes a missing durable Result identity or provenance.
+ */
+export function toReplanAcceptedOutcomeInput(outcome: EffectiveOutcome): ReplanAcceptedOutcomeInput {
+  const fail = (detail: string): EffectiveOutcomeError =>
+    new EffectiveOutcomeError(
+      'UNPROJECTABLE_OUTCOME',
+      `task ${outcome.taskId}: the effective outcome cannot be projected into an accepted_outcomes entry — ${detail} (typed no-write; a derived projection is never filled with a placeholder / fabricated evidence)`,
+    );
+
+  const resultRef = outcome.resultRef;
+  if (outcome.resultFactKind !== 'result' || resultRef === undefined) {
+    throw fail(
+      `the durable facts carry no Result identity for this outcome (record gap: resultFactKind=${JSON.stringify(outcome.resultFactKind)}); evidence_refs can never stand in for a durable result identity`,
+    );
+  }
+  const payloadDigest = outcome.resultPayloadDigest;
+  if (payloadDigest === undefined) {
+    throw fail('the durable Result fact carries no result_payload_digest (record gap)');
+  }
+  if (!isCanonicalRootRelativeRef(resultRef)) {
+    throw fail(`accepted_result_ref ${JSON.stringify(resultRef)} is not a canonical root-relative ref`);
+  }
+  if (outcome.evidenceRefs.length === 0) {
+    throw fail(
+      'evidence_refs is empty — an acceptance conclusion without its re-readable evidence basis is not a reliable source',
+    );
+  }
+  for (const ref of outcome.evidenceRefs) {
+    if (!isCanonicalRootRelativeRef(ref)) {
+      throw fail(`evidence_refs entry ${JSON.stringify(ref)} is not a canonical root-relative ref`);
+    }
+  }
+  if (!outcome.evidenceRefs.includes(resultRef)) {
+    throw fail(
+      `evidence_refs ${JSON.stringify(outcome.evidenceRefs)} does not name the re-readable evidence ref ${JSON.stringify(resultRef)} of this durable Result`,
+    );
+  }
+  if (!/^[0-9a-f]{64}$/.test(payloadDigest)) {
+    throw fail(`result_payload_digest ${JSON.stringify(payloadDigest)} is not a 64-hex payload digest`);
+  }
+  const worktree = outcome.worktree;
+  if (worktree === undefined) {
+    throw fail('the durable producer git_basis.worktree is missing (a producer binding needs its own recorded basis)');
+  }
+  const gitBasis = { head: outcome.gitHead, branch: outcome.branch, worktree };
+  const basisError = closedGitBasisShapeError(gitBasis, 'accepted_outcomes[].producer_binding.git_basis');
+  if (basisError !== undefined) {
+    throw fail(basisError);
+  }
+  if (!isCanonicalRootRelativeRef(outcome.planRef)) {
+    throw fail(`producer_binding.plan_ref ${JSON.stringify(outcome.planRef)} is not a canonical root-relative ref`);
+  }
+  return {
+    task_id: outcome.taskId,
+    accepted_result_ref: resultRef,
+    result_payload_digest: payloadDigest,
+    producer_binding: {
+      plan_ref: outcome.planRef,
+      work_id: outcome.workId,
+      git_basis: { head: outcome.gitHead, branch: outcome.branch, worktree },
+    },
+    evidence_refs: [...outcome.evidenceRefs],
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Reliable accepted-Result indexing + effective resolution
 // ---------------------------------------------------------------------------
@@ -541,12 +682,20 @@ interface IndexedResult {
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
   readonly gitHead: string;
+  /** The producer's OWN recorded git branch (durable `git_basis.branch`). */
+  readonly branch: string;
   readonly worktree: string | undefined;
   readonly producedFiles: readonly string[];
   readonly producedFileDigests: readonly (string | null)[] | undefined;
   readonly explicitZeroFileOutput: boolean;
   readonly resultRef: string | undefined;
   readonly resultPayloadDigest: string | undefined;
+  /**
+   * (S85-A-T01 / E2E-89) The bounded-repair carry binding this reliable Result
+   * records (`result` fact `disposition_ref`, per-kind position permission).
+   * A Result without one is an ordinary acceptance, never a repair generation.
+   */
+  readonly dispositionRef: string | undefined;
 }
 
 interface WorkChain {
@@ -619,6 +768,22 @@ function indexReliableResults(
       producerBasis !== undefined && typeof producerBasis.worktree === 'string' && producerBasis.worktree.length > 0
         ? producerBasis.worktree
         : undefined;
+
+    // (S52-A-T01 / PO-S52-A-01) The producer's OWN branch, read from the SAME
+    // durable `git_basis` and extracted exactly like head/worktree. The closed
+    // envelope validation above already requires a non-empty branch, so a
+    // missing one is a malformed fact: typed fail-closed, never a guessed /
+    // placeholder branch (a placeholder would be recorded fake evidence).
+    const producerBranch =
+      producerBasis !== undefined && typeof producerBasis.branch === 'string' && producerBasis.branch.length > 0
+        ? producerBasis.branch
+        : undefined;
+    if (producerBranch === undefined) {
+      throw new EffectiveOutcomeError(
+        'INVALID_FACT',
+        `durable accepted outcome fact ${JSON.stringify(validated.fact_id)} carries no producer git_basis.branch — the producer Git basis is required to derive the effective outcome's branch (typed fail closed, never a placeholder)`,
+      );
+    }
     const producedFiles =
       isAcceptedResult && Array.isArray(validated.changed_files)
         ? validated.changed_files.filter(
@@ -665,6 +830,7 @@ function indexReliableResults(
       planRef: planGeneration.planRef,
       planDigest: planGeneration.planDigest,
       gitHead: producerHead,
+      branch: producerBranch,
       worktree,
       producedFiles,
       producedFileDigests: contentDigests,
@@ -673,6 +839,13 @@ function indexReliableResults(
       resultPayloadDigest:
         isAcceptedResult && typeof validated.result_payload_digest === 'string'
           ? validated.result_payload_digest
+          : undefined,
+      // (S85-A-T01 / E2E-89) The bounded-repair carry binding, read from the
+      // SAME durable Result fact (only a `result` fact can carry it — the
+      // per-kind closure keeps it off every other kind).
+      dispositionRef:
+        isAcceptedResult && typeof validated.disposition_ref === 'string' && validated.disposition_ref.length > 0
+          ? validated.disposition_ref
           : undefined,
     });
     byTask.set(taskId, list);
@@ -722,13 +895,78 @@ type TaskResolution =
   | { readonly kind: 'ambiguous'; readonly detail: string }
   | { readonly kind: 'unplaced' };
 
-/** Resolve ONE Task's effective outcome via the generation walk (整改方案 §4.3 / §4.2). */
+/**
+ * (S85-A-T01 / PO-S85-A-02..05, E2E-89 ③④⑤) Resolve several reliable Result
+ * facts of ONE Work attempt through the durable disposition carry relation.
+ *
+ * `carry` — the unique Result no other carried Result's disposition names is
+ * the current effective one; every named Result becomes history.
+ * `not-applicable` (no Result carries a `disposition_ref`) — the caller keeps
+ * its pre-existing uncarried rule and byte-identical detail.
+ * `ambiguous` — B empty / non-unique survivor / a carry edge that names nothing
+ * unique: typed fail closed, never array order / newest-wins / Git recency.
+ */
+function selectCarriedAttemptResult(
+  resultFacts: readonly IndexedResult[],
+  facts: readonly MesFactEnvelope[],
+  uncarriedDetail: string,
+): { readonly kind: 'found'; readonly result: IndexedResult } | { readonly kind: 'ambiguous'; readonly detail: string } {
+  const carry = resolveAttemptCarryCurrent(
+    facts,
+    resultFacts.map((r) => ({
+      factId: r.resultFactId,
+      taskId: r.taskId,
+      planRef: r.planRef,
+      planDigest: r.planDigest,
+      workId: r.workId,
+      resultRef: r.resultRef,
+      dispositionRef: r.dispositionRef,
+    })),
+  );
+  if (carry.kind === 'ambiguous') return { kind: 'ambiguous', detail: carry.detail };
+  if (carry.kind === 'not-applicable') return { kind: 'ambiguous', detail: uncarriedDetail };
+  const current = resultFacts.find((r) => r.resultFactId === carry.currentFactId);
+  if (current === undefined) {
+    return {
+      kind: 'ambiguous',
+      detail: `the durable disposition carry relation resolved ${JSON.stringify(
+        carry.currentFactId,
+      )}, which is not one of this Work attempt's reliable Results — typed fail closed`,
+    };
+  }
+  return { kind: 'found', result: current };
+}
+
+/**
+ * Resolve ONE Task's effective outcome via the generation walk (整改方案 §4.3 / §4.2).
+ *
+ * (S85-A-T01 / E2E-89 ②③④⑤) Several reliable Results of ONE Work attempt are
+ * ordered ONLY by the durable disposition carry relation
+ * (`resolveAttemptCarryCurrent`); an uncarried multi-Result attempt keeps its
+ * pre-existing typed ambiguity, and the carry relation can never pick a Result
+ * by array order, timestamp, `resultId` order or Git recency.
+ */
 function resolveForTask(
   results: readonly IndexedResult[],
   chains: ReadonlyMap<string, WorkChain>,
   generations: readonly { planRef: string; planDigest: string }[],
+  facts: readonly MesFactEnvelope[],
 ): TaskResolution {
-  for (const gen of generations) {
+  // A bare `TASK_COMPLETE` task fact (`resultFactKind: 'task'`, no Result identity)
+  // is NOT the "reliable Result" the generation walk stops at:
+  // `.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness`
+  // decides on "第一个可唯一证明的可靠 Result", and this module's own contract says
+  // "the first generation with a uniquely provable reliable Result wins".  A
+  // bare-only generation therefore means "未产出可靠 Result" and may never SHADOW a
+  // strictly older generation's real Result (same intent as Case E, one generation
+  // apart).  The pre-existing bare-outcome behaviour is preserved byte for byte for
+  // a ONE-generation (legacy / no predecessor chain) read; with a predecessor chain
+  // present and no reliable Result anywhere, a CURRENT-generation bare acceptance
+  // stays unplaced; an OLDER-generation bare acceptance keeps its pre-existing
+  // record-gap identity (unprojectable at the adapter, never a fabricated output).
+  const legacySingleGeneration = generations.length === 1;
+  let bareFallback: IndexedResult | undefined;
+  for (const [generationIndex, gen] of generations.entries()) {
     const genResults = results.filter((r) => r.planRef === gen.planRef && r.planDigest === gen.planDigest);
     if (genResults.length === 0) continue;
     // Group by Work ATTEMPT (work_id): a durable accepted `result` fact plus its
@@ -740,20 +978,25 @@ function resolveForTask(
       list.push(r);
       attempts.set(r.workId, list);
     }
-    const resultOf = (attempt: readonly IndexedResult[]): IndexedResult => {
-      const resultFact = attempt.find((r) => r.resultFactKind === 'result');
-      return resultFact ?? attempt[0];
-    };
+
     if (attempts.size === 1) {
       const only = [...attempts.values()][0];
       const resultFacts = only.filter((r) => r.resultFactKind === 'result');
       if (resultFacts.length > 1) {
-        return {
-          kind: 'ambiguous',
-          detail: `multiple reliable Result facts are recorded for the single Work attempt ${only[0].workId} in generation ${gen.planDigest}`,
-        };
+        return selectCarriedAttemptResult(
+          resultFacts,
+          facts,
+          `multiple reliable Result facts are recorded for the single Work attempt ${only[0].workId} in generation ${gen.planDigest}`,
+        );
       }
-      return { kind: 'found', result: resultOf(only) };
+      if (resultFacts.length === 1) return { kind: 'found', result: resultFacts[0] };
+      // Bare acceptance only: it is NOT a reliable Result, so the walk always
+      // continues to an older generation's real Result. The bare outcome is kept
+      // as the pre-existing legacy fallback ONLY for a one-generation read or for
+      // an OLDER-generation record gap; a CURRENT-generation bare acceptance may
+      // never become the effective output identity by itself.
+      if (legacySingleGeneration || generationIndex > 0) bareFallback = only[0];
+      continue;
     }
     // Multiple attempts inside ONE generation: only Work lineage can order them
     // (never array order / newest-wins). Legacy attempts (no chained Work) are
@@ -792,38 +1035,57 @@ function resolveForTask(
     }
     // Walk the lineage from the CURRENT attempt (tip) backward: the tip-most
     // attempt that produced a reliable Result wins; an attempt without a Result
-    // lets its predecessor's Result continue as effective evidence (Case E).
+    // lets its predecessor's Result continue as effective evidence (Case E). A bare
+    // acceptance is never that stopping point: it is only remembered as the legacy
+    // fallback (a one-generation read or an OLDER-generation record gap).
     let cursorWorkId: string | undefined = chain.tipWorkId;
     const seen = new Set<string>();
     let found: IndexedResult | undefined;
+    let bareAtAttempt: IndexedResult | undefined;
     while (cursorWorkId !== undefined && !seen.has(cursorWorkId)) {
       seen.add(cursorWorkId);
       const atWork = attempts.get(cursorWorkId);
       if (atWork !== undefined) {
         const resultFacts = atWork.filter((r) => r.resultFactKind === 'result');
         if (resultFacts.length > 1) {
-          return {
-            kind: 'ambiguous',
-            detail: `multiple reliable Result facts are recorded for the single Work attempt ${cursorWorkId}`,
-          };
+          return selectCarriedAttemptResult(
+            resultFacts,
+            facts,
+            `multiple reliable Result facts are recorded for the single Work attempt ${cursorWorkId}`,
+          );
         }
-        found = resultOf(atWork);
-        break;
+        if (resultFacts.length === 1) {
+          found = resultFacts[0];
+          break;
+        }
+        bareAtAttempt ??= atWork[0];
       }
       cursorWorkId = chain.predecessorWorkId.get(cursorWorkId);
     }
-    if (found === undefined) {
-      return {
-        kind: 'ambiguous',
-        detail: `the Work lineage tip walk found no reliable Result for generation ${gen.planDigest}`,
-      };
+    if (found !== undefined) return { kind: 'found', result: found };
+    if (bareAtAttempt !== undefined) {
+      if (legacySingleGeneration || generationIndex > 0) bareFallback = bareAtAttempt;
+      continue;
     }
-    return { kind: 'found', result: found };
+    return {
+      kind: 'ambiguous',
+      detail: `the Work lineage tip walk found no reliable Result for generation ${gen.planDigest}`,
+    };
   }
+  if (bareFallback !== undefined) return { kind: 'found', result: bareFallback };
   return { kind: 'unplaced' };
 }
 
-function toEffectiveOutcome(result: IndexedResult): EffectiveOutcome {
+/** Whether the SAME lineage already supersedes this Work attempt (tip = current). */
+function isSupersededWorkAttempt(workId: string, chains: ReadonlyMap<string, WorkChain>): boolean {
+  for (const chain of chains.values()) {
+    if (!chain.byWorkId.has(workId)) continue;
+    return chain.tipWorkId !== undefined && chain.tipWorkId !== workId;
+  }
+  return false; // no lineage evidence (legacy) ⇒ not a superseded attempt
+}
+
+function toEffectiveOutcome(result: IndexedResult, workAttemptSuperseded: boolean): EffectiveOutcome {
   return {
     taskId: result.taskId,
     sliceId: result.sliceId,
@@ -835,11 +1097,16 @@ function toEffectiveOutcome(result: IndexedResult): EffectiveOutcome {
     resultFactKind: result.resultFactKind,
     resultRef: result.resultRef,
     resultPayloadDigest: result.resultPayloadDigest,
+    // The ONE dependency-evidence derivation (`resultRef ?? resultFactId`): the
+    // durable Result ref of THIS outcome, or a bare task fact's own identity.
+    evidenceRefs: [result.resultRef ?? result.resultFactId],
     gitHead: result.gitHead,
+    branch: result.branch,
     worktree: result.worktree,
     producedFiles: result.producedFiles,
     producedFileDigests: result.producedFileDigests,
     explicitZeroFileOutput: result.explicitZeroFileOutput,
+    workAttemptSuperseded,
   };
 }
 
@@ -881,9 +1148,12 @@ export function resolveEffectiveOutcomes(
       ];
   const perTask = new Map<string, TaskEffectiveStatus>();
   for (const [taskId, results] of byTask) {
-    const resolution = resolveForTask(results, chains, generations);
+    const resolution = resolveForTask(results, chains, generations, facts);
     if (resolution.kind === 'found') {
-      const outcome = toEffectiveOutcome(resolution.result);
+      const outcome = toEffectiveOutcome(
+        resolution.result,
+        isSupersededWorkAttempt(resolution.result.workId, chains),
+      );
       perTask.set(taskId, { kind: 'effective', outcome });
     } else if (resolution.kind === 'ambiguous') {
       perTask.set(taskId, { kind: 'ambiguous', detail: resolution.detail });

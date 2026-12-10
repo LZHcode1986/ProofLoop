@@ -6,7 +6,7 @@
  * principle: what / which scope / under which candidate-or-accepted Plan +
  * work identity / against which Git basis / which durable ref).
  *
- * Rules follow the Framework MES binding owner (.agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity) and the MES Contract:
+ * Rules follow the Framework MES binding owner (.agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity) and the MES Contract:
  *   - `plan_binding` facts carry a candidate (pre-accept, `accepted_plan_ref:
  *     null`) or accepted (promoted) binding; only a `PLAN_READY` candidate
  *     can be promoted, and promotion keeps the same candidate ref
@@ -30,6 +30,7 @@ import {
 } from '@proofloop/kernel';
 import {
   MES_FACT_KINDS,
+  MES_GIT_BASIS_FIELDS,
   MES_PLAN_BINDING_STAGES,
   MES_PLAN_VERDICTS,
   MES_SLICE_ID_RE,
@@ -43,7 +44,12 @@ import { canonicalStringify } from '../canonical';
 import { materializeFail } from './materialization-error';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import { isCanonicalRootRelativeRef } from '../canonical';
-import { closedGitBasisShapeError, projectReadyClosedGitBasisError } from './git-basis';
+import {
+  PLANNING_GIT_BASIS_FACT_KINDS,
+  closedGitBasisShapeError,
+  planningGitBasisShapeError,
+  projectReadyClosedGitBasisError,
+} from './git-basis';
 
 // (S23-D-T01 / B3) The pure shape predicates moved to leaves; the public value
 // API is preserved here through a re-export of those single implementations.
@@ -65,7 +71,7 @@ export type MesExecutionMode = (typeof MES_EXECUTION_MODES)[number];
 
 /**
  * The single canonical verifier role for pre-accept planning verification
- * (mes.md / .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession: `verifier_role: stage-plan-verifier`).
+ * (mes.md / .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession: `verifier_role: stage-plan-verifier`).
  * `planning_verification_result` facts must carry exactly this value; any
  * other non-empty string fails closed. Single schema owner = this module.
  */
@@ -238,14 +244,32 @@ function validateScopeInto(
   return obj as unknown as MesScope;
 }
 
-/** Validate an optional git_basis object (head/branch/worktree). */
+/**
+ * Validate an optional git_basis object. The closed shape is FACT-KIND
+ * appropriate: the NORMAL Planning kinds (`planning_verification_result` /
+ * `plan_acceptance`) carry the head-only Planning durable shape (a retained
+ * legacy complete triple stays readable), every other kind keeps the complete
+ * closed `{head, branch, worktree}` shape — the Planning narrowing is never
+ * widened to a non-Planning kind.
+ */
 function validateGitBasisInto(
   value: unknown,
   path: string,
   errors: FieldError[],
+  kind?: MesFactKind,
 ): MesGitBasis | undefined {
   const obj = expectObject(value, path, errors);
   if (!obj) return undefined;
+  if (kind !== undefined && PLANNING_GIT_BASIS_FACT_KINDS.includes(kind)) {
+    const planningError = planningGitBasisShapeError(obj, path);
+    if (planningError !== undefined) {
+      errors.push({ path, message: planningError });
+      return undefined;
+    }
+    // The validator above has closed the head-only durable shape; the shared
+    // envelope view stays `MesGitBasis` (non-Planning consumers unchanged).
+    return obj as unknown as MesGitBasis;
+  }
   checkUnknownFields(obj, GIT_BASIS_KNOWN_FIELDS, path, errors);
   expectNonEmptyString(obj.head, `${path}.head`, errors);
   expectNonEmptyString(obj.branch, `${path}.branch`, errors);
@@ -379,7 +403,7 @@ function validatePlanBindingInto(
  * A `stage` fact carrying ANY accepted relation field — an accepted
  * plan_binding (`binding_stage: "accepted"`), a `result_ref` or a
  * `git_basis` — must carry the COMPLETE accepted support shape
- * (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary / §2.2): canonical Stage scope + accepted
+ * (.agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary / §2.2): canonical Stage scope + accepted
  * plan_binding (root-relative accepted_plan_ref, source_candidate_plan_ref
  * equality, non-empty verification_result_ref) + git_basis + non-empty
  * result_ref (`created_by: brain` is enforced envelope-wide). Mixed /
@@ -480,7 +504,7 @@ function validateKindModeRules(
     return;
   }
 
-  // NORMAL planning durable facts (.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession / mes.md Planning
+  // NORMAL planning durable facts (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession / mes.md Planning
   // durable facts): pre-accept verification binds a candidate plan and
   // carries its machinery; acceptance binds the promoted accepted plan.
   const planningKind =
@@ -574,7 +598,7 @@ function validateKindModeRules(
   }
 
   if (kind === 'project_ready') {
-    // Terminal fact (.agents/contracts/framework/execution.md#/entities/stage-readiness / acceptance E2E-06): NORMAL-only
+    // Terminal fact (.agents/contracts/brain/automation/execution.md#/entities/stage-readiness / acceptance E2E-06): NORMAL-only
     // durable fact — MES_MAINTENANCE never writes a second operational
     // store (STATIC-13/14).
     if (mode !== 'NORMAL') {
@@ -625,7 +649,7 @@ function validateKindModeRules(
     if (scope === undefined || typeof scope.stage_id !== 'string') {
       errors.push({ path: 'scope.stage_id', message: 'stage fact requires a canonical stage scope' });
     }
-    // Accepted `stage` support shape all-or-nothing (.agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary):
+    // Accepted `stage` support shape all-or-nothing (.agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary):
     // any accepted relation field without the complete shape fails closed.
     const supportShapeError = acceptedStageSupportShapeError(record);
     if (supportShapeError !== undefined) {
@@ -635,7 +659,7 @@ function validateKindModeRules(
   }
 
   // S03-A-T01 Execute kinds: task / finding / finding_disposition are NORMAL
-  // MES operational facts (.agents/contracts/framework/runtime.md#/entities/finding-disposition-contract dispositions are NORMAL; §5.1
+  // MES operational facts (.agents/contracts/brain/automation/runtime.md#/entities/finding-disposition-contract dispositions are NORMAL; §5.1
   // task status facts are MES operational; STATIC-14: bootstrap never writes
   // a second operational store). Candidate can NEVER substitute accepted;
   // task/finding carry a MES work identity, finding_disposition is
@@ -781,7 +805,7 @@ export function validateMesFactBinding(value: unknown): MesFactBindRecord {
       validatePlanBindingInto(obj.plan_binding, 'binding_record.plan_binding', errors);
     }
     if (obj.git_basis !== undefined) {
-      validateGitBasisInto(obj.git_basis, 'binding_record.git_basis', errors);
+      validateGitBasisInto(obj.git_basis, 'binding_record.git_basis', errors, kind as MesFactKind);
     }
 
     validateKindModeRules(kind as MesFactKind, mode as MesExecutionMode, obj, errors);
@@ -799,7 +823,7 @@ export interface PlanReadyPromotionInput {
 /**
  * Promote a `PLAN_READY` candidate into an accepted Plan binding.
  *
- * Fail-closed promotion gate (.agents/contracts/framework/planning.md#/entities/planning-acceptance-succession): only a candidate with
+ * Fail-closed promotion gate (.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession): only a candidate with
  * `verdict: "PLAN_READY"` may be promoted; FINDINGS / BLOCKED can never
  * produce an acceptance, and an already-accepted binding is not promotion
  * input. The promoted accepted binding keeps the same candidate ref.
@@ -868,7 +892,7 @@ export function promotePlanReadyToAccepted(
  *
  * The acceptance's `plan_binding.verification_result_ref` must resolve to a
  * real, re-readable PLAN_READY `planning_verification_result` fact in the SAME
- * durable snapshot (mes.md / .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession): the support fact is either
+ * durable snapshot (mes.md / .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession): the support fact is either
  * part of the submitted fact set or already persisted in the current valid
  * snapshot. The relation closes only when:
  *
@@ -946,7 +970,7 @@ export function verifyPlanAcceptanceSupport(
 
 /**
  * Relational closure for an accepted `stage` fact and its Review `result`
- * (S05-A-T02 / PO-S05-A-02, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary review-result-contract +
+ * (S05-A-T02 / PO-S05-A-02, .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary review-result-contract +
  * architecture delivery-cycle-semantics "Scope-role closure is normative").
  *
  * The accepted stage's `result_ref` must exact-resolve to a durable
@@ -1125,7 +1149,7 @@ export function validateTaskFactGraphBinding(
       return 'accepted_plan_task_graph contains a malformed edge';
     }
   }
-  // Retained obligation classification shape (.agents/contracts/framework/planning.md#/entities/accepted-plan-machine-read): the reader
+  // Retained obligation classification shape (.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read): the reader
   // preserves the closed state + root-bound refs; a minted capability must keep
   // the closed shape so a downstream consumer never reads an unknown state.
   const taskObligations = (g as unknown as { task_obligations?: unknown }).task_obligations;
@@ -1191,7 +1215,7 @@ export function validateTaskFactGraphBinding(
 
 /**
  * (S06 post-recovery Authority update) Accepted-Plan generation succession
- * (contracts §2.2.2 / .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession,
+ * (contracts §2.2.2 / .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession,
  * STATIC-34 / E2E-27 / T13).
  *
  * A cycle-bearing `plan_acceptance` accepted generation is one accepted Plan
@@ -1332,7 +1356,7 @@ export function resolvePlanAcceptanceGenerationTips(
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// (Change A/Change C) Work-attempt currentness — .agents/contracts/framework/execution.md#/entities/work-attempt-currentness /
+// (Change A/Change C) Work-attempt currentness — .agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness /
 // architecture planning-acceptance-succession (Work-attempt currentness),
 // STATIC-36, reuse audit .docs/proofloop-mes-current-work-reuse-audit.md.
 // Each Work lineage is one append-only acyclic chain through the top-level
@@ -1382,7 +1406,7 @@ export function workLineageKeyOf(
 interface WorkLineageGroup { readonly key: string; readonly nodes: MesFactEnvelope[]; }
 function groupWorkLineages(facts: readonly MesFactEnvelope[]): WorkLineageGroup[] {
   // A legacy `work` fact that OMITS `supersedes_work_ref` is a read-only
-  // compat root (.agents/contracts/framework/execution.md#/entities/work-attempt-currentness): it never joins a chain and never counts as a
+  // compat root (.agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness): it never joins a chain and never counts as a
   // tip/root, so it cannot force ambiguous-tip failures on unrelated legacy
   // snapshots. Only facts that CARRY the field (null = new chainable root, or
   // an exact ref) form chained lineages and are validated.
@@ -1604,6 +1628,61 @@ export function probeCurrentAcceptedGeneration(
   return cohort.length === 1 ? cohort[0] : undefined;
 }
 
+/**
+ * (S97 H-1 / `tech-spec/contracts.md#/entities/slice-proof-projection-input-contract` 第 1 条)
+ * The Plan-text Git basis of ONE accepted Plan generation: the unique
+ * `git_basis.head` of its OWN cycle-bearing `plan_acceptance` fact of the same
+ * (stage, cycle) relation. Zero or several distinct bases is NOT a basis (fail
+ * closed) — a generation blob is never read from a guessed commit, the
+ * worktree file or Git recency.
+ *
+ * This is the same one basis lookup the narrow carry leg and the public full-projection
+ * derivation entry consume; it does not establish a second generation source.
+ */
+export function resolvePlanTextBasisHead(
+  facts: readonly MesFactEnvelope[],
+  stageId: string,
+  planRef: string,
+  planDigest: string,
+): string | undefined {
+  const heads = new Set<string>();
+  for (const fact of facts) {
+    if (!isCycleBearingPlanAcceptanceGeneration(fact)) continue;
+    if (fact.scope?.stage_id !== stageId) continue;
+    const binding = fact.plan_binding;
+    if (binding === undefined || binding.binding_stage !== 'accepted') continue;
+    if (binding.accepted_plan_ref !== planRef || binding.plan_digest !== planDigest) continue;
+    const head = fact.git_basis?.head;
+    if (typeof head === 'string' && /^[0-9a-f]{40}$/.test(head)) heads.add(head);
+  }
+  return heads.size === 1 ? [...heads][0] : undefined;
+}
+
+/**
+ * (S97 H-1 / E2E-103) The unique delivery cycle named by an accepted Plan
+ * generation's OWN cycle-bearing `plan_acceptance` facts of one Stage. The
+ * full-projection derivation entry resolves the current (stage, cycle)
+ * relation from it; zero or several distinct cycles is NOT a unique relation
+ * (fail closed, never a guessed cycle).
+ */
+export function resolveAcceptedGenerationCycle(
+  facts: readonly MesFactEnvelope[],
+  stageId: string,
+  planRef: string,
+  planDigest: string,
+): string | undefined {
+  const cycles = new Set<string>();
+  for (const fact of facts) {
+    if (!isCycleBearingPlanAcceptanceGeneration(fact)) continue;
+    if (fact.scope?.stage_id !== stageId) continue;
+    const binding = fact.plan_binding;
+    if (binding === undefined || binding.binding_stage !== 'accepted') continue;
+    if (binding.accepted_plan_ref !== planRef || binding.plan_digest !== planDigest) continue;
+    cycles.add(binding.delivery_cycle_id as string);
+  }
+  return cycles.size === 1 ? [...cycles][0] : undefined;
+}
+
 /** Resolve the unique current Work-lineage tip of the (stage, slice, cycle, generation) lane. */
 export function resolveCurrentWorkTip(
   eventKind: string,
@@ -1644,6 +1723,65 @@ export function resolveCurrentWorkTip(
   }
   return cohortTips[0];
 }
+
+/** One member of a Work-bound request-level version object (`binding.git_basis`). */
+export type MesRequestVersionMember = (typeof MES_GIT_BASIS_FIELDS)[number];
+
+/**
+ * (contracts.md §2.1.3 增量 / acceptance E2E-97, PO-S93-B-01 / PO-S93-B-02)
+ * Reconcile ONE request-level version object with the durable basis of the
+ * CURRENT Work attempt of the event's lane.
+ *
+ * - A member the caller OMITTED is resolved FROM the Work basis — never from
+ *   the main repository's latest HEAD, never from a default and never from a
+ *   second store. This is the field-level form of the same principle the
+ *   binding-critical identity owner applies to fact identities.
+ * - A member the caller DID submit is passed through UNTOUCHED, so every
+ *   existing exact comparison still refuses a wrong explicit value: omission
+ *   is never a licence to repair one. A member submitted with a malformed
+ *   value is passed through for the same reason (the caller named a value).
+ * - An absent Work basis resolves nothing, so the caller's own failure
+ *   condition (the family's exact comparison / its "Work carries no basis"
+ *   no-write) still fires; this helper never invents a basis.
+ *
+ * The caller keeps its OWN comparison and error wording; this helper only
+ * decides WHERE an omitted member's value comes from.
+ */
+export function withResolvedRequestVersionMembers(
+  requested: unknown,
+  workBasis: unknown,
+): Record<MesRequestVersionMember, unknown> {
+  const request = isObject(requested) ? requested : undefined;
+  const work = isObject(workBasis) ? workBasis : undefined;
+  const merged = {} as Record<MesRequestVersionMember, unknown>;
+  for (const member of MES_GIT_BASIS_FIELDS) {
+    const requestedValue = request?.[member];
+    // An absent member (or an explicit `undefined`, which no closed JSON
+    // request can carry) is an OMISSION and resolves from the Work basis.
+    merged[member] = requestedValue !== undefined ? requestedValue : work?.[member];
+  }
+  return merged;
+}
+
+/**
+ * The COMPLETE closed request-level version object, or `undefined` when any
+ * member was omitted / is not a non-empty string.
+ *
+ * The durable transaction binding is all-or-nothing, so a Work-bound request
+ * that leaves members to the current Work is NOT forwarded as a partial object
+ * (the family already compared every submitted member exactly against the Work
+ * and derives the durable fact's own basis from the Work). Every other event
+ * keeps the byte-identical pass-through of what the caller submitted.
+ */
+export function completeRequestVersionObject(value: unknown): MesGitBasis | undefined {
+  if (!isObject(value)) return undefined;
+  for (const member of MES_GIT_BASIS_FIELDS) {
+    const memberValue = value[member];
+    if (typeof memberValue !== 'string' || memberValue.length === 0) return undefined;
+  }
+  return value as unknown as MesGitBasis;
+}
+
 /**
  * (S06-R-B-T01) Canonical binding-critical identity resolution over the
  * current durable relation (contracts.md #/entities/mes-binding-critical-identity

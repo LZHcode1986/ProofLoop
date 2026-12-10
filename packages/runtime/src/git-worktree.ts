@@ -125,15 +125,32 @@ export type GitWorktreeErrorCode =
   | 'WORKTREE.LIST_FAILED'
   | 'WORKTREE.POST_CREATE_INVALID'
   | 'WORKTREE.INDEX_NOT_EMPTY'
-  | 'WORKTREE.DIRTY_WORKTREE';
+  | 'WORKTREE.DIRTY_WORKTREE'
+  // (S95-C-T01 / PO-S95-C-02, PO-S95-C-03) the same-lane controlled rebuild of
+  // ONE conflicting candidate: an unverifiable request/state, Git's own
+  // unresolved conflict inside the lane, an empty increment and a real Git
+  // failure keep their own typed outcome (never a fake "rebuilt" claim).
+  | 'WORKTREE.REBUILD_INVALID'
+  | 'WORKTREE.REBUILD_STATE_MISMATCH'
+  | 'WORKTREE.REBUILD_CONFLICT'
+  | 'WORKTREE.REBUILD_EMPTY'
+  | 'WORKTREE.REBUILD_FAILED';
 
 export class GitWorktreeError extends Error {
   public readonly code: GitWorktreeErrorCode;
+  /**
+   * (S95-C-T01 / PO-S95-C-02) The conflicted paths Git itself reported inside
+   * the lane, carried on the `WORKTREE.REBUILD_CONFLICT` outcome of ONE
+   * controlled same-lane rebuild. It is the ONLY structured handback added: the
+   * caller resolves exactly these paths and nothing else.
+   */
+  public readonly conflicted_paths?: readonly string[];
 
-  constructor(code: GitWorktreeErrorCode, message: string) {
+  constructor(code: GitWorktreeErrorCode, message: string, conflictedPaths?: readonly string[]) {
     super(message);
     this.name = 'GitWorktreeError';
     this.code = code;
+    if (conflictedPaths !== undefined) this.conflicted_paths = conflictedPaths;
     Object.setPrototypeOf(this, GitWorktreeError.prototype);
   }
 }
@@ -802,6 +819,28 @@ export function removeGitWorktree(
   }
   const suppliedBaseRef = request.base_ref ?? request.baseRef;
   if (suppliedBaseRef !== undefined) validateBaseRef(suppliedBaseRef);
+  const resolved = resolveRemovalTarget(root, lane);
+  const existing = findWorktree(resolved.gitRoot, resolved.target);
+  if (existing === undefined || existing.relative_path.length === 0) {
+    fail('WORKTREE.REMOVE_FAILED', `canonical worktree is not registered: ${resolved.relativePath}`);
+  }
+  return removeRegisteredLane(resolved, existing);
+}
+
+/**
+ * Resolve the canonical removal target of one lane. The destination is ALWAYS
+ * derived from the lane identity under the canonical Git root — never a
+ * caller-supplied path — and a Git root that cannot be resolved fails typed
+ * before any list/removal read.
+ */
+interface WorktreeRemovalTarget {
+  readonly gitRoot: string;
+  readonly lane: WorktreeLane;
+  readonly target: string;
+  readonly relativePath: string;
+}
+
+function resolveRemovalTarget(root: string, lane: WorktreeLane): WorktreeRemovalTarget {
   const gitRoot = (() => {
     try {
       return resolveGitRoot(root);
@@ -812,11 +851,19 @@ export function removeGitWorktree(
   const relativePath = lane.kind === 'slice'
     ? canonicalLaneRelativePath(gitRoot, `${lane.stage}-${lane.slice}`)
     : canonicalLaneRelativePath(gitRoot, `prototype-${lane.hardPartId}`);
-  const target = path.join(gitRoot, relativePath);
-  const existing = findWorktree(gitRoot, target);
-  if (existing === undefined || existing.relative_path.length === 0) {
-    fail('WORKTREE.REMOVE_FAILED', `canonical worktree is not registered: ${relativePath}`);
-  }
+  return { gitRoot, lane, target: path.join(gitRoot, relativePath), relativePath };
+}
+
+/**
+ * Remove ONE registered lane worktree and verify Git's administrative list no
+ * longer contains it. Dirty worktrees are never force-removed: the typed error
+ * preserves uncommitted work for Brain cleanup/recovery decisions.
+ */
+function removeRegisteredLane(
+  resolved: WorktreeRemovalTarget,
+  existing: GitWorktreeEntry,
+): GitWorktreeRemoveResultUnion {
+  const { gitRoot, lane, target, relativePath } = resolved;
   if (lane.kind === 'prototype') {
     const branch = `prototype/${lane.hardPartId}`;
     // Refuse to remove a lane that is not actually on the expected Prototype
@@ -857,8 +904,712 @@ export function removeGitWorktree(
   };
 }
 
+/** `removed`: this call really removed the registered Slice lane worktree. */
+export interface GitWorktreeRemovedResult {
+  readonly state: 'removed';
+  readonly worktree: GitWorktreeRemoveResult;
+}
+
+/**
+ * `already-absent`: the canonical Slice lane worktree is NOT registered.
+ *
+ * This is the WOL `cleanup` Runtime half's idempotent form (E2E-71 ①/④,
+ * `tech-spec/contracts.md#/entities/wol-coordination-contract`): a replay after
+ * a completed removal converges with ZERO Git write instead of reporting the
+ * original `WORKTREE.REMOVE_FAILED`. The state is only ever produced by a
+ * SUCCESSFUL `git worktree list` read that does not contain the target: a list
+ * read that fails stays the owner's typed `WORKTREE.LIST_FAILED` /
+ * `WORKTREE.GIT_UNAVAILABLE` (an unreadable worktree state is NEVER "absent").
+ */
+export interface GitWorktreeAlreadyAbsentResult {
+  readonly state: 'already-absent';
+  readonly stage: string;
+  readonly slice: string;
+  readonly path: string;
+  readonly relative_path: string;
+}
+
+export type GitWorktreeIdempotentRemoveOutcome =
+  | GitWorktreeRemovedResult
+  | GitWorktreeAlreadyAbsentResult;
+
+/**
+ * Idempotent Slice-lane removal for the WOL `cleanup` Runtime half.
+ *
+ * One typed outcome tells "this call removed it" apart from "it is already
+ * gone" — the existing `removeGitWorktree` keeps its original
+ * `WORKTREE.REMOVE_FAILED` refusal for an absent target (public `worktree
+ * remove` semantics are unchanged). A Prototype identity, an unreadable
+ * worktree list, a dirty worktree and every other owner refusal keep their
+ * existing typed errors; nothing here treats a failed read as absence.
+ */
+export function removeGitWorktreeIdempotent(
+  root: string,
+  request: GitWorktreeRequest,
+): GitWorktreeIdempotentRemoveOutcome {
+  const lane = resolveLaneIdentity(request);
+  if (lane.kind !== 'slice') {
+    fail(
+      'WORKTREE.REQUEST_INVALID',
+      'idempotent removal addresses a Slice lane (stage + slice); a Prototype lane is never a cleanup target',
+    );
+  }
+  const resolved = resolveRemovalTarget(root, lane);
+  const existing = findWorktree(resolved.gitRoot, resolved.target);
+  if (existing === undefined || existing.relative_path.length === 0) {
+    return {
+      state: 'already-absent',
+      stage: lane.stage,
+      slice: lane.slice,
+      path: resolved.target,
+      relative_path: resolved.relativePath,
+    };
+  }
+  return { state: 'removed', worktree: removeRegisteredLane(resolved, existing) as GitWorktreeRemoveResult };
+}
+
 // Explicit aliases keep the mechanical seam readable to adapters that use the
 // shorter verb names; no alias changes the Git transaction or its error model.
 export const createWorktree = createGitWorktree;
 export const removeWorktree = removeGitWorktree;
 export const listWorktrees = listGitWorktrees;
+
+// ===========================================================================
+// Same-lane controlled rebuild of ONE conflicting candidate
+// (S95-C-T01 / PO-S95-C-02, PO-S95-C-03;
+//  `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`
+//  「同 lane 重建」/「重启时以旧 candidate SHA、固定冲突 HEAD 和原 lane 的
+//  Git 重建状态对账」)
+// ===========================================================================
+
+/**
+ * The EXACT conflict tuple Runtime verified before authorizing one rebuild:
+ * the recorded conflict-time Stage HEAD (the fixed new base), the frozen old
+ * candidate ref + the candidate commit the lane started from, and the
+ * candidate commit's parent (the three-way merge base). Every member is a
+ * value Runtime itself re-read; nothing here is re-derived from a caller
+ * claim, and the frozen candidate ref is never moved.
+ */
+export interface GitWorktreeLaneRebuildRequest {
+  readonly stage: string;
+  readonly slice: string;
+  /** The Stage HEAD the failed three-way application verified (the fixed new base). */
+  readonly conflict_head: string;
+  /** The frozen old candidate ref that must still name `candidate_sha`. */
+  readonly candidate_ref: string;
+  /** The recorded candidate commit the lane started from. */
+  readonly candidate_sha: string;
+  /** The candidate commit's parent (the three-way merge base). */
+  readonly base_sha: string;
+}
+
+/**
+ * How this call reached the tree-to-verify state — the restart ledger of ONE
+ * rebuild. `fresh` really started the rebase here; the three `resumed-*`
+ * values continue an interruption at Git's rebase stage, at the single
+ * rebuilt commit stage, and at the already-restored staged-tree stage.
+ */
+export type GitWorktreeLaneRebuildResolution =
+  | 'fresh'
+  | 'resumed-conflict-resolution'
+  | 'resumed-rebuilt-commit'
+  | 'resumed-tree';
+
+/**
+ * The tree-to-verify state: the lane HEAD is the recorded conflict HEAD and the
+ * index/worktree carry the rebuilt increment, exactly what a fresh integration
+ * would have produced from the same three-way merge.
+ */
+export interface GitWorktreeLaneRebuildResult {
+  readonly stage: string;
+  readonly slice: string;
+  readonly path: string;
+  readonly relative_path: string;
+  readonly state: 'REBUILT';
+  readonly resolution: GitWorktreeLaneRebuildResolution;
+  /** Lane HEAD after the rebuild: the recorded conflict HEAD. */
+  readonly head: string;
+  /** The tree Git produced by replaying the candidate increment onto that HEAD. */
+  readonly tree: string;
+  /** The staged changed-path set of that tree (never empty). */
+  readonly changed_files: readonly string[];
+  readonly candidate_ref: string;
+  readonly candidate_sha: string;
+  readonly base_sha: string;
+  readonly conflict_head: string;
+}
+
+interface GitAttempt {
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+/** ONE non-throwing Git invocation: an EXPECTED non-zero exit is a value, not a failure. */
+function gitAttempt(root: string, args: readonly string[], env?: NodeJS.ProcessEnv): GitAttempt {
+  try {
+    const stdout = execFileSync('git', [...args], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(env === undefined ? {} : { env }),
+    });
+    return { status: 0, stdout, stderr: '' };
+  } catch (error) {
+    const failure = error as { status?: unknown; stdout?: unknown; stderr?: unknown };
+    return {
+      status: typeof failure.status === 'number' ? failure.status : -1,
+      stdout: typeof failure.stdout === 'string' ? failure.stdout : '',
+      stderr: typeof failure.stderr === 'string' ? failure.stderr : errorText(error),
+    };
+  }
+}
+
+/** Git never opens an editor for the mechanical continuation. */
+const REBUILD_GIT_ENV: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_EDITOR: 'true',
+  GIT_SEQUENCE_EDITOR: 'true',
+  GIT_TERMINAL_PROMPT: '0',
+};
+
+function rebuildFail(
+  code: GitWorktreeErrorCode,
+  message: string,
+  conflictedPaths?: readonly string[],
+): never {
+  throw new GitWorktreeError(code, message, conflictedPaths);
+}
+
+/** The lane's OWN administrative path for one rebase/interrupt marker. */
+function laneGitPath(laneDir: string, relative: string): string {
+  const attempt = gitAttempt(laneDir, ['rev-parse', '--git-path', relative]);
+  if (attempt.status !== 0) {
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `cannot read the lane Git path ${JSON.stringify(relative)}: ${attempt.stderr.trim()}`);
+  }
+  const raw = attempt.stdout.trim();
+  if (raw.length === 0) {
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `the lane Git path ${JSON.stringify(relative)} is unavailable`);
+  }
+  return path.isAbsolute(raw) ? raw : path.resolve(laneDir, raw);
+}
+
+function entryKind(target: string): 'absent' | 'directory' | 'file' {
+  try {
+    const stat = fs.lstatSync(target);
+    if (stat.isDirectory()) return 'directory';
+    return 'file';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'absent';
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `cannot inspect ${target}: ${errorText(error)}`);
+  }
+}
+
+function readMarker(target: string): string | undefined {
+  try {
+    return fs.readFileSync(target, 'utf8').trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `cannot read ${target}: ${errorText(error)}`);
+  }
+}
+
+function requireSha(field: string, value: unknown): string {
+  if (typeof value !== 'string' || !SHA_RE.test(value)) {
+    rebuildFail('WORKTREE.REBUILD_INVALID', `${field} must be a full lowercase Git commit id`);
+  }
+  return value;
+}
+
+/** One commit's parent, or `undefined` for a root commit. */
+function parentOf(root: string, commit: string): string | undefined {
+  const attempt = gitAttempt(root, ['rev-parse', '--verify', '--quiet', `${commit}^`]);
+  if (attempt.status !== 0) return undefined;
+  const parent = attempt.stdout.trim();
+  return SHA_RE.test(parent) ? parent : undefined;
+}
+
+function treeOf(root: string, commit: string): string {
+  const attempt = gitAttempt(root, ['rev-parse', '--verify', '--quiet', `${commit}^{tree}`]);
+  const tree = attempt.stdout.trim();
+  if (attempt.status !== 0 || !SHA_RE.test(tree)) {
+    rebuildFail('WORKTREE.REBUILD_STATE_MISMATCH', `cannot read the tree of ${JSON.stringify(commit)}`);
+  }
+  return tree;
+}
+
+function resolveCommitOrFail(root: string, ref: string, label: string): string {
+  const attempt = gitAttempt(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+  const commit = attempt.stdout.trim();
+  if (attempt.status !== 0 || !SHA_RE.test(commit)) {
+    rebuildFail('WORKTREE.REBUILD_STATE_MISMATCH', `${label} ${JSON.stringify(ref)} does not resolve to exactly one commit`);
+  }
+  return commit;
+}
+
+/** The unmerged (Git-marked conflict) paths of the lane, sorted and duplicate-free. */
+function conflictedPaths(laneDir: string): readonly string[] {
+  const attempt = gitAttempt(laneDir, ['ls-files', '-u', '-z']);
+  if (attempt.status !== 0) {
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `cannot read the lane's unmerged entries: ${attempt.stderr.trim()}`);
+  }
+  const paths = new Set<string>();
+  for (const entry of attempt.stdout.split('\u0000')) {
+    if (entry.length === 0) continue;
+    // `<mode> <object> <stage>\t<path>`
+    const tab = entry.indexOf('\t');
+    if (tab === -1) continue;
+    paths.add(entry.slice(tab + 1));
+  }
+  return [...paths].sort();
+}
+
+function laneStatusIsClean(laneDir: string): boolean {
+  const attempt = gitAttempt(laneDir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (attempt.status !== 0) {
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `cannot read the lane worktree state: ${attempt.stderr.trim()}`);
+  }
+  return attempt.stdout.length === 0;
+}
+
+/**
+ * The ONE fixed-base rebase of the original candidate increment inside the
+ * original lane. Git itself performs the three-way merge (so auto-merged
+ * independent changes are carried by Git, not by this seam) and the ledger is
+ * read back from `.git` before anything is trusted.
+ */
+function runRebuildRebase(laneDir: string, request: GitWorktreeLaneRebuildRequest): GitAttempt {
+  return gitAttempt(laneDir, ['rebase', '--onto', request.conflict_head, request.base_sha], REBUILD_GIT_ENV);
+}
+
+/**
+ * Assert the in-progress rebase is THIS authorization's own rebase, then either
+ * report Git's unresolved conflicts or continue it. `undefined` means the
+ * rebase finished during this call.
+ */
+function continueAuthorizedRebase(laneDir: string, request: GitWorktreeLaneRebuildRequest): GitAttempt | undefined {
+  const rebaseMerge = laneGitPath(laneDir, 'rebase-merge');
+  if (entryKind(rebaseMerge) !== 'directory') {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      'the lane carries a rebase/apply interrupt that is not the resume-capable rebase of this authorization',
+    );
+  }
+  const onto = readMarker(path.join(rebaseMerge, 'onto'));
+  const origHead = readMarker(path.join(rebaseMerge, 'orig-head'));
+  if (onto !== request.conflict_head || origHead !== request.candidate_sha) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the lane's in-progress rebase is not this conflict's rebuild (onto ${JSON.stringify(onto)} / orig-head ${JSON.stringify(
+        origHead,
+      )} vs expected ${JSON.stringify(request.conflict_head)} / ${JSON.stringify(request.candidate_sha)})`,
+    );
+  }
+  const unresolved = conflictedPaths(laneDir);
+  if (unresolved.length > 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_CONFLICT',
+      `the same-lane rebuild stopped on Git's conflicts: ${unresolved.join(', ')} — resolve exactly these paths in the lane and re-run the same rebuild request`,
+      unresolved,
+    );
+  }
+  return gitAttempt(laneDir, ['rebase', '--continue'], REBUILD_GIT_ENV);
+}
+
+/** The rebuilt single commit currently at the lane HEAD, when it really is one. */
+function rebuiltCommitAtHead(laneDir: string, conflictHead: string): string | undefined {
+  const head = resolveCommitOrFail(laneDir, 'HEAD', 'lane HEAD');
+  if (head === conflictHead) return undefined;
+  if (parentOf(laneDir, head) !== conflictHead) return undefined;
+  const count = gitAttempt(laneDir, ['rev-list', '--count', `${conflictHead}..${head}`]);
+  if (count.status !== 0 || count.stdout.trim() !== '1') return undefined;
+  return head;
+}
+
+/**
+ * The rebuilt commit found through the lane's OWN reflog (the restart path when
+ * the lane HEAD already moved back to the fixed base): the newest reflog entry
+ * whose parent is the recorded conflict HEAD.
+ */
+function rebuiltCommitFromReflog(laneDir: string, conflictHead: string): string | undefined {
+  const attempt = gitAttempt(laneDir, ['log', '-g', '--format=%H', '--max-count=32', 'HEAD']);
+  if (attempt.status !== 0) {
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `cannot read the lane's reflog: ${attempt.stderr.trim()}`);
+  }
+  for (const line of attempt.stdout.split('\n')) {
+    const commit = line.trim();
+    if (!SHA_RE.test(commit) || commit === conflictHead) continue;
+    if (parentOf(laneDir, commit) === conflictHead) return commit;
+  }
+  return undefined;
+}
+
+/** The staged changed-path set of the tree-to-verify state (never empty). */
+function stagedChangedFiles(laneDir: string): readonly string[] {
+  const attempt = gitAttempt(laneDir, ['diff', '--cached', '--name-only', '-z']);
+  if (attempt.status !== 0) {
+    rebuildFail('WORKTREE.GIT_UNAVAILABLE', `cannot read the lane's staged changed set: ${attempt.stderr.trim()}`);
+  }
+  return attempt.stdout
+    .split('\u0000')
+    .filter((entry) => entry.length > 0)
+    .sort();
+}
+
+/**
+ * Rebuild ONE conflicting candidate inside its ORIGINAL lane.
+ *
+ * Contract (`.agents/contracts/brain/automation/execution.md` +
+ * `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`): the
+ * frozen candidate increment `base_sha..candidate_sha` is replayed by Git onto
+ * the recorded conflict-time Stage HEAD inside the canonical lane, the lane is
+ * returned to the tree-to-verify state, and the frozen candidate ref is never
+ * moved. No file is ever hand-written by this seam and no raw-Git bypass exists.
+ *
+ * Restartability (PO-S95-C-03) is over Git's REAL state, in this order:
+ *   1. an in-progress rebase that matches `(onto, orig-head)` — unresolved
+ *      conflicts are the typed `WORKTREE.REBUILD_CONFLICT` handback; otherwise
+ *      the rebase is continued;
+ *   2. the lane HEAD is the single rebuilt commit (parent == conflict HEAD);
+ *   3. the lane HEAD is already the fixed base and the index/worktree still
+ *      carry that same rebuilt tree (found through the lane's own reflog).
+ * Anything else is `WORKTREE.REBUILD_STATE_MISMATCH` with the lane preserved.
+ */
+export function rebuildGitWorktreeLane(
+  root: string,
+  request: GitWorktreeLaneRebuildRequest,
+): GitWorktreeLaneRebuildResult {
+  if (request === null || typeof request !== 'object') {
+    rebuildFail('WORKTREE.REBUILD_INVALID', 'same-lane rebuild requires a request object');
+  }
+  const conflictHead = requireSha('conflict_head', request.conflict_head);
+  const candidateSha = requireSha('candidate_sha', request.candidate_sha);
+  const baseSha = requireSha('base_sha', request.base_sha);
+  const candidateRef = typeof request.candidate_ref === 'string' ? request.candidate_ref : '';
+  if (candidateRef.length === 0 || CONTROL_CHARS_RE.test(candidateRef) || !REF_RE.test(candidateRef) || candidateRef.includes('..')) {
+    rebuildFail('WORKTREE.REBUILD_INVALID', 'candidate_ref must be a safe non-empty Git ref');
+  }
+  const lane = resolveLaneIdentity(request);
+  if (lane.kind !== 'slice') {
+    rebuildFail('WORKTREE.REBUILD_INVALID', 'same-lane rebuild addresses a Slice lane (stage + slice); a Prototype lane has no candidate lineage');
+  }
+  if (baseSha === candidateSha) {
+    rebuildFail('WORKTREE.REBUILD_EMPTY', `the candidate increment ${candidateSha}..${candidateSha} is empty — there is nothing to rebuild`);
+  }
+  const resolved = resolveRemovalTarget(root, lane);
+  const existing = findWorktree(resolved.gitRoot, resolved.target);
+  if (existing === undefined || existing.relative_path.length === 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `lane ${resolved.relativePath} is not a registered canonical worktree — a rebuild never creates a second lane`,
+    );
+  }
+  const laneDir = existing.path;
+  // The frozen candidate ref is history: it must still name the recorded commit
+  // and it is never moved by this transaction.
+  const refCommit = resolveCommitOrFail(laneDir, candidateRef, 'candidate_ref');
+  if (refCommit !== candidateSha) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `candidate_ref ${JSON.stringify(candidateRef)} now resolves to ${refCommit}, not the recorded candidate commit ${candidateSha} — the frozen candidate identity is not this one`,
+    );
+  }
+  const ancestry = gitAttempt(laneDir, ['merge-base', '--is-ancestor', baseSha, candidateSha]);
+  if (ancestry.status !== 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the recorded base ${baseSha} is not an ancestor of the recorded candidate ${candidateSha} — the immutable base/commit pair is not proven`,
+    );
+  }
+  if (gitAttempt(laneDir, ['rev-parse', '--verify', '--quiet', `${conflictHead}^{commit}`]).status !== 0) {
+    rebuildFail('WORKTREE.REBUILD_STATE_MISMATCH', `the recorded conflict HEAD ${conflictHead} is not a readable commit`);
+  }
+  // Unrelated in-flight Git operations are never silently absorbed.
+  for (const marker of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+    if (entryKind(laneGitPath(laneDir, marker)) !== 'absent') {
+      rebuildFail(
+        'WORKTREE.REBUILD_STATE_MISMATCH',
+        `the lane carries an unrelated in-flight Git operation (${marker}) — no rebuild happens on top of it`,
+      );
+    }
+  }
+
+  const rebaseMerge = laneGitPath(laneDir, 'rebase-merge');
+  const rebaseApply = laneGitPath(laneDir, 'rebase-apply');
+  const rebaseInProgress = entryKind(rebaseMerge) === 'directory' || entryKind(rebaseApply) === 'directory';
+  let resolution: GitWorktreeLaneRebuildResolution;
+  let rebuiltCommit: string;
+
+  if (rebaseInProgress) {
+    const continued = continueAuthorizedRebase(laneDir, request);
+    resolution = 'resumed-conflict-resolution';
+    if (continued !== undefined && continued.status !== 0) {
+      if (entryKind(laneGitPath(laneDir, 'rebase-merge')) === 'directory' || entryKind(laneGitPath(laneDir, 'rebase-apply')) === 'directory') {
+        const unresolved = conflictedPaths(laneDir);
+        rebuildFail(
+          'WORKTREE.REBUILD_CONFLICT',
+          `the same-lane rebuild stopped on Git's conflicts: ${unresolved.join(', ')} — resolve exactly these paths in the lane and re-run the same rebuild request`,
+          unresolved,
+        );
+      }
+      rebuildFail('WORKTREE.REBUILD_FAILED', `git rebase --continue failed: ${continued.stderr.trim()}`);
+    }
+    const atHead = rebuiltCommitAtHead(laneDir, conflictHead);
+    if (atHead === undefined) {
+      rebuildFail(
+        'WORKTREE.REBUILD_STATE_MISMATCH',
+        `the continued rebase did not leave ONE rebuilt commit whose parent is the recorded conflict HEAD ${conflictHead}`,
+      );
+    }
+    rebuiltCommit = atHead;
+  } else {
+    const head = resolveCommitOrFail(laneDir, 'HEAD', 'lane HEAD');
+    if (head === conflictHead) {
+      // Interruption point 3: already back on the fixed base.
+      const fromReflog = rebuiltCommitFromReflog(laneDir, conflictHead);
+      if (fromReflog === undefined) {
+        rebuildFail(
+          'WORKTREE.REBUILD_STATE_MISMATCH',
+          `lane HEAD is already the recorded conflict HEAD ${conflictHead}, but no rebuilt commit for it is readable from the lane's own reflog — the interrupted state cannot be verified`,
+        );
+      }
+      rebuiltCommit = fromReflog;
+      resolution = 'resumed-tree';
+    } else {
+      const atHead = rebuiltCommitAtHead(laneDir, conflictHead);
+      if (atHead !== undefined) {
+        // Interruption point 2: the single rebuilt commit is already generated.
+        rebuiltCommit = atHead;
+        resolution = 'resumed-rebuilt-commit';
+      } else if (head === candidateSha) {
+        // Fresh start: the lane really begins at the recorded candidate commit.
+        if (!existing.detached) {
+          rebuildFail(
+            'WORKTREE.REBUILD_STATE_MISMATCH',
+            'the lane is not the detached candidate start point — a rebuild never moves an attached branch',
+          );
+        }
+        if (!laneStatusIsClean(laneDir)) {
+          rebuildFail(
+            'WORKTREE.REBUILD_INVALID',
+            'the lane carries its own edits (dirty index or worktree) — a rebuild never absorbs a writer\'s work',
+          );
+        }
+        const rebased = runRebuildRebase(laneDir, request);
+        resolution = 'fresh';
+        if (rebased.status !== 0) {
+          if (entryKind(rebaseMerge) === 'directory' || entryKind(rebaseApply) === 'directory') {
+            const unresolved = conflictedPaths(laneDir);
+            if (unresolved.length > 0) {
+              rebuildFail(
+                'WORKTREE.REBUILD_CONFLICT',
+                `the same-lane rebuild stopped on Git's conflicts: ${unresolved.join(', ')} — resolve exactly these paths in the lane and re-run the same rebuild request`,
+                unresolved,
+              );
+            }
+            rebuildFail(
+              'WORKTREE.REBUILD_FAILED',
+              `git rebase --onto ${conflictHead} ${baseSha} failed without a resolvable conflict: ${rebased.stderr.trim()}`,
+            );
+          }
+          rebuildFail('WORKTREE.REBUILD_FAILED', `git rebase --onto ${conflictHead} ${baseSha} failed: ${rebased.stderr.trim()}`);
+        }
+        const produced = rebuiltCommitAtHead(laneDir, conflictHead);
+        if (produced === undefined) {
+          rebuildFail(
+            'WORKTREE.REBUILD_STATE_MISMATCH',
+            `the rebuild did not leave ONE rebuilt commit whose parent is the recorded conflict HEAD ${conflictHead}`,
+          );
+        }
+        rebuiltCommit = produced;
+      } else {
+        rebuildFail(
+          'WORKTREE.REBUILD_STATE_MISMATCH',
+          `lane HEAD ${head} is neither the recorded candidate start point ${candidateSha}, nor the recorded conflict HEAD ${conflictHead}, nor a single rebuilt commit on top of it`,
+        );
+      }
+    }
+  }
+
+  const tree = treeOf(laneDir, rebuiltCommit);
+  if (resolution === 'fresh' || resolution === 'resumed-conflict-resolution' || resolution === 'resumed-rebuilt-commit') {
+    // Interruption point 2 → 3: keep the index/worktree tree, move only the
+    // movable lane HEAD back to the fixed base.
+    const reset = gitAttempt(laneDir, ['reset', '--soft', conflictHead], REBUILD_GIT_ENV);
+    if (reset.status !== 0) {
+      rebuildFail('WORKTREE.REBUILD_FAILED', `cannot return the lane to the tree-to-verify state: ${reset.stderr.trim()}`);
+    }
+  }
+  const finalHead = resolveCommitOrFail(laneDir, 'HEAD', 'lane HEAD');
+  if (finalHead !== conflictHead) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `lane HEAD ${finalHead} is not the recorded conflict HEAD ${conflictHead} after the rebuild`,
+    );
+  }
+  if (treeOf(laneDir, finalHead) === tree) {
+    rebuildFail(
+      'WORKTREE.REBUILD_EMPTY',
+      `the rebuilt tree equals the recorded conflict HEAD tree ${tree} — there is no increment to verify`,
+    );
+  }
+  // The index and the worktree still hold THAT tree: `git diff --cached --quiet
+  // <rebuilt>` succeeds exactly when the index matches it, and `git diff --quiet`
+  // succeeds exactly when the worktree matches the index.
+  if (gitAttempt(laneDir, ['diff', '--cached', '--quiet', rebuiltCommit]).status !== 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the lane index does not carry the rebuilt tree ${tree} of ${rebuiltCommit} — the tree-to-verify state is not this rebuild's`,
+    );
+  }
+  if (gitAttempt(laneDir, ['diff', '--quiet']).status !== 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the lane worktree differs from its index after the rebuild — the tree-to-verify state is not this rebuild's`,
+    );
+  }
+  const changedFiles = stagedChangedFiles(laneDir);
+  if (changedFiles.length === 0) {
+    rebuildFail('WORKTREE.REBUILD_EMPTY', 'the rebuilt tree carries no staged increment — there is nothing to freeze or verify');
+  }
+  // The frozen candidate ref is history: re-read it after the writes.
+  if (resolveCommitOrFail(laneDir, candidateRef, 'candidate_ref') !== candidateSha) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `candidate_ref ${JSON.stringify(candidateRef)} no longer names the frozen candidate commit ${candidateSha}`,
+    );
+  }
+  return {
+    stage: lane.stage,
+    slice: lane.slice,
+    path: resolved.target,
+    relative_path: resolved.relativePath,
+    state: 'REBUILT',
+    resolution,
+    head: conflictHead,
+    tree,
+    changed_files: changedFiles,
+    candidate_ref: candidateRef,
+    candidate_sha: candidateSha,
+    base_sha: baseSha,
+    conflict_head: conflictHead,
+  };
+}
+
+/**
+ * (S102-A-T02 / `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`
+ * 「同 lane 重建」/ E2E-113) READ-ONLY proof that THIS conflict authorization's
+ * rebuilt tree currently exists in the original lane: the lane is at the fixed
+ * conflict HEAD, its own reflog records exactly one rebuilt commit whose parent
+ * is that HEAD, and the index/worktree still carry that commit's tree. It never
+ * mutates Git — a missing rebuild is a typed rejection, never an implicit
+ * `rebuildGitWorktreeLane` call.
+ */
+export interface GitWorktreeLaneRebuiltTreeState {
+  readonly stage: string;
+  readonly slice: string;
+  readonly path: string;
+  readonly relative_path: string;
+  readonly state: 'REBUILT';
+  readonly head: string;
+  readonly tree: string;
+  readonly changed_files: readonly string[];
+  readonly candidate_ref: string;
+  readonly candidate_sha: string;
+  readonly base_sha: string;
+  readonly conflict_head: string;
+}
+
+export function readGitWorktreeLaneRebuiltTreeState(
+  root: string,
+  request: GitWorktreeLaneRebuildRequest,
+): GitWorktreeLaneRebuiltTreeState {
+  if (request === null || typeof request !== 'object') {
+    rebuildFail('WORKTREE.REBUILD_INVALID', 'same-lane rebuilt-state read requires a request object');
+  }
+  const conflictHead = requireSha('conflict_head', request.conflict_head);
+  const candidateSha = requireSha('candidate_sha', request.candidate_sha);
+  const baseSha = requireSha('base_sha', request.base_sha);
+  const candidateRef = typeof request.candidate_ref === 'string' ? request.candidate_ref : '';
+  if (candidateRef.length === 0 || CONTROL_CHARS_RE.test(candidateRef) || !REF_RE.test(candidateRef) || candidateRef.includes('..')) {
+    rebuildFail('WORKTREE.REBUILD_INVALID', 'candidate_ref must be a safe non-empty Git ref');
+  }
+  const lane = resolveLaneIdentity(request);
+  if (lane.kind !== 'slice') {
+    rebuildFail('WORKTREE.REBUILD_INVALID', 'same-lane rebuilt-state read addresses a Slice lane (stage + slice)');
+  }
+  const resolved = resolveRemovalTarget(root, lane);
+  const existing = findWorktree(resolved.gitRoot, resolved.target);
+  if (existing === undefined || existing.relative_path.length === 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `lane ${resolved.relativePath} is not a registered canonical worktree — no rebuilt tree can be proven`,
+    );
+  }
+  const laneDir = existing.path;
+  if (resolveCommitOrFail(laneDir, candidateRef, 'candidate_ref') !== candidateSha) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `candidate_ref ${JSON.stringify(candidateRef)} does not name the recorded candidate commit ${candidateSha}`,
+    );
+  }
+  if (gitAttempt(laneDir, ['merge-base', '--is-ancestor', baseSha, candidateSha]).status !== 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the recorded base ${baseSha} is not an ancestor of the recorded candidate ${candidateSha} — the immutable base/commit pair is not proven`,
+    );
+  }
+  if (gitAttempt(laneDir, ['rev-parse', '--verify', '--quiet', `${conflictHead}^{commit}`]).status !== 0) {
+    rebuildFail('WORKTREE.REBUILD_STATE_MISMATCH', `the recorded conflict HEAD ${conflictHead} is not a readable commit`);
+  }
+  const head = resolveCommitOrFail(laneDir, 'HEAD', 'lane HEAD');
+  if (head !== conflictHead) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `lane HEAD ${head} is not the recorded conflict HEAD ${conflictHead} — the lane is not in this conflict's tree-to-verify state`,
+    );
+  }
+  const rebuiltCommit = rebuiltCommitFromReflog(laneDir, conflictHead);
+  if (rebuiltCommit === undefined) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the lane's own reflog carries no single rebuilt commit whose parent is the recorded conflict HEAD ${conflictHead} — no rebuilt tree is proven`,
+    );
+  }
+  const tree = treeOf(laneDir, rebuiltCommit);
+  if (tree === treeOf(laneDir, conflictHead)) {
+    rebuildFail('WORKTREE.REBUILD_EMPTY', `the rebuilt tree equals the recorded conflict HEAD tree ${tree} — there is no increment`);
+  }
+  if (gitAttempt(laneDir, ['diff', '--cached', '--quiet', rebuiltCommit]).status !== 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the lane index does not carry the rebuilt tree ${tree} of ${rebuiltCommit} — the tree-to-verify state is not this rebuild's`,
+    );
+  }
+  if (gitAttempt(laneDir, ['diff', '--quiet']).status !== 0) {
+    rebuildFail(
+      'WORKTREE.REBUILD_STATE_MISMATCH',
+      `the lane worktree differs from its index — the tree-to-verify state is not this rebuild's`,
+    );
+  }
+  const changedFiles = stagedChangedFiles(laneDir);
+  if (changedFiles.length === 0) {
+    rebuildFail('WORKTREE.REBUILD_EMPTY', 'the rebuilt tree carries no staged increment');
+  }
+  return {
+    stage: lane.stage,
+    slice: lane.slice,
+    path: resolved.target,
+    relative_path: resolved.relativePath,
+    state: 'REBUILT',
+    head: conflictHead,
+    tree,
+    changed_files: changedFiles,
+    candidate_ref: candidateRef,
+    candidate_sha: candidateSha,
+    base_sha: baseSha,
+    conflict_head: conflictHead,
+  };
+}
+
+export const rebuildLane = rebuildGitWorktreeLane;

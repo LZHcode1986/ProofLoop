@@ -2,6 +2,14 @@
  * S41-A-T01 / PO-S41-A-01..06 — the intake-local, CALL-SCOPED source production
  * of the EXISTING `proofloop evidence publish` path.
  *
+ * S68-B-T01 (contracts §9.1 U16/O-S5): this transcript derivation is ONE of the
+ * two carriers of a verification publish's real Role Result — never a
+ * precondition. A publish that carries the Role Result itself
+ * (`role_result`, its own family construct output) is admitted with NO witness
+ * and NO Herdr Link send/dispatch binding, and this module is not consulted at
+ * all; the derivation's own typed failures below stay what they always were
+ * (they describe THIS witness, never a publish permission).
+ *
  * What this module owns (and what it deliberately does not):
  *  - On-demand preparation. The parent Pi session is located ONLY from the
  *    shell-tool-injected `PI_SESSION_FILE` / `PI_SESSION_ID` context — never from
@@ -72,6 +80,9 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { validateSpvDispatchEnvelope, validateSpvResultEnvelope } from '../envelope/spv-result';
 import { isNonEmptyString } from '../mes/semantic-event-common';
+import { canonicalStringify } from '../canonical';
+import { computeResultPayloadDigest, validateWorkerTaskResult } from '../execute/task-result';
+import type { ValidatedWorkerTaskResult } from '../execute/task-result';
 import {
   SOURCE_INTAKE_KNOWN_SCHEMA_VERSIONS,
   SOURCE_INTAKE_TRANSCRIPT_ENV,
@@ -92,7 +103,22 @@ export const SOURCE_INTAKE_SESSION_VIEW_FILE_PREFIX = 'proofloop-source-view-v2.
 /** The retired shared view file name: never read, upgraded, overwritten or auto-cleaned. */
 export const SOURCE_INTAKE_RETIRED_SHARED_VIEW_FILE = 'proofloop-source-view.json';
 
-const SEND_TOOL_NAME = 'herdr_link_send';
+/**
+ * The closed set of transport tool names that ARE the Herdr Link send seam.
+ *
+ * The transport is one gateway with two host bindings: the legacy direct tools
+ * (`herdr_link_send`) and the MCP binding (`mcp__herdr_link__herdr_link_send`
+ * plus the gateway form `mcp__herdr_link__herdr_link` dispatched with
+ * `action: "send"`). A record still has to satisfy the SAME correspondence
+ * (successful `{status:'sent', to}` result, matching recipient, one closed
+ * dispatch packet) in every case — widening the name set never widens what a
+ * delivery must prove.
+ */
+const SEND_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'herdr_link_send',
+  'mcp__herdr_link__herdr_link_send',
+  'mcp__herdr_link__herdr_link',
+]);
 const LINK_PROTOCOL_ID = 'herdr-link/1';
 const INBOUND_MARKER = `[${LINK_PROTOCOL_ID}]`;
 const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -427,6 +453,37 @@ export function deriveExactBlobDigest(projectRoot: string, head: string, ref: st
   return digest;
 }
 
+/**
+ * Does the packet's own `project_root` DENOTE the root this call addresses?
+ *
+ * A dispatch names a DIRECTORY, not a spelling: `"project_root": "."` (the
+ * flow-legal relative form a sender can use for the very root it works in) and
+ * the absolute path are the same root. Both sides are resolved the way this
+ * module already resolves the session source's own root/cwd, so a form that
+ * denotes any OTHER directory — an absolute path elsewhere, `..`, `sub/../sub`
+ * — is still never this call's dispatch record. Only the spelling is
+ * normalized; the packet / token / recipient / stage / exact-blob-digest
+ * criteria below are unchanged, and a dispatch with NO root is still no
+ * dispatch.
+ *
+ * (Measured defect this answers: a real successful Link send whose packet used
+ * `"."` produced NO frozen dispatch capture at send time, because the Host
+ * capture hook judges the packet against `ctx.cwd` — so `evidence publish` then
+ * rejected the branch's own real send as `INTAKE.RECORD_MISSING`.)
+ */
+export function sameProjectRoot(projectRoot: string, declaredRoot: unknown): boolean {
+  if (!isNonEmptyString(declaredRoot)) return false;
+  let resolvedRoot: string;
+  let resolvedDeclared: string;
+  try {
+    resolvedRoot = path.resolve(projectRoot);
+    resolvedDeclared = path.resolve(projectRoot, declaredRoot);
+  } catch {
+    return false;
+  }
+  return resolvedDeclared === resolvedRoot;
+}
+
 /** One successful send carrying EXACTLY ONE closed SPV dispatch packet becomes a dispatch fact. */
 export function dispatchFactsFrom(
   message: string,
@@ -450,7 +507,7 @@ export function dispatchFactsFrom(
   const scope = asRecord(packet.scope);
   const head = gitBasis?.head;
   const candidateRef = packet.candidate_plan_ref;
-  if (packet.project_root !== projectRoot) return undefined;
+  if (!sameProjectRoot(projectRoot, packet.project_root)) return undefined;
   if (!isNonEmptyString(stageId) || scope?.stage !== stageId) return undefined;
   if (mapRef !== `delivery/project-stage-map.md#${stageId}`) return undefined;
   if (!isNonEmptyString(head) || !isNonEmptyString(candidateRef)) return undefined;
@@ -490,7 +547,13 @@ export function dispatchFactsFrom(
 export type SourceIntakeInboundInterpretation =
   | { readonly outcome: 'record'; readonly facts: SourceIntakeInboundFacts }
   | { readonly outcome: 'not_a_record' }
-  | { readonly outcome: 'unreadable'; readonly code: SourceIntakeErrorCode; readonly reason: string };
+  | {
+      readonly outcome: 'unreadable';
+      readonly code: SourceIntakeErrorCode;
+      readonly reason: string;
+      /** The known dispatch tokens this delivery PRESENTED (never prose mentions). */
+      readonly tokens?: readonly string[];
+    };
 
 /** The closed-set failure cause of one carried span (schema-level only, never body content). */
 function resultEnvelopeCause(error: unknown): string {
@@ -693,6 +756,7 @@ export function inboundFactsFrom(
       reason: `the inbound delivery ${JSON.stringify(envelope.id)} presents dispatch token ${[...mentioned]
         .map((token) => JSON.stringify(token))
         .join(', ')} as a Result but it cannot become a closed SPV Result envelope (${causeText}) — a presented Result that cannot be closed is a typed unreadable source, never an empty record set`,
+      tokens: [...mentioned],
     };
   }
   const result = results[0];
@@ -771,6 +835,12 @@ export type SourceIntakeReplayResult =
        * only — they add no fact and change no counting.
        */
       readonly wrapper_presentations: readonly SourceIntakeWrapperPresentation[];
+      /**
+       * Unreadable Result presentations of rounds THIS call does not close:
+       * observations of abandoned/superseded rounds only — they add no fact, they
+       * never become a record, and they are never this call's typed failure.
+       */
+      readonly out_of_focus_unreadable?: readonly { envelope_id: string; tokens: string[] }[];
     }
   | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string };
 
@@ -782,7 +852,22 @@ export type SourceIntakeReplayResult =
  * below). A genuinely distinct duplicate keeps its own id and therefore stays a
  * real duplicate for the intake owner.
  */
-export function replaySessionFacts(branch: readonly EntryRecord[], projectRoot: string): SourceIntakeReplayResult {
+export function replaySessionFacts(
+  branch: readonly EntryRecord[],
+  projectRoot: string,
+  /**
+   * The ONE dispatch token THIS call closes (a publish's own `action_token`).
+   *
+   * A delivery that PRESENTS a Result for that token but cannot become a closed
+   * envelope is a typed `INTAKE.UNREADABLE` — the anti-fabrication guard, kept
+   * exactly as before. An unreadable presentation of some OTHER token is an
+   * OBSERVATION of that abandoned round, never this call's source: a superseded
+   * round whose transport mangled its envelope must not poison every later call
+   * in the same session (the guard protects the token being accepted, not the
+   * history around it). `undefined` keeps the pre-existing whole-branch rule.
+   */
+  focusToken?: string,
+): SourceIntakeReplayResult {
   const byKey = new Map<string, SourceIntakeNativeFacts>();
   for (const entry of branch) {
     if (entry.type !== 'custom' || entry.customType !== SOURCE_INTAKE_CAPTURE_ENTRY_TYPE) continue;
@@ -800,7 +885,7 @@ export function replaySessionFacts(branch: readonly EntryRecord[], projectRoot: 
   const sentByToolCallId = new Map<string, unknown>();
   for (const entry of branch) {
     const message = entryRecordMessage(entry);
-    if (message?.role !== 'toolResult' || message.toolName !== SEND_TOOL_NAME) continue;
+    if (message?.role !== 'toolResult' || !SEND_TOOL_NAMES.has(String(message.toolName))) continue;
     if (message.isError === true) continue;
     const toolCallId = message.toolCallId;
     if (!isNonEmptyString(toolCallId)) continue;
@@ -814,7 +899,7 @@ export function replaySessionFacts(branch: readonly EntryRecord[], projectRoot: 
     if (!Array.isArray(message.content)) continue;
     for (const block of message.content) {
       const call = asRecord(block);
-      if (call === undefined || call.type !== 'toolCall' || call.name !== SEND_TOOL_NAME) continue;
+      if (call === undefined || call.type !== 'toolCall' || !SEND_TOOL_NAMES.has(String(call.name))) continue;
       const toolCallId = call.id;
       if (!isNonEmptyString(toolCallId)) continue;
       const key = `dispatch:${toolCallId}`;
@@ -839,6 +924,9 @@ export function replaySessionFacts(branch: readonly EntryRecord[], projectRoot: 
   // closed packet inside a CLI wrapper contributes NO record (counting is
   // unchanged) but is remembered so a missing-record rejection can name it.
   const wrapperPresentations: SourceIntakeWrapperPresentation[] = [];
+  // Unreadable Result presentations of rounds this call does NOT close, observed
+  // only (see the `focusToken` note above). Never records, never failures.
+  const outOfFocusUnreadable: { envelope_id: string; tokens: string[] }[] = [];
   // Pass 2 — the real inbound deliveries. A delivery whose body literally
   // carries a known dispatch token but cannot become a closed Result is a
   // typed INTAKE.UNREADABLE (PO-S41-A-03), never a silently absent record.
@@ -853,6 +941,13 @@ export function replaySessionFacts(branch: readonly EntryRecord[], projectRoot: 
     if (byKey.has(key)) continue;
     const interpretation = inboundFactsFrom(envelope.message, envelope, knownDispatchTokens);
     if (interpretation.outcome === 'unreadable') {
+      if (focusToken !== undefined && !(interpretation.tokens ?? []).includes(focusToken)) {
+        // Out-of-focus: an abandoned/superseded round's mangled presentation.
+        // Observed (never silently promoted into a record), and never this
+        // call's typed failure.
+        outOfFocusUnreadable.push({ envelope_id: envelope.id, tokens: [...(interpretation.tokens ?? [])] });
+        continue;
+      }
       return { ok: false, code: interpretation.code, reason: interpretation.reason };
     }
     if (interpretation.outcome === 'record') byKey.set(key, interpretation.facts);
@@ -860,7 +955,12 @@ export function replaySessionFacts(branch: readonly EntryRecord[], projectRoot: 
       wrapperPresentations.push(...wrapperPresentationsFrom(envelope.message, envelope));
     }
   }
-  return { ok: true, facts: [...byKey.values()], wrapper_presentations: wrapperPresentations };
+  return {
+    ok: true,
+    facts: [...byKey.values()],
+    wrapper_presentations: wrapperPresentations,
+    out_of_focus_unreadable: outOfFocusUnreadable,
+  };
 }
 
 function entryRecordMessage(entry: EntryRecord): EntryRecord | undefined {
@@ -969,11 +1069,501 @@ function writeSessionView(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Worker Result provenance interlock (tech-spec/contracts.md §9.1
+// `worker-result-provenance-interlock` / E2E-107, ADR-077)
+//
+// Transmission integrity only: "the object Brain accepts == the object Brain
+// itself received over Link". It is NOT an independent-source witness and NOT a
+// Herdr-Link-binding precondition (the retired U16 form): peer identity and what
+// the Worker executed stay outside this check.
+// ---------------------------------------------------------------------------
+
+/**
+ * ONE frozen original of a real inbound Link delivery that carried EXACTLY ONE
+ * closed NORMAL per-task Worker Task Result.
+ *
+ * It is carried by the SAME existing `proofloop:source_intake_event` entry the
+ * dispatch capture already uses: the entry freezes the delivered object bytes and
+ * their canonical SHA-256 under the delivery's own native Link id. There is no
+ * second ledger, no new durable fact kind, no MES fact and no new schema field.
+ */
+export interface SourceIntakeWorkerResultOriginal {
+  readonly kind: 'worker_result';
+  /** `inbound:<herdr-link/1 envelope id>` — the delivery's own native id. */
+  readonly native_key: string;
+  readonly result_id: string;
+  /** The EXISTING `computeResultPayloadDigest` value of the delivered object. */
+  readonly payload_digest: string;
+  /** SHA-256 over `canonicalStringify(object)` — the exact delivered bytes. */
+  readonly canonical_sha256: string;
+  readonly stage_id: string;
+  readonly slice_id: string;
+  readonly task_id: string;
+  readonly action_token: string;
+  readonly git_basis_head: string;
+  readonly git_basis_branch: string;
+  readonly git_basis_worktree: string;
+  /** The delivered object itself (closed-set; never re-shaped by this module). */
+  readonly result: Readonly<Record<string, unknown>>;
+}
+
+/** Canonical SHA-256 of one carried object's own bytes. */
+function canonicalObjectDigest(object: unknown): string {
+  return crypto.createHash('sha256').update(canonicalStringify(object), 'utf8').digest('hex');
+}
+
+function workerResultOriginalOf(
+  validated: ValidatedWorkerTaskResult,
+  object: Readonly<Record<string, unknown>>,
+  nativeKey: string,
+): SourceIntakeWorkerResultOriginal {
+  return {
+    kind: 'worker_result',
+    native_key: nativeKey,
+    result_id: validated.resultId,
+    payload_digest: computeResultPayloadDigest(validated),
+    canonical_sha256: canonicalObjectDigest(object),
+    stage_id: validated.stageId,
+    slice_id: validated.sliceId,
+    task_id: String(validated.taskId),
+    action_token: validated.actionToken,
+    git_basis_head: validated.gitBasis.head,
+    git_basis_branch: validated.gitBasis.branch,
+    git_basis_worktree: validated.gitBasis.worktree,
+    result: object,
+  };
+}
+
+/**
+ * Every legal NORMAL per-task Worker Result original carried by ONE inbound
+ * delivery body. The SAME closed `validateWorkerTaskResult` seam decides what is
+ * an original; MES_MAINTENANCE and taskless (slice-ready / repair) Results never
+ * travel this interlock (§9.1 boundary) and are therefore never collected.
+ */
+export function workerResultOriginalsFrom(message: string, nativeKey: string): SourceIntakeWorkerResultOriginal[] {
+  const originals: SourceIntakeWorkerResultOriginal[] = [];
+  for (const carried of carriedObjects(message)) {
+    const object = asRecord(carried);
+    if (object === undefined) continue;
+    if (object.executionMode !== 'NORMAL') continue;
+    if (!isNonEmptyString(object.taskId)) continue;
+    let validated: ValidatedWorkerTaskResult;
+    try {
+      validated = validateWorkerTaskResult(object);
+    } catch {
+      // Not a closed Worker Result: the SPV/intake owner decides what that means.
+      continue;
+    }
+    if (validated.subShape !== 'task' || validated.taskId === undefined) continue;
+    originals.push(workerResultOriginalOf(validated, object, nativeKey));
+  }
+  return originals;
+}
+
+/** The delivery's OWN single legal original, or `undefined` when it carries none/several (the Host freezes only the unique one). */
+export function soleWorkerResultOriginalFrom(message: string, nativeKey: string): SourceIntakeWorkerResultOriginal | undefined {
+  const originals = workerResultOriginalsFrom(message, nativeKey);
+  return originals.length === 1 ? originals[0] : undefined;
+}
+
+/** Whole inbound delivery text → its unique legal Worker Result original (native id = the Link envelope id). */
+export function inboundDeliveryWorkerResultOriginal(text: string): SourceIntakeWorkerResultOriginal | undefined {
+  const envelope = extractLinkEnvelope(text);
+  if (envelope === undefined) return undefined;
+  return soleWorkerResultOriginalFrom(envelope.message, `inbound:${envelope.id}`);
+}
+
+/**
+ * The interlock judges NORMAL per-task Results only (§9.1 boundary): a
+ * MES_MAINTENANCE Result and a taskless (slice-ready / repair) Result never
+ * travel it, so an inbound delivery carrying one is not this call's case.
+ */
+function attemptedNormalTaskResult(object: Readonly<Record<string, unknown>>): boolean {
+  return object.executionMode === 'NORMAL' && isNonEmptyString(object.taskId);
+}
+
+/**
+ * The round THIS accept call closes: the submitted `resultId` plus the current
+ * Slice-lane `actionToken`. This reuses the existing out-of-focus semantics the
+ * SPV replay already owns (`replaySessionFacts`'s `focusToken`): a presentation
+ * that names NEITHER member belongs to an abandoned/superseded round, so it is
+ * observed and never promoted into this call's typed failure. ONE matching
+ * member keeps a delivery in focus, so a half-rewritten carrier still fails
+ * closed. No second source index is introduced.
+ */
+export interface SourceIntakeWorkerResultFocus {
+  readonly resultId: string;
+  readonly actionToken: string;
+}
+
+/**
+ * What ONE inbound delivery text is, for the provenance interlock:
+ *  - `not_a_delivery` — no inbound Link marker at all.
+ *  - `no_result` — a readable delivery carrying no NORMAL per-task Result
+ *    attempt (a dispatch, a taskless / maintenance Result, prose): not this
+ *    interlock's case.
+ *  - `original` — the delivery's own single legal Worker Result original.
+ *  - `illegal` — a delivery IS present but cannot yield a legal original: an
+ *    unreadable herdr-link/1 envelope, a malformed / non-legal NORMAL per-task
+ *    Result, or several originals in one delivery. This is the fail-closed
+ *    edge: a real Link that carries a broken original must NEVER collapse into
+ *    the `no_link_context` library seam (E2E-107).
+ *  - `other_round` — a readable delivery whose NORMAL per-task attempt belongs
+ *    to ANOTHER round: it names NEITHER focus member, or its only same-lane
+ *    attempt declares its own explicit valid `resultId` (a retry round rewrites
+ *    the replay key but keeps the lane token). Either way it is an observation
+ *    of a superseded round and never this call's typed failure.
+ */
+type InboundWorkerResultDelivery =
+  | { readonly state: 'not_a_delivery' }
+  | { readonly state: 'no_result' }
+  | { readonly state: 'original'; readonly original: SourceIntakeWorkerResultOriginal }
+  | { readonly state: 'other_round'; readonly native_key: string }
+  | { readonly state: 'illegal'; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+/**
+ * A carried attempt's OWN replay key, when it declares one the closed Worker
+ * Result validator would accept (non-empty, no control characters). It is the
+ * only member that separates a superseded retry round's attempt — which rewrote
+ * `resultId` but kept the lane `actionToken` — from THIS call's broken original;
+ * a missing or invalid key stays in focus and fails closed.
+ */
+function explicitWorkerResultId(object: Readonly<Record<string, unknown>>): string | undefined {
+  const value = object.resultId;
+  if (!isNonEmptyString(value)) return undefined;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f || code === 0x2028 || code === 0x2029) return undefined;
+  }
+  return value;
+}
+
+function classifyInboundWorkerResultDelivery(text: string, focus: SourceIntakeWorkerResultFocus): InboundWorkerResultDelivery {
+  if (!text.includes(INBOUND_MARKER)) return { state: 'not_a_delivery' };
+  const envelope = extractLinkEnvelope(text);
+  if (envelope === undefined) {
+    return {
+      state: 'illegal',
+      code: 'INTAKE.UNREADABLE',
+      reason: 'an inbound herdr-link delivery is present but its herdr-link/1 envelope is not readable — the delivered object is not determined, so this is never the no-Link library seam',
+    };
+  }
+  const nativeKey = `inbound:${envelope.id}`;
+  const originals = workerResultOriginalsFrom(envelope.message, nativeKey);
+  if (originals.length > 1) {
+    return {
+      state: 'illegal',
+      code: 'INTAKE.RECORD_AMBIGUOUS',
+      reason: `inbound delivery ${JSON.stringify(nativeKey)} carries ${originals.length} Worker Result originals — one delivery freezes exactly one object, so the delivered original is not determined`,
+    };
+  }
+  if (originals.length === 1) return { state: 'original', original: originals[0] };
+  const carried = carriedObjects(envelope.message)
+    .map((value) => asRecord(value))
+    .filter((value): value is Record<string, unknown> => value !== undefined);
+  const namesThisResult = carried.some((object) => object.resultId === focus.resultId);
+  // Only the interlock's own case counts: a maintenance / taskless delivery is
+  // never pulled into focus by the lane token it happens to carry.
+  const sameLaneAttempts = carried.filter(
+    (object) => attemptedNormalTaskResult(object) && object.actionToken === focus.actionToken,
+  );
+  const namesThisActionToken = sameLaneAttempts.length > 0;
+  const attempted = carried.some(attemptedNormalTaskResult);
+  if (!namesThisResult && !namesThisActionToken) {
+    // Neither focus member names this call: this is another round's delivery.
+    if (attempted) return { state: 'other_round', native_key: nativeKey };
+    return { state: 'no_result' };
+  }
+  // A retry round rewrites its replay key but keeps the lane token, so the lane
+  // token alone cannot tell that superseded round's mangled attempt from THIS
+  // call's broken original. When the delivery's only in-focus-looking member is
+  // a same-lane attempt that declares its OWN explicit valid `resultId`, the
+  // attempt belongs to that other round: observed, never promoted into this
+  // call's typed failure. A missing or invalid key — and a same-lane attempt
+  // that itself names the current resultId — stays this call's case and keeps
+  // failing closed.
+  if (!namesThisResult && sameLaneAttempts.every((object) => explicitWorkerResultId(object) !== undefined)) {
+    return { state: 'other_round', native_key: nativeKey };
+  }
+  return {
+    state: 'illegal',
+    code: 'INTAKE.RECORD_MISSING',
+    reason: `inbound delivery ${JSON.stringify(nativeKey)} carries a NORMAL per-task Worker Result attempt that is not the closed legal original (it does not pass the same Worker Result validator) — a broken delivered original is a typed no-write, never the no-Link library seam`,
+  };
+}
+
+const FROZEN_WORKER_RESULT_STRING_FIELDS = [
+  'native_key',
+  'result_id',
+  'stage_id',
+  'slice_id',
+  'task_id',
+  'action_token',
+  'git_basis_head',
+  'git_basis_branch',
+  'git_basis_worktree',
+] as const;
+
+/** Read ONE frozen capture entry back as an original (closed shape; `undefined` when the entry is not one). */
+function frozenWorkerResultOriginal(data: unknown): SourceIntakeWorkerResultOriginal | undefined {
+  const record = asRecord(data);
+  if (record === undefined || record.kind !== 'worker_result') return undefined;
+  const result = asRecord(record.result);
+  if (result === undefined) return undefined;
+  for (const field of FROZEN_WORKER_RESULT_STRING_FIELDS) {
+    if (!isNonEmptyString(record[field])) return undefined;
+  }
+  if (!SHA256_RE.test(String(record.payload_digest)) || !SHA256_RE.test(String(record.canonical_sha256))) return undefined;
+  const value = (field: (typeof FROZEN_WORKER_RESULT_STRING_FIELDS)[number]): string => String(record[field]);
+  return {
+    kind: 'worker_result',
+    native_key: value('native_key'),
+    result_id: value('result_id'),
+    payload_digest: String(record.payload_digest),
+    canonical_sha256: String(record.canonical_sha256),
+    stage_id: value('stage_id'),
+    slice_id: value('slice_id'),
+    task_id: value('task_id'),
+    action_token: value('action_token'),
+    git_basis_head: value('git_basis_head'),
+    git_basis_branch: value('git_basis_branch'),
+    git_basis_worktree: value('git_basis_worktree'),
+    result,
+  };
+}
+
+/**
+ * Resolution of the frozen original for ONE submitted `resultId` against THIS
+ * call's own parent session branch:
+ *  - `no_link_context` — no parent session addresses this root, or this branch
+ *    received no Worker Result over Link at all. The interlock does not apply
+ *    (library seam / pure fixture paths are exactly this case, so the
+ *    adapter↔library equivalence of E2E-33 / STATIC-41 is preserved).
+ *    A delivery of ANOTHER round is an observation of that superseded round: it
+ *    never becomes this call's failure, and it keeps the branch Link-carrying
+ *    (so a current `resultId` with no original is RECORD_MISSING, not absent).
+ *  - `resolved` — exactly one distinct original for that `resultId`.
+ *  - `unresolved` — a Link-carrying branch that cannot answer: no original for
+ *    the submitted `resultId` (rewritten identity), several CONFLICTING originals,
+ *    an unreadable/tampered frozen entry, or an unusable locator. The caller
+ *    fails closed typed before any durable write and names the missing input.
+ */
+export type SourceIntakeWorkerResultProvenance =
+  | { readonly state: 'no_link_context'; readonly reason: string }
+  | { readonly state: 'resolved'; readonly original: SourceIntakeWorkerResultOriginal }
+  | { readonly state: 'unresolved'; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+export function resolveWorkerResultProvenance(
+  projectRoot: string,
+  focus: SourceIntakeWorkerResultFocus,
+  env: SourceIntakeEnv = process.env,
+): SourceIntakeWorkerResultProvenance {
+  const resolvedRoot = path.resolve(projectRoot);
+  const sessionFile = env[SOURCE_INTAKE_PARENT_SESSION_FILE_ENV];
+  const sessionIdentity = env[SOURCE_INTAKE_PARENT_SESSION_ID_ENV];
+  if (!isNonEmptyString(sessionFile) || !isNonEmptyString(sessionIdentity)) {
+    return {
+      state: 'no_link_context',
+      reason: `no parent session context (${SOURCE_INTAKE_PARENT_SESSION_FILE_ENV} / ${SOURCE_INTAKE_PARENT_SESSION_ID_ENV}) — the original is never read from a workspace "latest session"`,
+    };
+  }
+  const resolvedFile = path.resolve(sessionFile);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(resolvedFile);
+  } catch {
+    return { state: 'unresolved', code: 'INTAKE.UNREADABLE', reason: `cannot stat the parent session source at ${JSON.stringify(resolvedFile)}` };
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    return { state: 'unresolved', code: 'INTAKE.NOT_REGULAR', reason: `the parent session source at ${JSON.stringify(resolvedFile)} is not a regular non-symlink file` };
+  }
+  const resolvedSessionRoot = path.dirname(resolvedFile);
+  let realFile: string;
+  let realRoot: string;
+  try {
+    realFile = fs.realpathSync(resolvedFile);
+    realRoot = fs.realpathSync(resolvedSessionRoot);
+  } catch {
+    return { state: 'unresolved', code: 'INTAKE.OUTSIDE_SESSION_ROOT', reason: `cannot resolve realpaths of the parent session source / session root: ${resolvedFile}` };
+  }
+  if (!isInside(realFile, realRoot)) {
+    return { state: 'unresolved', code: 'INTAKE.OUTSIDE_SESSION_ROOT', reason: `the parent session source ${JSON.stringify(resolvedFile)} is outside its session root ${JSON.stringify(resolvedSessionRoot)}` };
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(resolvedFile, 'utf8');
+  } catch {
+    return { state: 'unresolved', code: 'INTAKE.UNREADABLE', reason: `cannot read the parent session source at ${JSON.stringify(resolvedFile)}` };
+  }
+  const parsed = parseParentSession(raw, resolvedFile);
+  if (!parsed.ok) return { state: 'unresolved', code: parsed.code, reason: parsed.reason };
+  if (parsed.value.session_identity !== sessionIdentity) {
+    return {
+      state: 'unresolved',
+      code: 'INTAKE.SESSION_IDENTITY_MISMATCH',
+      reason: `the parent session header identity ${JSON.stringify(parsed.value.session_identity)} does not equal the parent context identity ${JSON.stringify(sessionIdentity)}`,
+    };
+  }
+  // A session recorded in another cwd IS another workspace's session (the same
+  // rule the on-demand source owns), so it never carries this root's Link chain.
+  if (path.resolve(parsed.value.cwd) !== resolvedRoot) {
+    return {
+      state: 'no_link_context',
+      reason: `the parent session header cwd ${JSON.stringify(parsed.value.cwd)} is not this accept root ${JSON.stringify(resolvedRoot)} — another workspace's session never carries this root's Link chain`,
+    };
+  }
+  const originals: SourceIntakeWorkerResultOriginal[] = [];
+  // Deliveries of OTHER rounds that this branch still carries. They never
+  // become this call's source or failure, but they DO prove the branch really
+  // is Link-carrying, so a missing original for the submitted resultId stays a
+  // typed `INTAKE.RECORD_MISSING` instead of degrading to the library seam.
+  const otherRoundDeliveries: string[] = [];
+  for (const entry of parsed.value.branch) {
+    if (entry.type === 'custom' && entry.customType === SOURCE_INTAKE_CAPTURE_ENTRY_TYPE) {
+      const data = asRecord(entry.data);
+      if (data === undefined || data.kind !== 'worker_result') continue;
+      const original = frozenWorkerResultOriginal(data);
+      if (original === undefined) {
+        return { state: 'unresolved', code: 'INTAKE.UNREADABLE', reason: `the frozen worker_result original entry in ${JSON.stringify(resolvedFile)} is not a readable original (its own closed shape is incomplete)` };
+      }
+      // A frozen entry whose declared digest no longer matches its own bytes was
+      // rewritten after the freeze: it can never witness the delivery.
+      const recomputed = canonicalObjectDigest(original.result);
+      if (recomputed !== original.canonical_sha256) {
+        return {
+          state: 'unresolved',
+          code: 'INTAKE.UNREADABLE',
+          reason: `the frozen worker_result original ${JSON.stringify(original.native_key)} declares canonical SHA-256 ${original.canonical_sha256} but its own bytes hash to ${recomputed} — a rewritten original never becomes a source`,
+        };
+      }
+      originals.push(original);
+      continue;
+    }
+    const message = entryRecordMessage(entry);
+    if (message === undefined || message.role !== 'user') continue;
+    const text = textOf(message);
+    if (text === undefined) continue;
+    const delivery = classifyInboundWorkerResultDelivery(text, focus);
+    if (delivery.state === 'illegal') {
+      // The delivery exists and names THIS call, but its original is not legal:
+      // fail closed typed BEFORE any durable write instead of falling back to
+      // no_link_context.
+      return { state: 'unresolved', code: delivery.code, reason: delivery.reason };
+    }
+    if (delivery.state === 'other_round') {
+      // A superseded round's attempt: observed only, never this call's failure.
+      otherRoundDeliveries.push(delivery.native_key);
+      continue;
+    }
+    if (delivery.state === 'original') originals.push(delivery.original);
+  }
+  if (originals.length === 0 && otherRoundDeliveries.length === 0) {
+    return {
+      state: 'no_link_context',
+      reason: `this call's own branch carries no inbound Link Worker Result original — the interlock applies only where the Result really arrived over Link`,
+    };
+  }
+  const frozenIds = [...new Set(originals.map((original) => original.result_id))];
+  const otherRounds =
+    otherRoundDeliveries.length === 0
+      ? ''
+      : `; it also carried other rounds' deliveries (${JSON.stringify(otherRoundDeliveries)}) that are not this call's source`;
+  const matches = originals.filter((original) => original.result_id === focus.resultId);
+  const distinct = new Map<string, SourceIntakeWorkerResultOriginal>();
+  for (const match of matches) {
+    if (!distinct.has(match.canonical_sha256)) distinct.set(match.canonical_sha256, match);
+  }
+  if (matches.length === 0) {
+    return {
+      state: 'unresolved',
+      code: 'INTAKE.RECORD_MISSING',
+      reason: `no frozen Worker Result original with resultId ${JSON.stringify(focus.resultId)} on this call's own branch (this branch froze ${JSON.stringify(frozenIds)}${otherRounds}) — a rewritten identity is never the delivered original`,
+    };
+  }
+  if (distinct.size > 1) {
+    return {
+      state: 'unresolved',
+      code: 'INTAKE.RECORD_AMBIGUOUS',
+      reason: `resultId ${JSON.stringify(focus.resultId)} has ${distinct.size} CONFLICTING frozen originals on this call's own branch (${JSON.stringify(matches.map((match) => match.native_key))}) — the delivered object is not determined`,
+    };
+  }
+  return { state: 'resolved', original: [...distinct.values()][0] };
+}
+
+/** One named member of the interlock's byte comparison (never a generic "invalid"). */
+export interface WorkerResultProvenanceMismatch {
+  readonly member: 'resultId' | 'payload' | 'stageSlice' | 'taskId' | 'actionToken' | 'gitBasis';
+  readonly detail: string;
+}
+
+/**
+ * Compare the submitted Worker Result against the frozen original it claims:
+ * canonical bytes first (digest equality is the pass), then the named binding
+ * members so a refusal says WHICH member the acceptance would have rewritten.
+ */
+export function compareWorkerResultToFrozenOriginal(
+  original: SourceIntakeWorkerResultOriginal,
+  submitted: Readonly<Record<string, unknown>>,
+  validated: ValidatedWorkerTaskResult,
+): WorkerResultProvenanceMismatch | undefined {
+  const submittedDigest = canonicalObjectDigest(submitted);
+  if (submittedDigest === original.canonical_sha256) return undefined;
+  // Named member order is binding-first: the payload digest covers the identity
+  // members too, so it is reported only when no single member explains the gap.
+  if (validated.resultId !== original.result_id) {
+    return {
+      member: 'resultId',
+      detail: `submitted resultId ${JSON.stringify(validated.resultId)} is not the delivered ${JSON.stringify(original.result_id)}`,
+    };
+  }
+  if (validated.stageId !== original.stage_id || validated.sliceId !== original.slice_id) {
+    return {
+      member: 'stageSlice',
+      detail: `submitted ${validated.stageId}/${validated.sliceId} is not the delivered ${original.stage_id}/${original.slice_id}`,
+    };
+  }
+  if (validated.taskId !== original.task_id) {
+    return {
+      member: 'taskId',
+      detail: `submitted taskId ${JSON.stringify(validated.taskId)} is not the delivered ${JSON.stringify(original.task_id)}`,
+    };
+  }
+  if (validated.actionToken !== original.action_token) {
+    return { member: 'actionToken', detail: 'the submitted actionToken is not the delivered token' };
+  }
+  if (
+    validated.gitBasis.head !== original.git_basis_head ||
+    validated.gitBasis.branch !== original.git_basis_branch ||
+    validated.gitBasis.worktree !== original.git_basis_worktree
+  ) {
+    return {
+      member: 'gitBasis',
+      detail: `submitted Git basis ${validated.gitBasis.head}/${validated.gitBasis.branch}/${validated.gitBasis.worktree} is not the delivered ${original.git_basis_head}/${original.git_basis_branch}/${original.git_basis_worktree}`,
+    };
+  }
+  const payloadDigest = computeResultPayloadDigest(validated);
+  if (payloadDigest !== original.payload_digest) {
+    return {
+      member: 'payload',
+      detail: `submitted payload digest ${payloadDigest} is not the delivered ${original.payload_digest}`,
+    };
+  }
+  return {
+    member: 'payload',
+    detail: `the submitted Worker Result bytes (${submittedDigest}) are not the delivered bytes (${original.canonical_sha256})`,
+  };
+}
+
 /**
  * Prepare THIS call's intake context from the parent Pi session's own native
  * branch + minimal capture entries (on demand, no persistence of the locator).
  */
-export function prepareParentSessionSource(projectRoot: string, env: SourceIntakeEnv): SourceIntakePreparation {
+export function prepareParentSessionSource(
+  projectRoot: string,
+  env: SourceIntakeEnv,
+  focusToken?: string,
+): SourceIntakePreparation {
   const resolvedRoot = path.resolve(projectRoot);
   const sessionFile = env[SOURCE_INTAKE_PARENT_SESSION_FILE_ENV];
   const sessionIdentity = env[SOURCE_INTAKE_PARENT_SESSION_ID_ENV];
@@ -1031,7 +1621,7 @@ export function prepareParentSessionSource(projectRoot: string, env: SourceIntak
       `the parent session header cwd ${JSON.stringify(parsed.value.cwd)} does not equal the project root ${JSON.stringify(resolvedRoot)}`,
     );
   }
-  const replay = replaySessionFacts(parsed.value.branch, resolvedRoot);
+  const replay = replaySessionFacts(parsed.value.branch, resolvedRoot, focusToken);
   if (!replay.ok) return failure(replay.code, replay.reason);
   const records = projectSourceRecords(replay.facts);
   const viewFile = deriveSessionViewPath(resolvedSessionRoot, sessionIdentity);
@@ -1068,8 +1658,9 @@ export function prepareSourceIntakeContext(
   projectRoot: string,
   env: SourceIntakeEnv,
   explicit?: SourceIntakeExplicitLocator,
+  focusToken?: string,
 ): SourceIntakePreparation {
-  const prepared = prepareParentSessionSource(projectRoot, env);
+  const prepared = prepareParentSessionSource(projectRoot, env, focusToken);
   if (prepared.ok) return prepared;
   // STRICT SESSION ISOLATION (PO-S41-A-02, review finding
   // SR-S41-INITIAL-01-03): there is NO explicit-locator fallback. A failed

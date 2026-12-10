@@ -3,16 +3,16 @@
  *
  * ONE high-level semantic event (`planning.acceptance`) replaces the Brain-side
  * hand-assembly of the accepted `planning_verification_result` + `plan_acceptance`
- * pair (ADR-026 / E2E-33 / STATIC-41; .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity / §2.2.2 /
- * .agents/contracts/framework/planning.md#/entities/planning-acceptance-succession).
+ * pair (ADR-026 / E2E-33 / STATIC-41; .agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity / §2.2.2 /
+ * .agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession).
  *
  * Caller-owned (semantic sources that cannot be derived from current durable
- * state — .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity):
+ * state — .agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity):
  *   - the brain-authorized transition subject (`stage_id`);
  *   - the candidate Thin Plan ref + digest established by Planning Flow;
  *   - the accepted SPV structured outcome (`verdict`, `action_token`);
  *   - the delivery cycle identity when it is a NEW cycle (the cycle id is a new
- *     semantic source identity minted at Propose completion — .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity).
+ *     semantic source identity minted at Propose completion — .agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity).
  *
  * Runtime-derived (never caller-supplied):
  *   - the current open delivery cycle (ambiguous / closed cycle fail closed);
@@ -36,9 +36,11 @@ import {
 } from './binding';
 import {
   isCycleClosed,
+  supportScopeOfContext,
 } from './cycle';
 import { materializeFail } from './materialization-error';
 import { verifyProjectReadySupportError } from './terminal';
+import { planningDurableGitBasis } from './git-basis';
 import type {
   MesSemanticEvent,
   MesSemanticEventCatalogEntry,
@@ -62,13 +64,29 @@ function isSha256Hex(value: unknown): value is string {
 }
 
 /**
- * A cycle anchor for current-cycle resolution: ANY cycle-bearing PVR/PA
- * planning fact — the SAME set the store's `planningBindingCycles` derives,
- * so the materializer's pre-check can never disagree with the write boundary.
+ * (S86-A-T01 / ADR-059 / ADR-060 / contracts §2.6.2) The ONE cycle-identity
+ * extraction of this write guard: the cycle a durable fact names, through its
+ * closed per-kind position —
+ *
+ *   - a `cycle_anchor` fact names its cycle at the envelope TOP LEVEL (the
+ *     minimal anchor that survives a Stage-level rotation, so this guard keeps
+ *     its comparison input when every PVR/PA of the cycle has left the active
+ *     surface);
+ *   - a cycle-bearing PVR/PA planning fact names it INSIDE `plan_binding` (the
+ *     same set the store's `planningBindingCycles` derives).
+ *
+ * Nothing else contributes a key, and the closedness algorithm below is
+ * untouched (`isCycleClosed` stays the ONE oracle): the anchor is a cycle
+ * identity INPUT only, never a second currentness resolver.
  */
-function isCycleAnchoredPlanningFact(fact: MesFactEnvelope): boolean {
-  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return false;
-  return isNonEmptyString(fact.plan_binding?.delivery_cycle_id);
+function cycleIdentityOf(fact: MesFactEnvelope): string | undefined {
+  if (fact.fact_kind === 'cycle_anchor') {
+    const anchored = fact.delivery_cycle_id;
+    return isNonEmptyString(anchored) ? anchored : undefined;
+  }
+  if (fact.fact_kind !== 'planning_verification_result' && fact.fact_kind !== 'plan_acceptance') return undefined;
+  const cycle = fact.plan_binding?.delivery_cycle_id;
+  return isNonEmptyString(cycle) ? cycle : undefined;
 }
 
 /**
@@ -81,11 +99,18 @@ function resolveCurrentCycle(
   eventKind: string,
   callerCycle: string,
 ): void {
+  // (S51-B-T04) The DURABLE-side scope of this resolution: the materializer hands
+  // the handler the store's durable fact ids next to the (durable ∪ carrier)
+  // `current` array, so the ONE closedness owner can tell a retained durable
+  // terminal (rotation exemption applies) from an Evidence-only carrier terminal
+  // (never exempt). The scope also memoizes the ONE classification of this view
+  // (R2): one resolution pays one classification, not one per cycle.
+  const supportScope = supportScopeOfContext(context);
   const planningCycles = new Set<string>();
   for (const fact of context.current) {
-    if (!isCycleAnchoredPlanningFact(fact)) continue;
-    const cycle = fact.plan_binding?.delivery_cycle_id;
-    if (isNonEmptyString(cycle) && !isCycleClosed(context.current, cycle)) planningCycles.add(cycle);
+    const cycle = cycleIdentityOf(fact);
+    if (cycle === undefined) continue;
+    if (!isCycleClosed(context.current, cycle, supportScope)) planningCycles.add(cycle);
   }
   if (planningCycles.size > 1) {
     materializeFail(
@@ -105,7 +130,7 @@ function resolveCurrentCycle(
     }
     return;
   }
-  if (isCycleClosed(context.current, callerCycle)) {
+  if (isCycleClosed(context.current, callerCycle, supportScope)) {
     materializeFail(
       'binding-mismatch',
       `semantic event ${eventKind} delivery_cycle_id ${JSON.stringify(callerCycle)} is already CLOSED by a legal matching terminal — closed-cycle planning facts are history-only and never accept a new generation — no-write`,
@@ -189,7 +214,12 @@ export const planningAcceptanceHandler: MesSemanticEventHandler = (
   const resultRef = `mes:result:planning:${identity}`;
   const workId = `mes:work:planning:${identity}`;
   const paId = `mes:fact:plan_acceptance:${identity}`;
-  const gitBasis = event.binding.git_basis;
+  // (S79-A-T01 / PO-S79-A-01) The durable Planning shape is HEAD-ONLY: the
+  // event binding's Git basis is the transaction basis (head + branch +
+  // worktree), but the materialized PVR/PA carry only the verified head —
+  // never the binding's branch/worktree copied in as durable field values.
+  const eventGitBasis = event.binding.git_basis;
+  const gitBasis = eventGitBasis === undefined ? undefined : planningDurableGitBasis(eventGitBasis.head);
 
   // Replay stability: a replayed semantic event must reproduce its already
   // durable generation byte-for-byte, so an existing generation keeps its

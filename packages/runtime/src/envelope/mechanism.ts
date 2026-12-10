@@ -36,8 +36,8 @@
  *     RESULT_INVALID (unknown / missing / non-closed content) and
  *     RESULT_BINDING_MISMATCH (binding-level mismatch — constructible by
  *     family modules through the same typed error), per the framework
- *     `fail-closed-mechanical-rules` oracle (.agents/contracts/framework/
- *     runtime.md), with the same structured `{path, message}` field errors
+ *     `fail-closed-mechanical-rules` oracle
+ *     (.agents/contracts/brain/automation/runtime.md), with the same structured `{path, message}` field errors
  *     as the existing Result / Work Packet seams — no new error system is
  *     introduced (contracts §7).
  *
@@ -369,12 +369,22 @@ function checkFields(
   errors: EnvelopeFieldError[],
 ): void {
   // 1) Unknown keys (incl. any transport/session metadata, next-action /
-  //    route / reasoning fields) fail closed — closed field set.
+  //    route / reasoning fields) fail closed — closed field set. Collect-all is
+  //    the pre-existing behaviour (one error per unknown key); each refusal now
+  //    also attaches THIS layer's complete legal closed set (S57-C-T04 /
+  //    contracts §1.1「现状与实现义务」① envelope half): the names come from the
+  //    SAME `fields` declaration the membership check reads, so a nested object
+  //    layer prints its own nested set and the typed `RESULT_INVALID` /
+  //    `EnvelopeValidationError` structure is untouched.
   const known = new Set<string>();
   fields.forEach((field) => known.add(field.name));
+  const closedSchema = [...known].join(', ');
   for (const key of Object.keys(record)) {
     if (!known.has(key)) {
-      errors.push({ path: `${basePath}.${key}`, message: `Unknown field "${key}"` });
+      errors.push({
+        path: `${basePath}.${key}`,
+        message: `Unknown field "${key}" (closed schema: ${closedSchema})`,
+      });
     }
   }
   // 2) Presence (required / optional / conditional) + closed value checks.
@@ -511,4 +521,41 @@ function resolveDeclarationFields(
     return declaration.declaration.fields;
   }
   return declaration.fields;
+}
+/**
+ * Execute ONE declared field's VALUE rule over a standalone carrier record.
+ *
+ * A family that derives a closed ARTIFACT from a subset of its own envelope
+ * fields (the Review report carries `enforcement_points` /
+ * `non_blocking_observations` verbatim, runtime.md review-result-contract)
+ * must not restate that subset's shape in a second place. This entry runs the
+ * SAME executor (`verifyValue`) over the SAME declaration the envelope uses,
+ * so the artifact and the envelope can never drift apart. Presence is NOT
+ * decided here (a derived artifact has its own presence contract); the caller
+ * declares presence and passes the value.
+ *
+ * Pure and import-free: it reads a declaration already in memory and returns
+ * the collected field errors (empty = the value satisfies the declaration).
+ */
+export function validateDeclaredFieldValue(
+  field: EnvelopeFieldDeclaration,
+  value: unknown,
+  path: string,
+): readonly EnvelopeFieldError[] {
+  const errors: EnvelopeFieldError[] = [];
+  verifyValue(field.kind, value, path, errors);
+  return errors;
+}
+
+/**
+ * The declared field object of one schema field (exact case-sensitive name).
+ * Returns `undefined` when the schema declares no such field — a family
+ * deriving an artifact from a subset cannot invent a field the envelope does
+ * not own.
+ */
+export function declaredField(
+  source: EnvelopeSchema | EnvelopeSchemaDeclaration | readonly EnvelopeFieldDeclaration[],
+  name: string,
+): EnvelopeFieldDeclaration | undefined {
+  return resolveDeclarationFields(source).find((field) => field.name === name);
 }

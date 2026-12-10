@@ -1,7 +1,7 @@
 /**
  * @proofloop/runtime — mechanical catalog family: Execute CV Result
- * (R3-B / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/framework/runtime.md#/entities/mes-binding-critical-identity /
- * §2.2.3, .agents/contracts/framework/runtime.md#/entities/mes-operational-transaction-boundary).
+ * (R3-B / G6, ADR-026 / E2E-33 / STATIC-41, .agents/contracts/brain/automation/runtime.md#/entities/mes-binding-critical-identity /
+ * §2.2.3, .agents/contracts/brain/automation/runtime.md#/entities/mes-operational-transaction-boundary).
  *
  * Brain owns whether a fresh verifier CV output is accepted and how the flow
  * proceeds; Runtime only verifies the requested acceptance is legally bindable
@@ -44,9 +44,15 @@
  *     mechanically interlocked with the REQUIRED `gitBasis.diffRef` product by
  *     CONTENT (applied to the recorded head tree on a second isolated index it
  *     must reproduce the SAME tree; a missing / escaping / non-regular /
- *     stale / forged / incomplete product is a typed no-write). Facts written
- *     by the pre-patch owner carry no such field: their REPLAY is matched on
- *     the pre-patch identity first and stays byte-identical (never back-filled);
+ *     stale / forged / incomplete product is a typed no-write, and a tree
+ *     mismatch names BOTH the expected (product-reproduced) tree and the actual
+ *     (derived) tree). Registered residue — NOT closed here, and no field /
+ *     code / Gate is added for it: a product that was substituted but happens to
+ *     reproduce the CURRENT tree is indistinguishable by tree equality; that the
+ *     product is the verifier's own round product is guaranteed by Brain's
+ *     handover discipline (contracts.md §2.6 / §4.4), not by this derivation.
+ *     Facts written by the pre-patch owner carry no such field: their REPLAY is
+ *     matched on the pre-patch identity first and stays byte-identical (never back-filled);
  *   - for `FINDINGS`/`BLOCKED`: the required `finding` fact(s) bound to that
  *     durable result (verifier verdict + the CV's non-null claim) — Brain
  *     arbitration is a SEPARATE later event (R3-C), never materialized here.
@@ -64,16 +70,35 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { canonicalStringify } from '../canonical';
+// (S93-G-T01 / PO-S93-C-01) The ONE canonical candidate-ref identity owner.
+import { canonicalCandidateRef } from '../git-boundary';
 import { canonicalPathWithinRoot, openNoFollowRead } from '../path-guard';
 import {
   resolveCurrentAcceptedGeneration,
   resolveCurrentWorkTip,
+  withResolvedRequestVersionMembers,
 } from './binding';
 import {
+  openCycleDurabilityOfContext,
   resolveCurrentOpenCycle,
 } from './cycle';
 import { materializeFail } from './materialization-error';
-import { validateCvResult, CvResultEnvelope, CvVerdict } from '../execute/cv-result';
+import {
+  hasFrozenLegacyCvReceiptShape,
+  validateCvResultReceipt,
+  CvResultEnvelope,
+  CvVerdict,
+} from '../execute/cv-result';
+import {
+  readAcceptedPlanExecutionGraph,
+  readAcceptedPlanProofEntities,
+} from './accepted-plan-reader';
+import {
+  CV_PO_REFUTATIONS_PAYLOAD_DECLARATION,
+  deriveCvPoRefutations,
+  validateCvPoRefutation,
+} from '../envelope/worker-cv-family';
+import type { CvPoRefutation } from '../envelope/worker-cv-family';
 import type {
   MesSemanticEvent,
   MesSemanticEventCatalogEntry,
@@ -168,6 +193,68 @@ function gitBasisCall(
   }
 }
 
+/** Best-effort Git probe: `undefined` on ANY failure (a diagnosis probe never decides a no-write). */
+function tryGitProbe(cwd: string, args: readonly string[]): string | undefined {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.GIT_INDEX_FILE;
+  try {
+    const output = execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    }).trim();
+    return output === '' ? undefined : output;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * (S93-G-T01 / PO-S93-C-01, contracts.md §4.4) Why does the lane worktree HEAD
+ * differ from the recorded CV head? A moved lane HEAD has many causes, and
+ * "the candidate was frozen BEFORE this CV round was materialized" (reversed
+ * order) is only ONE of them. It is CONFIRMED by mechanical candidate evidence
+ * of THIS attempt — never by the caller's envelope claim:
+ *
+ *   - the CURRENT attempt's canonical candidate ref, DERIVED here from
+ *     stage / slice / attempt scope. The caller's `gitBasis.candidateRef` is
+ *     deliberately not consulted: every value `isCanonicalGitRef` accepts is
+ *     legal there (`HEAD`, `@`, `ORIG_HEAD`, a bare drift commit SHA …), so it
+ *     can never answer "was this commit the frozen candidate of this attempt?";
+ *   - the commit chain: the ref must resolve to the LIVE lane HEAD, and that
+ *     candidate commit must sit directly on the recorded CV head;
+ *   - the live state: the lane worktree is ACTUALLY checked out at that commit
+ *     (the observed HEAD above).
+ *
+ * Every branch names BOTH the actual (live lane HEAD) and the expected
+ * (recorded CV head) version, and a missing leg leaves the early-freeze
+ * attribution explicitly UNPROVEN instead of blaming the caller for a freeze
+ * that the evidence does not support.
+ */
+function describeLaneHeadDrift(args: {
+  readonly worktreeAbs: string;
+  readonly head: string;
+  readonly observedHead: string;
+  readonly attemptCandidateRef: string;
+}): string {
+  const versions = `actual version (live lane worktree HEAD) ${args.observedHead} / expected version (recorded CV head) ${args.head}`;
+  const candidateRef = JSON.stringify(args.attemptCandidateRef);
+  const candidateSha = tryGitProbe(args.worktreeAbs, ['rev-parse', '--verify', '--quiet', `${args.attemptCandidateRef}^{commit}`]);
+  if (candidateSha === undefined) {
+    return `lane worktree HEAD ${args.observedHead} does not equal the recorded CV head ${args.head} — ${versions}: the current attempt's canonical candidate ref ${candidateRef} does not resolve to a commit, so NO candidate evidence exists — an early freeze is POSSIBLE but NOT PROVEN (the lane HEAD may have drifted for any other reason), no-write`;
+  }
+  if (candidateSha !== args.observedHead) {
+    return `lane worktree HEAD ${args.observedHead} does not equal the recorded CV head ${args.head} — ${versions}: the current attempt's canonical candidate ref ${candidateRef} resolves to ${candidateSha}, NOT to the live lane HEAD, so the live state does not prove an early freeze — an early freeze is POSSIBLE but NOT PROVEN, no-write`;
+  }
+  const chain = tryGitProbe(args.worktreeAbs, ['rev-list', '--parents', '-n', '1', args.observedHead]);
+  const parent = chain === undefined ? undefined : chain.split(/\s+/)[1];
+  if (parent !== args.head) {
+    return `lane worktree HEAD ${args.observedHead} does not equal the recorded CV head ${args.head} — ${versions}: the live lane HEAD IS the current attempt's canonical candidate commit, but its parent ${parent ?? '<root commit>'} is not the recorded CV head, so the commit chain does not prove an early freeze of THIS basis — an early freeze is POSSIBLE but NOT PROVEN, no-write`;
+  }
+  return `lane worktree HEAD ${args.observedHead} does not equal the recorded CV head ${args.head} — ${versions}: CONFIRMED reversed order — the current attempt's canonical candidate ref ${candidateRef} points at that commit and the candidate commit sits directly on the recorded CV head ${args.head}, so the candidate was frozen BEFORE this CV round was materialized, no-write`;
+}
+
 /** Read the REQUIRED `gitBasis.diffRef` product as a root-bound regular file. */
 function readDiffRefProduct(eventKind: string, root: string, diffRef: string): Buffer {
   const opened = openNoFollowRead(root, diffRef);
@@ -192,19 +279,178 @@ function readDiffRefProduct(eventKind: string, root: string, diffRef: string): B
 }
 
 /**
- * The ONE basis-version derivation of this module (PO-S21-D-01 / PO-S21-D-03):
+ * The ONE controlled-snapshot basis version of a lane worktree
+ * (PO-S21-D-01 / PO-S21-D-03; EXPORTED by S96-C-T01 / PO-S96-C-01 so the repair
+ * authorization gate asks this SAME owner instead of deriving a second copy):
  *
- *   digest = sha256(canonicalStringify({head, tree}))
+ *   basis_diff_digest = sha256(canonicalStringify({head, tree}))
  *
- * where `tree` is the CONTROLLED SNAPSHOT TREE of the current lane worktree
+ * where `tree` is the CONTROLLED SNAPSHOT TREE of the lane worktree
  * (`read-tree <head>` + `add -A` + `write-tree` on an isolated temporary
  * index — untracked files, modifications, deletions and mode changes are all
  * covered, `.gitignore` is respected, and the real index / worktree / ref are
- * never written), and the REQUIRED `diffRef` product is interlocked by CONTENT:
- * applied to the recorded `head` tree on a SECOND isolated temporary index it
- * must reproduce the very same tree. Any deviation (missing / escaping /
- * non-regular / unreadable product, a product that is stale, forged or
- * incomplete — e.g. it omits an untracked file) is a typed no-write.
+ * never written). A lane worktree HEAD that is not the recorded `head` is a
+ * typed no-write; `describeLaneHeadDrift` supplies the honesty rules of that
+ * diagnosis when the caller can name this attempt's canonical candidate ref.
+ *
+ * This is the module's ONLY basis derivation: the CV materialization interlock
+ * below calls it, and so does every later consumer (the `finding.disposition`
+ * repair-order gate), so one basis can never have two derived versions.
+ */
+export interface ControlledBasisVersion {
+  /** the lane worktree ref the version was derived in (root-relative) */
+  readonly worktree: string;
+  /** the recorded execution head the snapshot was taken at */
+  readonly head: string;
+  /** the CONTROLLED SNAPSHOT TREE object id */
+  readonly tree: string;
+  /** sha256(canonicalStringify({head, tree})) */
+  readonly basis_diff_digest: string;
+  /**
+   * WHERE the controlled tree was read from (diagnosis only): the live lane
+   * worktree, or — when that Work's worktree is gone — the INTEGRATED commit whose
+   * tree IS the verified tree. The digest formula is the same either way.
+   */
+  readonly tree_source: string;
+}
+
+/** Resolve the lane worktree inside the canonical root (one failure text for both entries). */
+function resolveLaneWorktreeAbs(owner: string, root: string | undefined, worktreeRef: string): string {
+  if (!isNonEmptyString(root)) {
+    materializeFail(
+      'unreadable',
+      `semantic event ${owner} requires the canonical project root to derive the CV basis version — no-write`,
+      owner,
+    );
+  }
+  const worktreeAbs = canonicalPathWithinRoot(root as string, worktreeRef);
+  if (worktreeAbs === null) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${owner} lane worktree ${JSON.stringify(worktreeRef)} does not resolve inside the project root — no-write`,
+      owner,
+    );
+  }
+  return worktreeAbs as string;
+}
+
+export function deriveControlledBasisVersion(input: {
+  /** the calling event/entry kind; used only to compose the failure text */
+  readonly owner: string;
+  readonly root: string | undefined;
+  readonly worktreeRef: string;
+  readonly head: string;
+  /** this attempt's canonical candidate ref (drift attribution only; may be absent) */
+  readonly attemptCandidateRef?: string;
+  /**
+   * (S96-C-T01 / 方案 A) The INTEGRATED commit whose tree is the tree the verifier
+   * observed — supplied only by an entry that already knows the round's
+   * integration fact. It is consulted ONLY when the Work's own worktree is
+   * unreachable (a cleaned-up lane): an unreachable worktree has no live snapshot
+   * to take, and the integration commit's tree IS the committed controlled tree.
+   * A reachable worktree is never redirected (identical derivation as before), and
+   * an unreachable worktree WITHOUT this value stays a typed no-write.
+   */
+  readonly unreachableWorktreeCommit?: { readonly commit: string; readonly source: string };
+}): ControlledBasisVersion {
+  const owner = input.owner;
+  const head = input.head;
+  const worktreeAbs = resolveLaneWorktreeAbs(owner, input.root, input.worktreeRef);
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pl-cv-basis-'));
+  try {
+    const snapshotIndex = path.join(tempDir, 'snapshot.index');
+
+    // Is the Work's own worktree still readable at all? A cleaned-up lane Work is
+    // the ONLY case in which the controlled tree comes from elsewhere; a reachable
+    // worktree with a moved HEAD keeps its own diagnosis below.
+    const reachableHead = tryGitProbe(worktreeAbs, ['rev-parse', 'HEAD']);
+    if (reachableHead === undefined) {
+      const integration = input.unreachableWorktreeCommit;
+      if (integration === undefined) {
+        materializeFail(
+          'unreadable',
+          `semantic event ${owner} cannot read the controlled CV basis snapshot: lane worktree ${JSON.stringify(
+            input.worktreeRef,
+          )} is not reachable (the Work's worktree was removed) and no integrated commit of this round carries the verified tree — no-write`,
+          owner,
+        );
+      }
+      const integratedTree = gitBasisCall(owner, String(input.root), ['rev-parse', `${integration.commit}^{tree}`]).trim();
+      if (!/^[0-9a-f]{40,64}$/.test(integratedTree)) {
+        materializeFail(
+          'invalid-derived-fact',
+          `semantic event ${owner} derived a non-tree object for the controlled CV snapshot from integrated commit ${JSON.stringify(
+            integration.commit,
+          )} — no-write`,
+          owner,
+        );
+      }
+      // The SAME canonical form as the live snapshot: the recorded head plus the
+      // tree the verifier observed.
+      const digest = createHash('sha256')
+        .update(Buffer.from(canonicalStringify({ head, tree: integratedTree }), 'utf8'))
+        .digest('hex');
+      return {
+        worktree: input.worktreeRef,
+        head,
+        tree: integratedTree,
+        basis_diff_digest: digest,
+        tree_source: integration.source,
+      };
+    }
+
+    const observedHead = gitBasisCall(owner, worktreeAbs, ['rev-parse', 'HEAD']).trim();
+    if (observedHead !== head) {
+      const versions = `actual version (live lane worktree HEAD) ${observedHead} / expected version (recorded head) ${head}`;
+      const drift =
+        input.attemptCandidateRef === undefined
+          ? `${versions}: no-write`
+          : describeLaneHeadDrift({
+              worktreeAbs,
+              head,
+              observedHead,
+              attemptCandidateRef: input.attemptCandidateRef,
+            });
+      materializeFail('binding-mismatch', `semantic event ${owner} ${drift}`, owner);
+    }
+
+    gitBasisCall(owner, worktreeAbs, ['read-tree', head], snapshotIndex);
+    gitBasisCall(owner, worktreeAbs, ['add', '-A'], snapshotIndex);
+    const tree = gitBasisCall(owner, worktreeAbs, ['write-tree'], snapshotIndex).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(tree)) {
+      materializeFail(
+        'invalid-derived-fact',
+        `semantic event ${owner} derived a non-tree object for the controlled CV snapshot — no-write`,
+        owner,
+      );
+    }
+    const digest = createHash('sha256')
+      .update(Buffer.from(canonicalStringify({ head, tree }), 'utf8'))
+      .digest('hex');
+    return {
+      worktree: input.worktreeRef,
+      head,
+      tree,
+      basis_diff_digest: digest,
+      tree_source: `the live controlled snapshot of the lane worktree ${JSON.stringify(input.worktreeRef)}`,
+    };
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The CV materialization's basis version: the SAME controlled snapshot as
+ * `deriveControlledBasisVersion`, plus the interlock of the REQUIRED `diffRef`
+ * product by CONTENT — applied to the recorded `head` tree on a SECOND isolated
+ * temporary index it must reproduce the very same tree. Any deviation (missing /
+ * escaping / non-regular / unreadable product, a product that is stale, forged
+ * or incomplete — e.g. it omits an untracked file) is a typed no-write.
+ *
+ * (S93-G-T01 / PO-S93-C-01) A lane worktree HEAD that is not the recorded CV
+ * head is also a typed no-write, but the diagnosis is NOT allowed to attribute
+ * every version mismatch to "you froze the candidate early" (contracts.md §4.4
+ * diagnosis honesty) — that decision lives in the ONE shared derivation above.
  *
  * The value is never caller-supplied and never read from the environment.
  */
@@ -214,72 +460,208 @@ function deriveBasisDiffDigest(
   worktreeRef: string,
   head: string,
   diffRef: string,
+  attemptCandidateRef: string,
 ): string {
-  if (!isNonEmptyString(root)) {
-    materializeFail(
-      'unreadable',
-      `semantic event ${eventKind} requires the canonical project root to derive the CV basis version — no-write`,
-      eventKind,
-    );
-  }
-  const worktreeAbs = canonicalPathWithinRoot(root as string, worktreeRef);
-  if (worktreeAbs === null) {
-    materializeFail(
-      'binding-mismatch',
-      `semantic event ${eventKind} lane worktree ${JSON.stringify(worktreeRef)} does not resolve inside the project root — no-write`,
-      eventKind,
-    );
-  }
+  const worktreeAbs = resolveLaneWorktreeAbs(eventKind, root, worktreeRef);
   const patchBytes = readDiffRefProduct(eventKind, root as string, diffRef);
+  const snapshot = deriveControlledBasisVersion({
+    owner: eventKind,
+    root,
+    worktreeRef,
+    head,
+    attemptCandidateRef,
+  });
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pl-cv-basis-'));
   try {
-    const snapshotIndex = path.join(tempDir, 'snapshot.index');
     const patchIndex = path.join(tempDir, 'patch.index');
     const patchFile = path.join(tempDir, 'basis.patch');
 
-    const observedHead = gitBasisCall(eventKind, worktreeAbs as string, ['rev-parse', 'HEAD']).trim();
-    if (observedHead !== head) {
-      materializeFail(
-        'binding-mismatch',
-        `semantic event ${eventKind} lane worktree HEAD ${observedHead} does not equal the recorded CV head ${head} — no-write`,
-        eventKind,
-      );
-    }
-
-    gitBasisCall(eventKind, worktreeAbs as string, ['read-tree', head], snapshotIndex);
-    gitBasisCall(eventKind, worktreeAbs as string, ['add', '-A'], snapshotIndex);
-    const tree = gitBasisCall(eventKind, worktreeAbs as string, ['write-tree'], snapshotIndex).trim();
-    if (!/^[0-9a-f]{40,64}$/.test(tree)) {
-      materializeFail(
-        'invalid-derived-fact',
-        `semantic event ${eventKind} derived a non-tree object for the controlled CV snapshot — no-write`,
-        eventKind,
-      );
-    }
-    const digest = createHash('sha256')
-      .update(Buffer.from(canonicalStringify({ head, tree }), 'utf8'))
-      .digest('hex');
-
     // Content interlock: the recorded diff product must reproduce THIS tree.
     fs.writeFileSync(patchFile, patchBytes);
-    gitBasisCall(eventKind, worktreeAbs as string, ['read-tree', head], patchIndex);
+    gitBasisCall(eventKind, worktreeAbs, ['read-tree', head], patchIndex);
     // `--allow-empty` only admits a product with NO hunks at all (a legally
     // unchanged controlled snapshot); it never loosens the tree comparison
     // below, so an empty product recorded against a CHANGED worktree still
     // fails closed (patch tree = head tree != derived tree).
-    gitBasisCall(eventKind, worktreeAbs as string, ['apply', '--cached', '--allow-empty', patchFile], patchIndex, 'binding-mismatch');
-    const patchTree = gitBasisCall(eventKind, worktreeAbs as string, ['write-tree'], patchIndex).trim();
-    if (patchTree !== tree) {
+    gitBasisCall(eventKind, worktreeAbs, ['apply', '--cached', '--allow-empty', patchFile], patchIndex, 'binding-mismatch');
+    const patchTree = gitBasisCall(eventKind, worktreeAbs, ['write-tree'], patchIndex).trim();
+    if (patchTree !== snapshot.tree) {
       materializeFail(
         'binding-mismatch',
-        `semantic event ${eventKind} gitBasis.diffRef product ${JSON.stringify(diffRef)} does not reproduce the derived controlled CV snapshot tree — the verification basis is not bound by content, no-write`,
+        `semantic event ${eventKind} gitBasis.diffRef product ${JSON.stringify(diffRef)} reproduces expected tree ${patchTree} (the verifier-observed basis) but the current controlled CV snapshot tree is ${snapshot.tree} — expected tree ${patchTree} / actual tree ${snapshot.tree}: the recorded basis is not bound by content (a producer write landed after the verdict, e.g. late materialization), no-write`,
         eventKind,
       );
     }
-    return digest;
+    return snapshot.basis_diff_digest;
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * The bound PO pointer set of ONE Slice (S62-E / code-verifier template §逐 PO
+ * 反驳): read from the SAME digest-verified accepted Plan the JIT dispatch face
+ * reads — the bounded accepted-Plan reader, never a second parser. The Slice's
+ * Task set is the graph's own task set (the same identity rule the Task-start
+ * family uses: `id.slice(0, id.lastIndexOf('-')) === sliceId`), and a PO is
+ * bound by the Slice when its owner Task belongs to it. An accepted Plan of an
+ * older generation — or a retained legacy binding without a verified plan read —
+ * declares no PO entity at all, so the set is EMPTY and the pre-patch
+ * acceptance is preserved byte for byte.
+ */
+function deriveSliceBoundPoIds(
+  eventKind: string,
+  root: string | undefined,
+  acceptedBinding: { readonly accepted_plan_ref: string; readonly plan_digest?: string },
+  generation: MesFactEnvelope,
+  sliceId: string,
+): readonly string[] {
+  const acceptedPlanRef = acceptedBinding.accepted_plan_ref;
+  const planDigest = acceptedBinding.plan_digest;
+  const gitBasisHead = generation.git_basis?.head;
+  if (typeof planDigest !== 'string' || !/^[0-9a-f]{64}$/.test(planDigest)) return [];
+  if (typeof gitBasisHead !== 'string' || !/^[0-9a-f]{40}$/.test(gitBasisHead)) return [];
+  if (!isNonEmptyString(root)) {
+    materializeFail(
+      'unreadable',
+      `semantic event ${eventKind} requires the canonical project root to read the accepted Plan PO pointers — no-write`,
+      eventKind,
+    );
+  }
+  const readInput = {
+    gitRoot: root as string,
+    acceptedPlanRef,
+    expectedPlanDigest: planDigest,
+    gitBasisHead,
+  };
+  const sliceTasks = new Set(
+    readAcceptedPlanExecutionGraph(readInput)
+      .task_ids.filter((id) => id.slice(0, id.lastIndexOf('-')) === sliceId),
+  );
+  if (sliceTasks.size === 0) return [];
+  return readAcceptedPlanProofEntities(readInput)
+    .proof_obligations.filter((po) => sliceTasks.has(po.owner))
+    .map((po) => po.po_id);
+}
+
+/** The submitted per-PO refutation block, checked against the same-source record declaration. */
+function readSubmittedPoRefutations(eventKind: string, value: unknown): readonly CvPoRefutation[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    materializeFail(
+      'invalid-field',
+      `semantic event ${eventKind} payload.po_refutations must be the closed per-PO refutation list of the Slice dispatch — no-write`,
+      eventKind,
+    );
+  }
+  return value.map((entry, index) => {
+    try {
+      return validateCvPoRefutation(entry);
+    } catch (error) {
+      materializeFail(
+        'invalid-field',
+        `semantic event ${eventKind} payload.po_refutations[${index}] does not satisfy the closed per-PO refutation declaration (${
+          error instanceof Error ? error.message : String(error)
+        }) — no-write`,
+        eventKind,
+      );
+    }
+  });
+}
+
+/**
+ * The acceptance-side per-PO refutation closure (S62-E / E2E-77): when the
+ * Slice dispatch binds PO pointers, the accepted CV result must carry ONE closed
+ * `VERIFIED | FAILED` record per bound PO, in dispatch order, and the record
+ * must agree with the obligation-level lists the result itself declares (the
+ * SAME derivation the envelope family owns). The derived record — never the
+ * submitter's copy — is what the durable result fact keeps. A dispatch that
+ * binds no PO pointer keeps the pre-patch behaviour: no record is required, and
+ * a submitted one is refused instead of being silently dropped.
+ */
+function assertCvPoRefutationClosure(
+  eventKind: string,
+  boundPoIds: readonly string[],
+  submitted: readonly CvPoRefutation[] | undefined,
+  validated: CvResultEnvelope,
+): readonly CvPoRefutation[] | undefined {
+  if (boundPoIds.length === 0) {
+    if (submitted !== undefined) {
+      materializeFail(
+        'invalid-field',
+        `semantic event ${eventKind} carries payload.po_refutations but the current accepted Plan binds no PO pointer for this Slice (legacy / unbound dispatch form) — no-write`,
+        eventKind,
+      );
+    }
+    return undefined;
+  }
+  if (submitted === undefined) {
+    materializeFail(
+      'invalid-field',
+      `semantic event ${eventKind} requires payload.po_refutations with ONE closed VERIFIED | FAILED record per bound PO pointer (${boundPoIds.join(
+        ', ',
+      )}) — no-write`,
+      eventKind,
+    );
+  }
+  let derived: readonly CvPoRefutation[];
+  try {
+    derived = deriveCvPoRefutations({ po_ids: boundPoIds, cv_result: validated }).po_refutations;
+  } catch (error) {
+    materializeFail(
+      'invalid-field',
+      `semantic event ${eventKind} rejected the submitted CV result by the per-PO refutation closure (${
+        error instanceof Error ? error.message : String(error)
+      }) — no-write`,
+      eventKind,
+    );
+  }
+  if (submitted.length !== derived.length) {
+    materializeFail(
+      'invalid-field',
+      `semantic event ${eventKind} payload.po_refutations carries ${submitted.length} record(s) for ${derived.length} bound PO pointer(s) — a missing, extra or repeated entry, no-write`,
+      eventKind,
+    );
+  }
+  const expectedStatus = new Map(derived.map((entry) => [entry.po_id, entry.status] as const));
+  const seen = new Set<string>();
+  for (const entry of submitted) {
+    if (seen.has(entry.po_id)) {
+      materializeFail(
+        'invalid-field',
+        `semantic event ${eventKind} payload.po_refutations records PO ${JSON.stringify(entry.po_id)} more than once — no-write`,
+        eventKind,
+      );
+    }
+    seen.add(entry.po_id);
+    const expected = expectedStatus.get(entry.po_id);
+    if (expected === undefined) {
+      materializeFail(
+        'invalid-field',
+        `semantic event ${eventKind} payload.po_refutations references PO ${JSON.stringify(entry.po_id)} that the Slice dispatch does not bind (dead PO reference) — no-write`,
+        eventKind,
+      );
+    }
+    if (expected !== entry.status) {
+      materializeFail(
+        'invalid-field',
+        `semantic event ${eventKind} payload.po_refutations records PO ${JSON.stringify(entry.po_id)} as ${
+          entry.status
+        } while the submitted obligation lists derive ${expected} — no-write`,
+        eventKind,
+      );
+    }
+  }
+  if (!submitted.every((entry, index) => entry.po_id === derived[index]?.po_id)) {
+    materializeFail(
+      'invalid-field',
+      `semantic event ${eventKind} payload.po_refutations must follow the dispatch PO order (${derived
+        .map((entry) => entry.po_id)
+        .join(', ')}) — no-write`,
+      eventKind,
+    );
+  }
+  return derived;
 }
 
 /**
@@ -303,8 +685,13 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     );
   }
 
-  // Re-validate the submitted CV result through the existing seam.
-  const validated = validateCvResult(resultRaw);
+  // Re-validate the submitted CV result through the existing seam. A receipt
+  // that carries either removed legacy key is validated by the FROZEN old rule
+  // (shape selects the rule); every other receipt goes through the current
+  // public closed set. The frozen path is historical replay only — it may never
+  // perform a first write (rejected below when the identity has no durable fact).
+  const frozenLegacyReceipt = hasFrozenLegacyCvReceiptShape(raw);
+  const validated = validateCvResultReceipt(resultRaw);
   if (validated.actionToken !== laneActionToken) {
     materializeFail(
       'binding-mismatch',
@@ -317,7 +704,7 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
   const sliceId = validated.slice_id;
   const verdict = validated.verdict as CvVerdict;
 
-  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, CV_TEXTS);
+  const cycle = context.replayCycle ?? resolveCurrentOpenCycle(eventKind, context.current, openCycleDurabilityOfContext(context), CV_TEXTS);
   const generation = resolveCurrentAcceptedGeneration(eventKind, context.current, stageId, cycle, CV_TEXTS);
   const acceptedBinding = generation.plan_binding;
   if (acceptedBinding === undefined || acceptedBinding.binding_stage !== 'accepted') {
@@ -335,6 +722,21 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     materializeFail('invalid-field', `semantic event ${eventKind} CV result requires a closed verification_type — no-write`, eventKind);
   }
 
+
+  // Per-PO refutation closure (S62-E / code-verifier template §逐 PO 反驳): the
+  // bound PO pointer set is READ from the digest-verified accepted Plan (never
+  // caller-supplied), and the accepted CV result must carry ONE closed
+  // VERIFIED | FAILED record per bound PO. A dispatch that binds no PO pointer
+  // (older-generation / legacy binding) keeps the pre-patch write byte for byte.
+  const boundPoIds = deriveSliceBoundPoIds(
+    eventKind,
+    context.root,
+    acceptedBinding as unknown as { readonly accepted_plan_ref: string; readonly plan_digest?: string },
+    generation,
+    sliceId,
+  );
+  const submittedPoRefutations = readSubmittedPoRefutations(eventKind, event.payload.po_refutations);
+  const poRefutations = assertCvPoRefutationClosure(eventKind, boundPoIds, submittedPoRefutations, validated);
   // Authority: the accepted generation Git basis is the Plan TEXT provenance
   // basis only.  The live CV verifies the current Slice Work execution basis,
   // which may legally differ from the Plan text basis (PRD FR-006/FR-014,
@@ -370,6 +772,14 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     );
   }
 
+  // (S93-G-T01 / PO-S93-C-01) The CURRENT attempt's canonical candidate ref is
+  // DERIVED from the same Work identity the token check above just confirmed —
+  // never read from the caller's `gitBasis.candidateRef`, which is legal for
+  // any canonical-looking value (`HEAD`, `@`, `ORIG_HEAD`, a bare drift SHA …)
+  // and therefore proves nothing. Only the derived ref, its commit chain and
+  // the live lane state can confirm a reversed order.
+  const attemptCandidateRef = canonicalCandidateRef(stageId, sliceId, expectedWorkTag);
+
   // Live CV basis relation owner: CV/event -> current Work.  The CV envelope
   // owns live HEAD + candidate/diff evidence; the semantic-event binding owns
   // the full mechanical execution tuple.  HEAD must agree with current Work,
@@ -377,14 +787,19 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
   // rewritten to the accepted Plan text basis.
   const workBasis = workTip.git_basis;
   const eventBasis = event.binding.git_basis;
-  if (workBasis === undefined || eventBasis === undefined || typeof eventBasis !== 'object' || eventBasis === null) {
+  if (workBasis === undefined || (eventBasis !== undefined && (typeof eventBasis !== 'object' || eventBasis === null))) {
     materializeFail(
       'binding-mismatch',
       `semantic event ${eventKind} requires a live execution Git basis on the CV result, event binding and current Work — no-write (§5.3)`,
       eventKind,
     );
   }
-  const eventBasisRec = eventBasis as unknown as Record<string, unknown>;
+  // (contracts.md §2.1.3 / E2E-97) the request-level version object may omit the
+  // whole object or a resolvable member: those are resolved FROM the current
+  // Work's durable basis, while every submitted member is passed through
+  // untouched so the exact comparison below still refuses a wrong explicit value.
+  // The CV envelope's own `gitBasis.head` (live) is never relaxed by this.
+  const eventBasisRec = withResolvedRequestVersionMembers(eventBasis, workBasis);
   if (
     validated.gitBasis.head !== workBasis.head ||
     eventBasisRec.head !== workBasis.head ||
@@ -459,6 +874,7 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     workBasis.worktree,
     workBasis.head,
     validated.gitBasis.diffRef,
+    attemptCandidateRef,
   );
   const identity = sourceIdentityDigest([...semanticIdentityParts, basisDiffDigest]);
   const resultFactId = `mes:fact:result:${stageId}:${sliceId}:${identity}`;
@@ -469,6 +885,18 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     (fact) => fact.fact_kind === 'result' && fact.fact_id === resultFactId,
   );
   if (existingResult !== undefined) return replayOrConflict(existingResult, identity);
+  // FROZEN historical replay is EXACTLY that: it can only reuse an already
+  // durable, already accepted fact of this identity. A legacy-shaped receipt
+  // whose identity has no durable CV Result is a typed no-write — the
+  // compatibility branch can never become a first write, on an open or a
+  // closed cycle (the closed cycle keeps its original exact-replay refusal).
+  if (frozenLegacyReceipt) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} legacy-shaped CV receipt carries the removed recheck fields but no already-accepted durable CV Result exists for its resolved identity (${JSON.stringify(resultFactId)}) — historical replay only, no first write, no-write`,
+      eventKind,
+    );
+  }
   const resultRef = `mes:result:${stageId}:${sliceId}:${identity}`;
 
   const gitBasis = workBasis;
@@ -489,6 +917,9 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
     result_id: `cv-${identity}`,
     result_payload_digest: payloadDigest,
     basis_diff_digest: basisDiffDigest,
+    ...(poRefutations === undefined
+      ? {}
+      : { po_refutations: poRefutations.map((entry) => ({ po_id: entry.po_id, status: entry.status })) }),
   } as MesFactEnvelope;
 
   const facts: MesFactEnvelope[] = [resultFact];
@@ -528,7 +959,7 @@ export const cvResultHandler: MesSemanticEventHandler = (event, context): MesSem
  */
 export const CV_RESULT_ENTRY: MesSemanticEventCatalogEntry = {
   event_kind: CV_RESULT_EVENT_KIND,
-  caller_fields: ['result', 'lane_action_token'],
+  caller_fields: ['result', 'lane_action_token', 'po_refutations'],
   required_caller_fields: ['result', 'lane_action_token'],
   runtime_derived_fields: [
     'fact_id',
@@ -579,10 +1010,18 @@ export const CV_RESULT_ENTRY: MesSemanticEventCatalogEntry = {
     'result_ref / result fact_id / finding fact_id = sha256(canonicalStringify(replay_identity)) prefixes (no timestamps, no snapshot digest, no insertion order)',
     'submitted resultRef is never consumed for the durable identity nor the payload digest — the envelope field is an OPTIONAL claimant omitted on the first legal NORMAL submission (durable result_ref is derived from the replay tuple; the digest definition is unchanged from the pre-patch owner, so old submissions carrying resultRef replay byte-identically against unmodified snapshots; different-semantic-payload conflict rule unchanged)',
     'result_payload_digest = S03-A-T01 canonical digest over the validated CV semantic payload',
-    'basis_diff_digest (NEW facts only) = sha256(canonicalStringify({head, tree})) where tree = the controlled snapshot of the lane worktree on an isolated temporary index (GIT_INDEX_FILE: read-tree <head> + add -A + write-tree — untracked/added, modified, deleted and mode-changed paths all covered, .gitignore respected, real index/worktree/ref untouched); it enters the replay identity, and the REQUIRED gitBasis.diffRef product is interlocked by CONTENT (applied to the recorded head tree on a SECOND isolated index it must reproduce the same tree; missing / escaping / non-regular / stale / forged / incomplete ⇒ typed no-write). Caller-supplied values are never adopted',
+    'basis_diff_digest (NEW facts only) = sha256(canonicalStringify({head, tree})) where tree = the controlled snapshot of the lane worktree on an isolated temporary index (GIT_INDEX_FILE: read-tree <head> + add -A + write-tree — untracked/added, modified, deleted and mode-changed paths all covered, .gitignore respected, real index/worktree/ref untouched); it enters the replay identity, and the REQUIRED gitBasis.diffRef product is interlocked by CONTENT (applied to the recorded head tree on a SECOND isolated index it must reproduce the same tree; missing / escaping / non-regular / stale / forged / incomplete ⇒ typed no-write, with the diagnostic naming BOTH the expected product-reproduced tree and the actual derived tree). Caller-supplied values are never adopted',
     'resolution order is fixed: derive THIS basis first, then match the digest-bearing identity (idempotent replay / typed conflict); a durable fact lacking basis_diff_digest holds no reviewable basis evidence (durable git_basis closure = head/branch/worktree; diffRef is event-side), so its bare tuple is NOT the same identity as a basis-bound write — the FIRST basis-bound write on that tuple appends EXACTLY ONE fact (the historical fact keeps its bytes and identity, never back-filled, never re-derived), and later replays of that basis are idempotent on the digest identity (there is no second write branch, so the append cannot repeat); derivation failure (product missing/escaping/unreadable/tree mismatch, worktree unavailable, HEAD mismatch) is a typed no-write and mints no identity',
     'result_id = cv-<identity> (durable replay key, never caller-supplied)',
     'accepted Plan binding verified against the current accepted generation; live CV/result Git basis verified against the current Work execution basis (Plan text basis may differ)',
     'FINDINGS/BLOCKED require a non-null verifier claim; Brain arbitration is a separate later event (never here)',
+    'po_refutations is a CALLER-OWNED claimant only: when the Slice dispatch binds PO pointers (read from the digest-verified accepted Plan through the bounded accepted-Plan reader), ONE closed VERIFIED | FAILED record per bound PO is REQUIRED in dispatch order, the record is re-derived from the dispatch PO set plus the result obligation-level lists through deriveCvPoRefutations, a missing / extra / repeated / dead / status-contradicting entry is a typed no-write, and the DURABLE result fact keeps the Runtime-derived record (never the submitter copy); a dispatch that binds no PO pointer (older-generation / retained legacy binding) requires no record, rejects a submitted one, and writes the byte-identical pre-patch fact',
   ],
+  // The `po_refutations` VALUE declaration link (contracts §1.1 嵌套闭集条款
+  // ①③ / PO-S100-D-01): the shape query renders the record members and the
+  // closed `VERIFIED | FAILED` status set from the SAME
+  // `CV_PO_REFUTATION_SCHEMA` declaration the envelope construct/validate entry
+  // executes, and the claimant's presence stays owner-decided (never a static
+  // verdict). No second field list and no second enum enters this entry.
+  payload_field_declarations: [CV_PO_REFUTATIONS_PAYLOAD_DECLARATION],
 };

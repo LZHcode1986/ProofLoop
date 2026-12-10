@@ -18,8 +18,9 @@ discovery path.
 ## Role Skill
 
 - Path: `.agents/skills/<role-name>/SKILL.md`.
-- Eight canonical roles: `general`, `worker`, `researcher`, `prototype`,
-  `planner`, `code-verifier`, `stage-plan-verifier`, `stage-reviewer`.
+- Ten canonical roles: `general`, `worker`, `researcher`, `prototype`,
+  `planner`, `code-verifier`, `stage-plan-verifier`, `stage-reviewer`, `prd`,
+  `tech-spec`.
 - One Role Skill is the single source for its role's goal, entry conditions,
   procedure, modes/branches, mutation boundary, forbidden actions, capability
   skills, and completion criteria. A single-role Role Skill is the norm: one per
@@ -29,14 +30,14 @@ discovery path.
 - Role Agent instances are not defined under `.opencode/` or `.pi/`; the only
   OpenCode host primary is `.opencode/agents/brain.md`, while Pi uses its thin
   host entry (`.pi/extensions/proofloop-mode.ts`). Both host entries point at
-  the canonical shared workflow Contract `.agents/contracts/brain/workflow.md`.
+  the canonical shared workflow Contract `.agents/contracts/brain/automation/workflow.md`.
 - The Brain selects the Flow at the Routing Boundary per
-  `.agents/contracts/brain/workflow.md`, uses the active Flow Contract to prepare
+  `.agents/contracts/brain/automation/workflow.md`, uses the active Flow Contract to prepare
   the bounded dispatch/JIT input, and initiates dispatch via Herdr Link configured start.
 - Carries no model, runtime, or lifecycle definition — runtime and model configuration
   live in `.agents/agent_config.json` (where dispatch identity maps 1:1 to config key),
-  mechanical dispatch order is owned by `.agents/contracts/brain/workflow.md`, and
-  ProofLoop lifecycle is owned by `.agents/contracts/brain/agent-lifecycle.md` (see Pointers).
+  mechanical dispatch order is owned by `.agents/contracts/brain/automation/workflow.md`, and
+  ProofLoop lifecycle is owned by `.agents/contracts/brain/automation/agent-lifecycle.md` (see Pointers).
 
 ## Capability Skill
 
@@ -64,9 +65,7 @@ only by the dispatched role instance, never by the Brain's own context.
 
 | Skill | Phase |
 |---|---|
-| `ai-structured-prd` | Product intent → structured PRD |
 | `prd-to-tech-design-prep` | Post-PRD technical clarification |
-| `prd-to-ai-architecture` | Architecture package under `tech-spec/` |
 | `frontend-tech` | Conditional frontend technical handoff → `tech-spec/frontend.md` |
 | `wayfinder` | Chart and work a shared map for an oversized effort |
 
@@ -79,10 +78,10 @@ these contracts.
 
 | Contract | Flow |
 |---|---|
-| `.agents/contracts/brain/planning.md` | Brain-owned Planning orchestration（candidate boundary / SPV dispatch / acceptance authorization） |
-| `.agents/contracts/brain/execute.md` | Stage/Slice lane orchestration、Worker/CV dispatch、candidate publication authorization |
+| `.agents/contracts/brain/automation/planning.md` | Brain-owned Planning orchestration（candidate boundary / SPV dispatch / acceptance authorization） |
+| `.agents/contracts/brain/automation/execute.md` | Stage/Slice lane orchestration、Worker/CV dispatch、candidate publication authorization |
 `planner` is the eighth canonical Role Skill（Planning dispatch 的 runtime label）: PLANNING dispatch uses `dispatch_skill=planner`（runtime label `planner`）and loads
-`.agents/skills/planner/SKILL.md`；Planning Flow orchestration（candidate boundary / SPV dispatch / acceptance）belongs to `.agents/contracts/brain/planning.md`. All seven other canonical
+`.agents/skills/planner/SKILL.md`；Planning Flow orchestration（candidate boundary / SPV dispatch / acceptance）belongs to `.agents/contracts/brain/automation/planning.md`. All nine other canonical
 Role Skills keep their fixed role bindings. The dispatch key for planning is `planner`,
 matching its key in `.agents/agent_config.json` (`role_skill == config_agent`).
 ## Where each fact lives
@@ -93,18 +92,18 @@ matching its key in `.agents/agent_config.json` (`role_skill == config_agent`).
 | Skill | Steps, branches, completion criteria |
 | Template | Dispatch packets and schemas |
 | Runtime | Mechanical Git boundary close (`proofloop boundary close`) + MES operational facts; no Receipt/admission/Gate/status CLI |
-| Brain host entries (`.opencode/agents/brain.md`; `.pi/extensions/proofloop-mode.ts`) | Thin harness loading/routing adaptation only; point at `.agents/contracts/brain/workflow.md`; no Role Agent definitions |
+| Brain host entries (`.opencode/agents/brain.md`; `.pi/extensions/proofloop-mode.ts`) | Thin harness loading/routing adaptation only; point at `.agents/contracts/brain/automation/workflow.md`; no Role Agent definitions |
 
 ## Pointers, not copies
 
 - Agent lifecycle (`one-shot` / `continuation` / `review-loop` / `recovery` /
-  `recall` / `reset`): `.agents/contracts/brain/agent-lifecycle.md`.
+  `recall` / `reset`): `.agents/contracts/brain/automation/agent-lifecycle.md`.
 - Brain routing workflow (Routing Boundary + Trigger → Flow → Exit) and mechanical dispatch order:
-  `.agents/contracts/brain/workflow.md`.
+  `.agents/contracts/brain/automation/workflow.md`.
 - Herdr Link configured-start configuration (dispatch identity maps 1:1 to config key):
   `.agents/agent_config.json`.
 
 Brain may load Brain capability/phase Skills on demand; Role Skills are loaded only by
 dispatched Role instances — never by the Brain's own context — and no `.opencode/` or
 `.pi/` role file restates role procedure. Keep each meaning in one place: change a role's
-its Role Skill, a runtime/model/placement configuration in `.agents/agent_config.json`, a dispatch rule in `.agents/contracts/brain/workflow.md`, and a lifecycle rule in `.agents/contracts/brain/agent-lifecycle.md`.
+its Role Skill, a runtime/model/placement configuration in `.agents/agent_config.json`, a dispatch rule in `.agents/contracts/brain/automation/workflow.md`, and a lifecycle rule in `.agents/contracts/brain/automation/agent-lifecycle.md`.

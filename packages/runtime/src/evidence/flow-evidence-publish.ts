@@ -32,10 +32,13 @@ import * as path from 'node:path';
 import { readGitHead, resolveGitRoot } from '../git-source';
 import { assertEvidencePurposeClean, assertEvidencePurposeScope, commitEvidencePurpose, GitBoundaryError } from '../git-boundary';
 import { EVIDENCE_FAMILY_KEYS, EvidenceError, deriveEvidenceUnitPath, isEvidenceFamilyKey, parseEvidenceUnitPath, type EvidenceBasisRef, type EvidenceFamilyKey, type EvidenceRelation, type EvidenceSubject, type EvidenceUnit } from './flow-evidence';
-import { mergeEvidenceViews, resolveArchivedUnitLocations, resolveCrossSourceOccupancy, resolveEvidenceBindingViews, executionFamilyError } from './evidence-binding';
+import { ARCHIVE_LAYOUT_PREFIX, mapArchivedStagePath, mergeEvidenceViews, resolveArchivedUnitLocations, resolveCrossSourceOccupancy, resolveEvidenceBindingViews, executionFamilyError } from './evidence-binding';
 import { loadFamilyAdapter } from './family-registry';
 import { assertLegalTargetRoot, SourceAdmissionError } from './source-admission';
 import { observeSourceIntake, type SourceIntakeEnv, type SourceIntakeHostContext, type SourceIntakeRequest } from './source-intake';
+import { validateSpvResultEnvelope } from '../envelope/spv-result';
+import { EnvelopeValidationError } from '../envelope/mechanism';
+import { CANONICAL_PROJECT_STAGE_MAP_PATH, parseStageMap } from '../vnext/stage-map';
 import {
   PLANNING_FAMILY_KEY,
   planningIdentity,
@@ -45,13 +48,26 @@ import {
 } from './family-planning';
 import { MES_SEMANTIC_EVENT_CATALOG } from '../mes/semantic-event';
 import { resolvePublicationHistoryAdmissionError, resolveTransactionBindingError } from '../mes/relation-validation';
-import { resolvePlanAcceptanceGenerationTips, verifyPlanAcceptanceSuccessionGraphError, verifyPlanAcceptanceSupport } from '../mes/binding';
+import { resolvePlanAcceptanceGenerationTips, verifyPlanAcceptanceSupport, verifyPlanAcceptanceSuccessionGraphError } from '../mes/binding';
 import { readMesSnapshotFacts } from '../mes/bootstrap';
+import { createMesTransactionLayer } from '../mes/transaction';
 import { isDurableAcceptedStageSupport, verifyProjectReadySupportError } from '../mes/terminal';
-import { isCycleClosed } from '../mes/cycle';
+import { createSupportClosureScope, isCycleClosed } from '../mes/cycle';
 import { canonicalStringify } from '../canonical';
-import type { MesFactEnvelope, MesGitBasis } from '../mes/types';
+import { MES_SCHEMA_VERSION, type MesFactEnvelope, type MesGitBasis } from '../mes/types';
 import { isNonEmptyString, sourceIdentityDigest } from '../mes/semantic-event-common';
+import {
+  ReviewReportError,
+  gitReviewReportReferenceReader,
+  isReviewReportArtifactPath,
+  reviewReportPath,
+  assertReviewReportAcceptable,
+  reviewReportReferenceErrors,
+  serializeReviewReport,
+  validateReviewReport,
+  type ReviewReport,
+} from './review-report';
+
 
 /** Closed publish error surface (publish transaction's own typed codes; the unit-schema closed set is untouched). */
 export const EVIDENCE_PUBLISH_ERROR_CODES = [
@@ -87,18 +103,114 @@ export const EVIDENCE_PUBLISH_ERROR_CODES = [
   // — both typed no-write pre-write through the T07 admission surface.
   'ROOT_UNSAFE',
   'ROOT_UNINITIALIZED',
-  // PO-S11-B-11c (exact candidate basis): a verification publish must bind
-  // the Plan basis to THE EXACT Git basis of THIS publish
-  // (expected_git_basis.head) — a basis ref that is not the exact basis of
-  // this publish (old / wrong ref) is typed no-write.
+  // PO-S11-B-11c (exact candidate basis) + S100-B-T01 (contracts
+  // publish-basis-ancestor-replay): a verification publish binds its Plan basis
+  // to THIS publish's history — the declared `basis[].ref` may be the exact
+  // transaction HEAD or an EARLIER commit carrying the same exact Plan blob
+  // digest; an off-chain / unreachable basis ref stays typed no-write.
   'BASIS_MISMATCH',
-  // PO-S11-B-20b (S11-B-T13 source intake cross-check): the flow-declared
-  // source event identity is not supported by the Host session delivery
-  // record (missing / ambiguous / mismatched / unaddressable) — typed
-  // no-write, no unit produced.
+  // PO-S11-B-20b + S68-B-T01 (§9.1 U16/O-S5): the flow-declared source event
+  // identity is not supported by the receiver's Host session delivery record
+  // (ambiguous / mismatched / unreadable), and no real Role Result carrier was
+  // supplied — typed no-write, no unit produced. A merely ABSENT witness is not
+  // this code any more: a real Role Result + current binding admit the publish
+  // on their own, and the source's own failures are SOURCE_UNRESOLVED /
+  // SOURCE_MISMATCH.
   'INTAKE_REJECTED',
 ] as const;
 export type EvidencePublishErrorCode = (typeof EVIDENCE_PUBLISH_ERROR_CODES)[number];
+
+// ---------------------------------------------------------------------------
+// Closed publish-shape owners (S57-A-T02 / PO-S57-A-02).
+//
+// The publish request's deterministic layers and its two mode enums have ONE
+// program owner: this module. The validator below consumes these exact
+// constants, and the S57-B shape query imports them (no second literal list,
+// no copied field set). The PAYLOAD key set is deliberately NOT a constant: it
+// is the catalog entry's `caller_fields` projection plus the planning extras,
+// exposed only through `evidencePublishPayloadFields()`.
+// ---------------------------------------------------------------------------
+
+/**
+ * (S111-A-T01) The NORMAL Planning acceptance publish mode. A publish that
+ * omits `publish_mode` is this mode: ONE controlled unit materializes the PVR,
+ * the PA and the unique `plan-acceptance-support` edge (contracts §2.2.2 /
+ * §9.1). `verification` remains a legal HISTORICAL/compat write mode for the
+ * preserved two-carrier shape; it is never a prerequisite of the NORMAL path.
+ */
+export const EVIDENCE_PUBLISH_MODE_VERIFICATION = 'verification' as const;
+/** Formal acceptance publish mode (also the default when omitted). */
+export const EVIDENCE_PUBLISH_MODE_ACCEPTANCE = 'acceptance' as const;
+/** Closed publish mode set (`publish_mode`). */
+export const EVIDENCE_PUBLISH_MODES = [
+  EVIDENCE_PUBLISH_MODE_VERIFICATION,
+  EVIDENCE_PUBLISH_MODE_ACCEPTANCE,
+] as const;
+export type EvidencePublishMode = (typeof EVIDENCE_PUBLISH_MODES)[number];
+/**
+ * Default publish mode when the payload omits `publish_mode`: the NORMAL
+ * single-segment acceptance publish.
+ */
+export const EVIDENCE_PUBLISH_DEFAULT_MODE: EvidencePublishMode = EVIDENCE_PUBLISH_MODE_ACCEPTANCE;
+/** The ONE execution mode a publish event binding may carry. */
+export const EVIDENCE_PUBLISH_EXECUTION_MODE = 'NORMAL' as const;
+
+/**
+ * (bounded runtime repair / two-phase planning publish) The HISTORICAL
+ * ACCEPTANCE planning unit's identity discriminator.
+ *
+ * The preserved two-carrier write mode names BOTH the verification evidence and
+ * the Brain acceptance of ONE SPV source event. The two phases are two DIFFERENT
+ * formal results, so their unit identities must differ; the discriminator is the
+ * published assurance stage itself (`plan_acceptance`). The VERIFICATION unit
+ * keeps the source-identity formula (its identity digest IS the PVR fact
+ * identity digest), so already-published verification units and the
+ * `verification_result_ref` naming them stay readable and replayable unchanged.
+ * The NORMAL single-segment publish does not use this tag.
+ */
+export const EVIDENCE_PUBLISH_ACCEPTANCE_UNIT_IDENTITY_TAG = 'plan_acceptance' as const;
+
+/** Closed publish request subject layer. */
+export const EVIDENCE_PUBLISH_SUBJECT_FIELDS: readonly string[] = ['kind', 'stage_id', 'delivery_cycle_id'];
+/** Closed publish basis-entry layer. */
+export const EVIDENCE_PUBLISH_BASIS_ENTRY_FIELDS: readonly string[] = ['ref', 'path', 'sha256'];
+/** Closed publish semantic-event layer. */
+export const EVIDENCE_PUBLISH_EVENT_FIELDS: readonly string[] = ['event_kind', 'payload', 'binding'];
+/** Closed publish event-binding layer. */
+export const EVIDENCE_PUBLISH_EVENT_BINDING_FIELDS: readonly string[] = [
+  'execution_mode',
+  'authority_refs',
+  'git_basis',
+];
+/** Closed Git-basis layer (the event binding's `git_basis` and `expected_git_basis` share this one shape). */
+export const EVIDENCE_PUBLISH_GIT_BASIS_FIELDS: readonly string[] = ['head', 'branch', 'worktree'];
+/**
+ * Planning-only publish-layer payload field names. The payload KEY SET is never
+ * this constant: it is `caller_fields ∪ these` (see the derived function).
+ */
+export const EVIDENCE_PUBLISH_PLANNING_PAYLOAD_FIELDS: readonly string[] = [
+  // HISTORICAL two-carrier acceptance source (never a NORMAL-path prerequisite).
+  'verification_result_ref',
+  'publish_mode',
+];
+
+/**
+ * The ONE derived payload key set of a publish event: the registered catalog
+ * entry's caller-owned fields, plus the planning publish-layer extras. It is a
+ * mechanical catalog projection, NEVER a static list (STATIC-49 ② / E2E-66 ③).
+ * Returns `undefined` when the event kind is not a registered family.
+ */
+export function evidencePublishPayloadFields(
+  family: string,
+  eventKind: string,
+): readonly string[] | undefined {
+  const catalogEntry = MES_SEMANTIC_EVENT_CATALOG.entries.get(eventKind);
+  if (catalogEntry === undefined) return undefined;
+  return [
+    ...catalogEntry.caller_fields,
+    ...(family === PLANNING_FAMILY_KEY ? EVIDENCE_PUBLISH_PLANNING_PAYLOAD_FIELDS : []),
+  ];
+}
 
 export class EvidencePublishError extends Error {
   public readonly code: EvidencePublishErrorCode;
@@ -167,30 +279,82 @@ type PublishUnitDerivation =
   | { readonly ok: true; readonly unit: EvidenceUnit; readonly content: string; readonly contentSha256: string }
   | { readonly ok: false; readonly noWrite: string; readonly code?: 'SOURCE_UNRESOLVED' | 'SOURCE_MISMATCH' };
 
+
+/**
+ * (SR-S42-R5-01 / PO-S42-A-03) The SEPARATION a publish derivation needs at its
+ * relation-basis seam, mirroring `mes/transaction.ts#resolveBinding` verbatim:
+ *
+ *   - `facts` is the RELATION BASIS this publish validates against — the
+ *     durable MES snapshot the publish was derived over ∪ the published
+ *     Evidence units of its own controlled read set (plus the facts this write
+ *     materializes). It is the ONLY input that may become a candidate in the
+ *     succession / cohort / exact-match checks;
+ *   - `closureViews` are the READ-ONLY cycle closure carriers of this pass.
+ *     They complete the closure INPUT of already-durable retained facts (an
+ *     Evidence-cutover support may live only there) and are never the relation
+ *     basis itself: a carrier never opens a cycle, never closes a terminal,
+ *     never authorizes a support it merely projects, and is never a
+ *     succession/cohort/exact-match candidate.
+ *
+ * Handing ONE merged array (durable ∪ published ∪ carriers) as the basis is the
+ * defect this separation removes: a bounded carrier terminal whose succession
+ * predecessor lives in ANOTHER cycle's Evidence — a unit this publish's own
+ * controlled read set never contained — made the succession graph look broken
+ * ("missing target no-write") although the real chain is complete.
+ *
+ * Absent ⇒ the historical single-input path (`publishedEnvelopes` IS the basis,
+ * no closure carriers), byte-identical to before.
+ */
+export interface PublishRelationBasis {
+  /** The relation basis: durable ∪ published, never the closure carriers. */
+  readonly facts: readonly MesFactEnvelope[];
+  /** Read-only cycle closure carriers: closure input only, never a candidate. */
+  readonly closureViews: readonly MesFactEnvelope[];
+}
+
+/**
+ * (S100-B-T01 / PO-S100-B-01 / E2E-105, contracts publish-basis-ancestor-replay)
+ * The persisted Plan basis of a NORMAL Planning single unit records the Plan
+ * baseline the real Role Result actually verified (`durable 记录的是被验证的
+ * Plan 基线`). The declared `basis[].ref` is the publish basis the caller
+ * authorized — normally the verified commit itself; when the Role Result's own
+ * carrier names an EARLIER history commit for the same Plan blob, that verified
+ * baseline is what the durable PVR/PA record, while the transaction HEAD pin
+ * stays the separate `expected_git_basis.head` field.
+ *
+ * Only the Plan-basis entry is substituted, and only along the SAME history:
+ * the exact blob digest is kept byte-for-byte (the source gate already re-read
+ * that blob at the verified commit and compared it to `plan_digest`), an
+ * off-history / unresolvable head never substitutes anything (the source gate
+ * refuses such a publish), and the rule is a pure function of the request, so a
+ * byte-identical replay re-derives the identical unit content.
+ */
+function persistedPlanningPlanBasis(
+  gitRoot: string,
+  request: EvidencePublishRequest,
+  planBasis: EvidenceBasisRef,
+): EvidenceBasisRef {
+  const carrier = request.role_result as { git_basis?: { head?: unknown } } | undefined;
+  const verifiedHead = carrier?.git_basis?.head;
+  if (!isNonEmptyString(verifiedHead) || verifiedHead === planBasis.ref) return planBasis;
+  if (!isHistoryAncestor(gitRoot, verifiedHead, planBasis.ref)) return planBasis;
+  return { ref: verifiedHead, path: planBasis.path, sha256: planBasis.sha256 };
+}
+
+
 /** Closed canonical form of a planning verification result fact identity
- * (`mes:fact:planning_verification_result:<sha256>`), the identity the catalog
- * handler derives from the semantic source tuple (semantic-event-planning.ts:
- * fact_id = sha256(canonicalStringify([stage, cycle, planRef, digest, actionToken,
- * verdict]))). The hex suffix IS the verification unit's identity digest — the
- * SAME digest `planningIdentity` derives the unit path from — so the flow-declared
- * `verification_result_ref` deterministically names the exact verification unit.
- * A ref outside this closed shape can never name a controlled-published
- * verification unit (PO-S11-B-11c / shared⑤: no directory discovery). */
+ * (`mes:fact:planning_verification_result:<sha256>`). The hex suffix IS the
+ * verification unit's identity digest — the SAME digest `planningIdentity`
+ * derives the unit path from — so the flow-declared `verification_result_ref`
+ * deterministically names the exact verification unit. A ref outside this closed
+ * shape can never name a controlled-published verification unit (PO-S11-B-11c /
+ * shared⑤: no directory discovery). */
 const PVR_FACT_IDENTITY_RE = /^mes:fact:planning_verification_result:([a-f0-9]{64})$/;
 
-/** The real Role/Brain source of an acceptance: the published planning
- * verification result unit (exact fact identity + candidate binding) that the
- * event names. The source is resolved ONLY from the flow-declared
- * `verification_result_ref`: the ref's canonical identity digest deterministically
- * derives the verification unit's exact path, and that ONE unit is read through
- * the single owner surface (`resolveEvidenceBindingViews` with the flow-named
- * exact ref). The publisher never discovers the source from the evidence
- * directory (no `listPublishedUnitPaths` search, no fact_id/tuple scan over
- * enumerated units) — a plain Git-committed schema-valid unit in the layout can
- * never become the acceptance source. Returns the source envelope when the
- * flow-named unit resolves and its candidate binding exactly matches the event's
- * candidate plan / digest / cycle / PLAN_READY verdict — the promotion-equality
- * admission (contracts §9.1 / PO-S11-A-12). */
+/** HISTORICAL two-carrier acceptance source: the published PVR-only unit the
+ * event names through `verification_result_ref`. Resolved ONLY at the derived
+ * exact path (no directory enumeration); its candidate binding must exactly
+ * match this event (promotion equality, contracts §9.1 / PO-S11-A-12). */
 function resolveRealVerificationSource(
   gitRoot: string,
   sourceCommit: string,
@@ -208,13 +372,7 @@ function resolveRealVerificationSource(
       reason: `acceptance real source ${JSON.stringify(declaredRef)} is not a closed planning verification result fact identity (mes:fact:planning_verification_result:<sha256>) — the flow-declared verification_result_ref must deterministically name the same controlled-publish verification unit (PO-S11-B-11c / shared⑤), never an enumerated layout unit; a caller PLAN_READY without a real Role/Brain verification source can never form a consumable PA/PVR (contracts §9.1 / E2E-42, typed no-write)`,
     };
   }
-  // The verification unit's exact path is DERIVED from the flow-named identity
-  // digest (family-planning planningIdentity + flow-evidence
-  // deriveEvidenceUnitPath) — the same path the verification publish wrote.
   const sourceUnitPath = deriveEvidenceUnitPath(subject, PLANNING_FAMILY_KEY, identityMatch[1]);
-  // Read ONLY the flow-named exact unit at the source commit through the single
-  // owner surface (exact reader + family adapter + relation closure): the
-  // trusted set IS the flow-named exact ref itself.
   let sourceViews: readonly MesFactEnvelope[];
   try {
     sourceViews = resolveEvidenceBindingViews(
@@ -232,19 +390,23 @@ function resolveRealVerificationSource(
       reason: `acceptance real source ${JSON.stringify(declaredRef)} does not resolve to a published planning verification unit at the flow-named exact path ${JSON.stringify(sourceUnitPath)} at ${sourceCommit} (${error instanceof Error ? error.message : String(error)}) — a caller PLAN_READY without a real Role/Brain verification source can never form a consumable PA/PVR (contracts §9.1 / E2E-42, typed no-write)`,
     };
   }
-  // The source unit must be the VERIFICATION unit itself (PVR-only candidate) —
-  // PO-S11-B-11c "PVR-only candidate 不构成 acceptance" holds both ways: an
-  // acceptance unit is never a verification source.
   if (sourceViews.some((fact) => fact.fact_kind === 'plan_acceptance')) {
-    return {
-      ok: false,
-      code: 'SOURCE_UNRESOLVED',
-      reason: `acceptance real source ${JSON.stringify(declaredRef)} resolves to a unit that carries a plan_acceptance — the source must be the same controlled-publish VERIFICATION unit (PVR-only candidate), typed no-write (PO-S11-B-11c)`,
-    };
+    // A source unit that ALSO carries a plan_acceptance is legal only when its
+    // own re-readable carrier identity IS the PVR identity digest — the NORMAL
+    // single-segment shape, where the SAME unit is the formal verification
+    // carrier. A HISTORICAL acceptance unit (carrier identity is the
+    // `plan_acceptance`-qualified historical digest) merely declares a PVR and
+    // never self-proves it, so it can never be the source.
+    const sourceCarrierId = parseEvidenceUnitPath(sourceUnitPath).unitId;
+    if (sourceCarrierId !== identityMatch[1]) {
+      return {
+        ok: false,
+        code: 'SOURCE_UNRESOLVED',
+        reason: `acceptance real source ${JSON.stringify(declaredRef)} resolves to a HISTORICAL acceptance unit (carrier identity ${JSON.stringify(sourceCarrierId)} is not the PVR identity digest) that merely declares a planning_verification_result — the source must be a unit whose carrier identity IS that PVR (the NORMAL single-segment carrier) or a PVR-only verification unit, typed no-write (PO-S11-B-11c)`,
+      };
+    }
   }
-  const sourceEnvelope = sourceViews.find(
-    (fact) => fact.fact_kind === 'planning_verification_result' && fact.fact_id === declaredRef,
-  );
+  const sourceEnvelope = sourceViews.find((fact) => fact.fact_kind === 'planning_verification_result' && fact.fact_id === declaredRef);
   if (sourceEnvelope === undefined) {
     return {
       ok: false,
@@ -270,7 +432,6 @@ function resolveRealVerificationSource(
   }
   return { ok: true, envelope: sourceEnvelope };
 }
-
 function derivePublishUnit(
   gitRoot: string,
   sourceCommit: string,
@@ -279,6 +440,16 @@ function derivePublishUnit(
   subject: EvidenceSubject,
   unitPath: string,
   publishedEnvelopes: readonly MesFactEnvelope[],
+  // (S57 runtime repair / E2E-63 legacy-terminal supplement) The durable MES
+  // fact-id set this publish was derived over, supplied by the write path that
+  // read the snapshot. It scopes the SAME resulting-set closure oracle the MES
+  // write boundary runs (see the support scope below); absent ⇒ the historical
+  // strict path (no exemption, no memo), exactly as before.
+  durableFactIds?: ReadonlySet<string>,
+  // (SR-S42-R5-01 / PO-S42-A-03) The relation-basis / closure-carrier
+  // separation of THIS derivation (see `PublishRelationBasis`). Absent ⇒ the
+  // historical single-input path.
+  relationBasis?: PublishRelationBasis,
 ): PublishUnitDerivation {
   const handler = MES_SEMANTIC_EVENT_CATALOG.handlers.get(event.event_kind);
   if (handler === undefined) {
@@ -292,7 +463,52 @@ function derivePublishUnit(
     return { ok: false, noWrite: `publish handler rejected the source event: ${code} ${error instanceof Error ? error.message : String(error)}` };
   }
   const submitted = facts as readonly MesFactEnvelope[];
-  const closureError = resolveTransactionBindingError([...submitted, ...publishedEnvelopes]);
+  // (S57 runtime repair / E2E-63 legacy-terminal supplement ①②③) The Evidence
+  // publish path validates the SAME resulting set the MES write boundary
+  // validates, so it must carry the SAME durable-side support-closure scope:
+  // the durable fact ids of the MES snapshot this publish was derived over plus
+  // the ids THIS publish materializes. Without it `retainedTerminalSupportExempt`
+  // proves nothing (`durableFactIds === undefined` ⇒ never exempt) and a
+  // RETAINED legacy terminal whose planned Stage batch already left the active
+  // face fails closed here although the MES boundary exempts it (E2E-63/64).
+  // The scope scopes the EXEMPTION only: the cross-cycle relation-damage verdict
+  // and the same-cycle Execute-carrier obligation keep their original
+  // fail-closed semantics (`cycle.ts` reached, never modified).
+  const supportScope =
+    durableFactIds === undefined
+      ? undefined
+      : createSupportClosureScope({
+          durableFactIds,
+          materializedIds: new Set(submitted.map((fact) => fact.fact_id)),
+        });
+  // (SR-S42-R5-01 / PO-S42-A-03) The relation basis is `submitted ∪ durable ∪
+  // published` — the closure CARRIERS this publish's bounded cycle read added to
+  // the handler context are NOT part of it. They reach the SAME validation as a
+  // scoped closure input (`closureViews`) for already-durable retained facts
+  // only, exactly as `mes/transaction.ts#resolveBinding` does it: a carrier is
+  // never a succession/cohort/exact-match candidate, so a carrier terminal whose
+  // predecessor lives in another cycle's Evidence can no longer make the chain
+  // look broken. Absent ⇒ `publishedEnvelopes` IS the basis (historical path).
+  const basisFacts = relationBasis === undefined ? publishedEnvelopes : relationBasis.facts;
+  const closureViews = relationBasis === undefined ? [] : relationBasis.closureViews;
+  const closureScope =
+    supportScope === undefined && closureViews.length === 0
+      ? undefined
+      : {
+          materializedIds: new Set(submitted.map((fact) => fact.fact_id)),
+          ...(closureViews.length > 0 ? { closureViews } : {}),
+          ...(supportScope === undefined ? {} : { supportScope }),
+        };
+  // (S111-A-T01) The relation owners judge a resulting SET: a single-carrier
+  // acceptance re-materializes the SAME PVR/PA identities its own deployed unit
+  // already carries, so the submission and the basis overlap by fact id. The
+  // set is keyed by fact id with the SUBMITTED envelope winning (it is this
+  // publish's output); without it the same generation would appear twice and
+  // look like a two-tip chain.
+  const resultingFacts = new Map<string, MesFactEnvelope>();
+  for (const fact of [...basisFacts, ...submitted]) resultingFacts.set(fact.fact_id, fact);
+  const resultingSet = [...resultingFacts.values()];
+  const closureError = resolveTransactionBindingError(resultingSet, closureScope);
   if (closureError !== undefined) {
     // (S34-B-T01 / PO-S34-B-01..04) Bounded separation of RETAINED-history
     // auditability from THIS submission's strict validation: the full closure
@@ -305,7 +521,7 @@ function derivePublishUnit(
     // re-checked by the shared bounded admission below. No history exemption
     // beyond that: an unknown/ambiguous relation, a fork, a broken source or a
     // new-submission error keeps the original typed no-write.
-    const admissionError = resolvePublicationHistoryAdmissionError(submitted, publishedEnvelopes);
+    const admissionError = resolvePublicationHistoryAdmissionError(submitted, basisFacts, supportScope);
     if (admissionError !== undefined) {
       return {
         ok: false,
@@ -313,48 +529,40 @@ function derivePublishUnit(
       };
     }
   }
+  const payload = event.payload as Record<string, unknown>;
+  const publishMode = (payload.publish_mode as string | undefined) ?? EVIDENCE_PUBLISH_DEFAULT_MODE;
+  const declaredRef = isNonEmptyString(payload.verification_result_ref) ? payload.verification_result_ref : '';
   const pvr = submitted.find((fact) => fact.fact_kind === 'planning_verification_result');
   const pa = submitted.find((fact) => fact.fact_kind === 'plan_acceptance');
-  if (pvr === undefined || pa === undefined) {
-    return { ok: false, noWrite: 'publish generated facts must carry the PVR and PA (missing PVR/PA no-write, PO-S11-A-13)' };
-  }
-
-  const payload = event.payload as Record<string, unknown>;
-  const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance';
-
-  // (S34-B-T01 / PO-S34-B-02) The REAL published verification envelope this
-  // acceptance claims (resolved from the flow-named exact ref above), kept for
-  // the strict same-verified-basis closure of the produced unit below.
+  // (S34-B-T01 / PO-S34-B-02) The REAL published PVR envelope a HISTORICAL
+  // acceptance claims, kept for the strict same-verified-basis closure below.
   let acceptanceRealSource: MesFactEnvelope | undefined;
   let unit: EvidenceUnit;
-  if (publishMode === 'verification') {
-    // VERIFICATION EVIDENCE (the real SPV result's durable record): a PVR-only
-    // candidate unit — never an acceptance (PO-S11-A-17 "candidate PVR-only
-    // 不构成 acceptance"). This is the record the acceptance source admission
-    // later resolves against; a candidate alone never elects an accepted tip.
+  if (publishMode === EVIDENCE_PUBLISH_MODE_VERIFICATION) {
+    // HISTORICAL verification evidence (the real SPV result's durable record):
+    // a PVR-only candidate unit — never an acceptance. The NORMAL path does not
+    // use this branch; it is preserved for the two-carrier write shape.
+    if (pvr === undefined) {
+      return { ok: false, noWrite: 'verification publish generated no planning_verification_result fact (missing PVR no-write, PO-S11-A-13)' };
+    }
+    const candidatePlanRef = isNonEmptyString(payload.candidate_plan_ref) ? payload.candidate_plan_ref : '';
+    const persistedBasis = request.basis.map((entry) =>
+      entry.path === candidatePlanRef ? persistedPlanningPlanBasis(gitRoot, request, entry) : entry,
+    );
     unit = {
       family: PLANNING_FAMILY_KEY,
       subject,
-      basis: [...request.basis],
-      facts: [
-        { fact_kind: 'planning_verification_result', ref: pvr.fact_id },
-      ],
+      basis: [...persistedBasis],
+      facts: [{ fact_kind: 'planning_verification_result', ref: pvr.fact_id }],
       relations: [],
       provenance: { producer_role: 'stage-plan-verifier', source_refs: [unitPath] },
     };
-  } else {
-    // ACCEPTANCE (claim-1): the PA must be backed by the REAL published
-    // verification result named by `verification_result_ref` — never by a PVR
-    // the caller's bare PLAN_READY would self-mint. The unit carries the real
-    // source PVR (exact fact identity) and the acceptance PA; the
-    // plan-acceptance-support edge targets the real source.
-    const declaredRef = isNonEmptyString(payload.verification_result_ref) ? payload.verification_result_ref : '';
-    if (declaredRef.length === 0) {
-      return {
-        ok: false,
-        code: 'SOURCE_UNRESOLVED',
-        noWrite: 'acceptance publish requires the real verification result ref (payload verification_result_ref = the published planning verification result identity) — a caller PLAN_READY without a real Role/Brain source can never form a consumable acceptance (contracts §9.1 / E2E-42)',
-      };
+  } else if (declaredRef.length > 0) {
+    // HISTORICAL two-carrier acceptance (claim-1): the PA must be backed by the
+    // REAL published PVR named by `verification_result_ref`, never by a PVR the
+    // caller's bare PLAN_READY would self-mint.
+    if (pvr === undefined || pa === undefined) {
+      return { ok: false, noWrite: 'publish generated facts must carry the PVR and PA (missing PVR/PA no-write, PO-S11-A-13)' };
     }
     const source = resolveRealVerificationSource(gitRoot, sourceCommit, declaredRef, subject, event, event.binding.authority_refs);
     if (!source.ok) {
@@ -373,6 +581,39 @@ function derivePublishUnit(
       basis: [...request.basis],
       facts: [
         { fact_kind: 'planning_verification_result', ref: declaredRef },
+        { fact_kind: 'plan_acceptance', ref: pa.fact_id },
+      ],
+      relations,
+      provenance: { producer_role: 'brain', source_refs: [unitPath] },
+    };
+  } else {
+    // (S111-A-T01 / contracts §2.2.2 / §9.1) NORMAL Planning acceptance is ONE
+    // unit: the SAME accepted source event derives BOTH durable facts (the PVR
+    // and the PA) and the ONE `plan-acceptance-support` edge between them. The
+    // caller never assembles a `verification_result_ref` — the support target is
+    // the handler's own replay-stable PVR identity.
+    if (pvr === undefined || pa === undefined) {
+      return { ok: false, noWrite: 'publish generated facts must carry the PVR and PA (missing PVR/PA no-write, PO-S11-A-13)' };
+    }
+    const candidatePlanRef = isNonEmptyString(payload.candidate_plan_ref) ? payload.candidate_plan_ref : '';
+    // (S100-B-T01 / PO-S100-B-01 / E2E-105) The persisted Plan basis is the Plan
+    // baseline the real Role Result verified (when its carrier names one on this
+    // history) — the durable PVR/PA record THAT commit.
+    const persistedBasis = request.basis.map((entry) =>
+      entry.path === candidatePlanRef ? persistedPlanningPlanBasis(gitRoot, request, entry) : entry,
+    );
+    const relations: EvidenceRelation[] = [
+      { kind: 'plan-acceptance-support', source_ref: pa.fact_id, target_ref: pvr.fact_id },
+    ];
+    if (pa.supersedes_plan_acceptance_ref !== undefined && pa.supersedes_plan_acceptance_ref !== null) {
+      relations.push({ kind: 'plan-acceptance-succession', source_ref: pa.fact_id, target_ref: pa.supersedes_plan_acceptance_ref as string });
+    }
+    unit = {
+      family: PLANNING_FAMILY_KEY,
+      subject,
+      basis: [...persistedBasis],
+      facts: [
+        { fact_kind: 'planning_verification_result', ref: pvr.fact_id },
         { fact_kind: 'plan_acceptance', ref: pa.fact_id },
       ],
       relations,
@@ -400,14 +641,10 @@ function derivePublishUnit(
       noWrite: `publish produced a planning unit the single owner rejects (${error instanceof Error ? error.message : String(error)}) — typed no-write before persistence, never an owner-unreadable durable unit`,
     };
   }
-  // (S34-B-T01 / PO-S34-B-02) STRICT same-verified-candidate-basis closure of
-  // THIS submission against the REAL independent source: the produced
-  // acceptance's verified Git basis (its own accepted Plan basis) must EQUAL
-  // the verified basis of the published verification result the event names,
-  // judged by the existing strict support oracle (`verifyPlanAcceptanceSupport`,
-  // same-basis equality included). The caller's own PLAN_READY / a PA-local
-  // reconstruction / a later commit carrying byte-identical Plan content can
-  // never stand in for that equality (contracts §2.2.2 / STATIC-29 / PO-S34-B-02).
+  // (S34-B-T01 / PO-S34-B-02) HISTORICAL acceptance closure: the produced
+  // acceptance's verified Git basis must EQUAL the verified basis of the real
+  // PVR it names (the existing strict support oracle). A later commit carrying
+  // byte-identical Plan content never substitutes for it.
   if (acceptanceRealSource !== undefined) {
     const rebuiltAcceptance = rebuiltEnvelopes.find((fact) => fact.fact_kind === 'plan_acceptance');
     const supportClosure =
@@ -429,10 +666,25 @@ function derivePublishUnit(
 /** Optional flow/Host admission context (PO-S11-B-11b / PO-S11-B-20b): the
  * S11-B-T07 legal-target-root judgment inputs (canonicalRoot) and the S11-B-T13
  * source intake record cross-check inputs (session-transcript locator env +
- * Host context). When supplied, the transaction consumes both pre-write; when
- * absent (un-wired callers such as the pre-T10 CLI), the legacy marker-level
- * gates apply unchanged. */
+ * Host context). When supplied, the transaction consumes the canonical root
+ * pre-write; the intake part is the ALTERNATIVE carrier of a verification
+ * publish's real Role Result and is only consulted when the request carries no
+ * `role_result` (S68-B-T01, contracts §9.1 U16/O-S5 — neither carrier is a
+ * precondition of the other). */
 export interface EvidencePublishContext {
+  /**
+   * S53-A-T01 / PO-S53-A-01 — the canonical root LOCATOR is an addressing-only
+   * input (never authority). Its two states stay DISTINCT:
+   *  - ABSENT: the in-memory context part is OMITTED (the CLI adapter's shape
+   *    when the env locator is not set) and the publisher fails closed
+   *    ROOT_UNSAFE as a MISSING admission input;
+   *  - PRESENT: any value, an empty string included, is judged by
+   *    `assertLegalTargetRoot`, and its refusal is attributed to the locator
+   *    VALUE.
+   * The distinction lives ONLY in this in-memory context construction — never a
+   * durable schema field, never a second judgment path, and never an
+   * empty-string stand-in for absence.
+   */
   readonly canonicalRoot: string;
   readonly intake?: {
     readonly env: SourceIntakeEnv;
@@ -449,12 +701,42 @@ export interface EvidencePublishRequest {
     readonly event_kind: string;
     readonly payload: Readonly<Record<string, unknown>>;
     readonly binding: {
-      readonly execution_mode: 'NORMAL';
+      readonly execution_mode: typeof EVIDENCE_PUBLISH_EXECUTION_MODE;
       readonly authority_refs: readonly string[];
       readonly git_basis?: MesGitBasis;
     };
   };
   readonly expected_git_basis: MesGitBasis;
+  /**
+   * S68-B-T01 / PO-S68-B-02..03 — the REAL Role Result carried as its own
+   * family's construct output (contracts §9.1 source-requirement narrowing,
+   * U16 / O-S5).
+   *
+   * The source of a verification publish is the Role Result itself. It may be
+   * presented through the receiver's own Host transcript (the existing
+   * `context.intake` cross-check), but that independent source witness and the
+   * Herdr Link dispatch binding it observes are NO LONGER preconditions: a
+   * publish that carries the real, closed Role Result of the current binding
+   * here is admitted without any witness at all. What stays a typed no-write is
+   * a MISSING real Result (only a receiver's account of it: `SOURCE_UNRESOLVED`)
+   * and any carrier / correspondence / basis mismatch (`SOURCE_MISMATCH`) —
+   * "接收方自述不足以单独证明完成". Present on a planning VERIFICATION publish
+   * only; anywhere else it is a closed-request refusal.
+   */
+  readonly role_result?: Readonly<Record<string, unknown>>;
+  /**
+   * S73-A-T01 / PO-S73-A-03 — the Review PASS report carrier
+   * (`.agents/contracts/brain/automation/runtime.md#/entities/review-result-contract`:
+   * `delivery/stages/<stage>/evidence/<cycle>/review-report.json`).
+   *
+   * Brain transcribes the Reviewer envelope's `enforcement_points` /
+   * `non_blocking_observations` VERBATIM into this closed object; the publish
+   * transaction writes it in the SAME controlled commit as the Review Evidence
+   * unit. It is never a basis entry and never a MES fact (PASS writes no MES).
+   * Present on a review PASS publish only; anywhere else it is a closed-request
+   * refusal.
+   */
+  readonly review_report?: Readonly<Record<string, unknown>>;
 }
 
 export interface EvidencePublishResult {
@@ -466,6 +748,25 @@ export interface EvidencePublishResult {
   readonly idempotent: boolean;
   readonly no_write?: boolean;
   readonly no_write_reason?: string;
+  /**
+   * (S86-A-T01 / contracts §2.6 例外二 / E2E-90 ⑨) The cycle identity anchor
+   * column of ONE planning publish. It is a REPORT field (non-durable): the
+   * Evidence unit's Git commit and the MES anchor write are two stores with no
+   * cross-store atomicity, so a publish whose Git commit landed always returns
+   * its real Git column plus this anchor column — `failed` is an honest partial
+   * success (never a rollback, never a retry, never a forged anchor).
+   * Absent for every non-planning family (which never writes an anchor).
+   */
+  readonly cycle_anchor?: EvidenceCycleAnchorReport;
+}
+
+/** The closed states of the cycle-anchor column of one planning publish. */
+export interface EvidenceCycleAnchorReport {
+  /** `mes:fact:cycle_anchor:<delivery_cycle_id>` (deterministic identity). */
+  readonly fact_id: string;
+  readonly state: 'materialized' | 'present' | 'failed';
+  /** Present only for `failed`: the actual typed reason of the MES write. */
+  readonly reason?: string;
 }
 
 const SHA1_RE = /^[a-f0-9]{40}$/;
@@ -490,6 +791,27 @@ function readPlanBlob(gitRoot: string, head: string, planPath: string): Buffer {
 }
 
 /**
+ * (S100-B-T01 / PO-S100-B-01..02 / E2E-105) True when `ancestor` is on the
+ * history of `commit` (equal included) — the EXISTING Git primitive the
+ * publish basis relaxation reuses (`git merge-base --is-ancestor`). An
+ * unresolvable / unrelated / fabricated object is `false`, never "assume yes":
+ * an off-chain or unreachable basis stays a typed no-write.
+ */
+function isHistoryAncestor(gitRoot: string, ancestor: string, commit: string): boolean {
+  if (!isNonEmptyString(ancestor) || !isNonEmptyString(commit)) return false;
+  if (ancestor === commit) return true;
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, commit], {
+      cwd: gitRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * List published unit paths of the family dir at `HEAD` (controlled layout scan).
  *
  * (runtime-repair F2) `git ls-tree` SUCCEEDS with empty output when the dir
@@ -508,7 +830,13 @@ function listPublishedUnitPaths(gitRoot: string, head: string, dirPrefix: string
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return raw.split('\n').map((line) => line.trim()).filter((line) => line.length > 0 && line.endsWith('.json'));
+    // The Review PASS report artifact lives in the SAME stage/cycle evidence
+    // dir as the units (runtime.md review-result-contract) but is NOT a unit:
+    // it carries no unit identity and must never be parsed as one.
+    return raw
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && line.endsWith('.json') && !isReviewReportArtifactPath(line));
   } catch (error) {
     if (strict) {
       throw new Error(
@@ -557,28 +885,84 @@ function captureFailureReport(gitRoot: string, dirPrefix: string): EvidencePubli
   return { head, index, worktree, published };
 }
 
-/** F1: every object layer of the publish request is a closed shape — an
- * unknown nested field (including any durable current pointer such as
- * `current_result_ref`) is a typed no-write BEFORE any Git access. */
-function assertClosedKeys(value: unknown, keys: readonly string[], label: string): void {
+/**
+ * F1: every object layer of the publish request is a closed shape — an unknown
+ * nested field (including any durable current pointer such as
+ * `current_result_ref`) is a typed no-write BEFORE any Git access.
+ *
+ * (S57-C-T02 / contracts §1.1「现状与实现义务」① evidence half, E2E-66 ②) Every
+ * unknown key of THIS layer is COLLECTED and named in ONE `REQUEST_INVALID`
+ * refusal that also attaches the layer's complete legal closed set. `keys` is
+ * the SAME array the membership check reads: for the event payload layer it is
+ * the DERIVED key set `evidencePublishPayloadFields(...)` (a catalog projection
+ * that follows the caller's event), so the attached set is never a static
+ * hand-copied list. The typed code, the singular refusal wording and the
+ * layer judgement order are unchanged.
+ */
+function collectClosedKeysFindings(value: unknown, keys: readonly string[], label: string): readonly string[] {
+  // (S94-E-T01 / PO-S94-E-01) The SAME single-layer judgement, returned as a
+  // finding list: the layer's `must be a closed object` / unknown-key refusal is
+  // ONE finding, with the message text unchanged, so the write path's
+  // first-fail projection (below) stays byte for byte identical.
   if (typeof value !== 'object' || value === null) {
-    fail('REQUEST_INVALID', `${label} must be a closed object (PO-S11-A-11)`);
+    return [`${label} must be a closed object (PO-S11-A-11)`];
   }
-  for (const key of Object.keys(value)) {
-    if (!keys.includes(key)) {
-      fail('REQUEST_INVALID', `unknown ${label} field ${JSON.stringify(key)} (closed; current pointers are never accepted)`);
-    }
-  }
+  const unknown = Object.keys(value).filter((key) => !keys.includes(key));
+  if (unknown.length === 0) return [];
+  return [
+    `unknown ${label} field${unknown.length === 1 ? '' : 's'} ${unknown
+      .map((key) => JSON.stringify(key))
+      .join(', ')} (closed: ${keys.join(', ')}; current pointers are never accepted)`,
+  ];
 }
 
-function validateRequest(request: EvidencePublishRequest): void {
-  if (typeof request !== 'object' || request === null) fail('REQUEST_INVALID', 'publish request must be an object');
-  const allowed = ['family', 'subject', 'basis', 'event', 'expected_git_basis'];
+/**
+ * (S94-E-T01 / PO-S94-E-01; contracts §1.1「同一对象报全」) The publish
+ * request's OWN closed shape, COLLECT-ALL: every independently judgeable
+ * finding of the SAME request object, in the pre-patch judgement order, so the
+ * write path's first refusal (the projection right below) stays byte for byte
+ * identical. A block whose prerequisite value is not itself judgeable is
+ * skipped — a parent value that is not an object is only reported as that
+ * parent's own finding, and its members are never guessed.
+ */
+export interface EvidencePublishShapeOptions {
+  /**
+   * True when the caller is the CLI request-root layer's own closed-schema
+   * parser, which ALREADY refused a member's object-ness / the family enum
+   * before this owner ran. Those parent-level refusals stay with that layer —
+   * the owner never reports a second finding for the same defect — while every
+   * judgement the root layer cannot make is still collected below.
+   */
+  readonly rootLayerJudged?: boolean;
+  /**
+   * (S94-E-T01 / PO-S94-E-01, round-3 CV) The request fields the CLI
+   * request-root layer already refused. A field in this set has exactly ONE
+   * owner (that layer), so this owner reports nothing for it — not even an
+   * applicability rule of its own (a `role_result` that is not an object is not
+   * "a Role Result of the wrong family"). Absent ⇒ the transaction's own
+   * first-fail projection, unchanged.
+   */
+  readonly rootRejectedFields?: ReadonlySet<string>;
+}
+
+export function collectEvidencePublishRequestShapeFindings(
+  request: EvidencePublishRequest,
+  options: EvidencePublishShapeOptions = {},
+): readonly string[] {
+  const rootLayerJudged = options.rootLayerJudged === true;
+  const rootRejectedFields = options.rootRejectedFields ?? new Set<string>();
+  const findings: string[] = [];
+  const push = (message: string): void => {
+    findings.push(message);
+  };
+  if (typeof request !== 'object' || request === null) return ['publish request must be an object'];
+  const allowed = ['family', 'subject', 'basis', 'event', 'expected_git_basis', 'role_result', 'review_report'];
   for (const key of Object.keys(request)) {
-    if (!allowed.includes(key)) fail('REQUEST_INVALID', `unknown publish request field ${JSON.stringify(key)} (closed)`);
+    if (!allowed.includes(key)) push(`unknown publish request field ${JSON.stringify(key)} (closed)`);
   }
-  if (!isEvidenceFamilyKey(request.family)) {
-    fail('REQUEST_INVALID', `publish family must be one of ${EVIDENCE_FAMILY_KEYS.join('|')} (closed), received ${JSON.stringify(request.family)}`);
+  const familyKnown = isEvidenceFamilyKey(request.family);
+  if (!familyKnown && !rootLayerJudged) {
+    push(`publish family must be one of ${EVIDENCE_FAMILY_KEYS.join('|')} (closed), received ${JSON.stringify(request.family)}`);
   }
   const family = request.family;
   // F1: subject is a CLOSED subject — unknown keys (e.g. a current pointer)
@@ -589,95 +973,187 @@ function validateRequest(request: EvidencePublishRequest): void {
   // evidence layer enforces (flow-evidence.ts STAGE_RE / CYCLE_RE).
   const subject = request.subject;
   if (typeof subject !== 'object' || subject === null) {
-    fail('REQUEST_INVALID', 'publish request subject must be a closed subject');
-  }
-  assertClosedKeys(subject, ['kind', 'stage_id', 'delivery_cycle_id'], 'publish request subject');
-  {
+    if (!rootLayerJudged) push('publish request subject must be a closed subject');
+  } else {
+    for (const message of collectClosedKeysFindings(subject, EVIDENCE_PUBLISH_SUBJECT_FIELDS, 'publish request subject')) {
+      push(message);
+    }
     const subjectKind = (subject as { kind?: unknown }).kind;
     const stageId = (subject as { stage_id?: unknown }).stage_id;
     const cycle = (subject as { delivery_cycle_id?: unknown }).delivery_cycle_id;
-    if (family === 'terminal') {
-      if (subjectKind !== 'delivery' || stageId !== undefined) {
-        fail('REQUEST_INVALID', 'a terminal publish subject must be a closed delivery subject (delivery_cycle_id only, no stage_id)');
+    // The family decides WHICH closed subject scope applies; without a legal
+    // family that rule is not judgeable (never guessed from the family value).
+    if (familyKnown) {
+      if (family === 'terminal') {
+        if (subjectKind !== 'delivery' || stageId !== undefined) {
+          push('a terminal publish subject must be a closed delivery subject (delivery_cycle_id only, no stage_id)');
+        }
+      } else if (subjectKind !== 'stage' || typeof stageId !== 'string' || !/^S\d+$/.test(stageId)) {
+        push(
+          `a ${family} publish subject must be a closed stage subject with a canonical stage id (S<digits>), received ${JSON.stringify(subject)} (typed no-write)`,
+        );
       }
-    } else if (subjectKind !== 'stage' || typeof stageId !== 'string' || !/^S\d+$/.test(stageId)) {
-      fail('REQUEST_INVALID', `a ${family} publish subject must be a closed stage subject with a canonical stage id (S<digits>), received ${JSON.stringify(subject)} (typed no-write)`);
-    }
-    if (typeof cycle !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(cycle)) {
-      fail('REQUEST_INVALID', `publish request subject delivery_cycle_id must be a non-empty opaque token, received ${JSON.stringify(cycle)} (typed no-write)`);
+      if (typeof cycle !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(cycle)) {
+        push(`publish request subject delivery_cycle_id must be a non-empty opaque token, received ${JSON.stringify(cycle)} (typed no-write)`);
+      }
     }
   }
-  if (!Array.isArray(request.basis) || request.basis.length === 0) fail('REQUEST_INVALID', 'publish requires a non-empty exact basis');
-  for (const entry of request.basis) {
-    if (typeof entry !== 'object' || entry === null) fail('REQUEST_INVALID', 'publish basis entries must be closed exact refs { ref, path, sha256 }');
-    assertClosedKeys(entry, ['ref', 'path', 'sha256'], 'publish basis entry');
-    if (
-      !isNonEmptyString(entry.ref) ||
-      !SHA1_RE.test(entry.ref) ||
-      !isNonEmptyString(entry.path) ||
-      !isNonEmptyString(entry.sha256) ||
-      !SHA256_RE.test(entry.sha256)
-    ) {
-      fail('REQUEST_INVALID', `publish basis entries must be exact refs { ref: sha1, path, sha256 }`);
+  if (!Array.isArray(request.basis) || request.basis.length === 0) {
+    if (!rootLayerJudged) push('publish requires a non-empty exact basis');
+  } else {
+    for (const entry of request.basis) {
+      if (typeof entry !== 'object' || entry === null) {
+        if (!rootLayerJudged) push('publish basis entries must be closed exact refs { ref, path, sha256 }');
+        continue;
+      }
+      for (const message of collectClosedKeysFindings(entry, EVIDENCE_PUBLISH_BASIS_ENTRY_FIELDS, 'publish basis entry')) {
+        push(message);
+      }
+      if (
+        !isNonEmptyString(entry.ref) ||
+        !SHA1_RE.test(entry.ref) ||
+        !isNonEmptyString(entry.path) ||
+        !isNonEmptyString(entry.sha256) ||
+        !SHA256_RE.test(entry.sha256)
+      ) {
+        push('publish basis entries must be exact refs { ref: sha1, path, sha256 }');
+      }
     }
   }
   const event = request.event;
-  if (typeof event !== 'object' || event === null) fail('REQUEST_INVALID', 'publish requires a closed semantic event');
-  assertClosedKeys(event, ['event_kind', 'payload', 'binding'], 'publish event');
-  if (!isNonEmptyString(event.event_kind)) fail('REQUEST_INVALID', 'publish event requires a non-empty event_kind');
-  if (typeof event.payload !== 'object' || event.payload === null) fail('REQUEST_INVALID', 'publish event requires a payload object');
-  // Closed nested shapes (PO-S11-A-11): no unknown nested field and no current
-  // pointer (`current_result_ref` & co) may reach the transaction — typed
-  // no-write BEFORE any Git access. The closed payload key set is the catalog
-  // entry's caller-owned field set (the ONE machine owner of the event family's
-  // caller fields); the planning acceptance publish additionally owns the two
-  // publish-layer-only mode/source fields.
-  const catalogEntry = MES_SEMANTIC_EVENT_CATALOG.entries.get(event.event_kind);
-  if (catalogEntry === undefined) {
-    fail('REQUEST_INVALID', `publish event kind ${JSON.stringify(event.event_kind)} is not a registered semantic-event family (closed catalog)`);
-  }
-  const payloadKeys = [
-    ...catalogEntry.caller_fields,
-    ...(request.family === PLANNING_FAMILY_KEY ? ['verification_result_ref', 'publish_mode'] : []),
-  ];
-  assertClosedKeys(event.payload, payloadKeys, 'publish event payload');
-  // Closed publish mode (claim-1 source admission): `verification` publishes
-  // the real SPV verification evidence (PVR-only candidate), `acceptance`
-  // (default) publishes the formal acceptance and REQUIRES the real source.
-  const publishMode = (event.payload as Record<string, unknown>).publish_mode;
-  if (publishMode !== undefined && publishMode !== 'verification' && publishMode !== 'acceptance') {
-    fail('REQUEST_INVALID', 'publish event payload publish_mode must be one of verification | acceptance (closed)');
-  }
-  // Mode consistency: a verification publish never carries an acceptance
-  // source claim; an acceptance publish must declare the real source ref.
-  const declaredSource = (event.payload as Record<string, unknown>).verification_result_ref;
-  if (declaredSource !== undefined && (!isNonEmptyString(declaredSource) || CONTROL_CHARS_RE.test(declaredSource))) {
-    fail('REQUEST_INVALID', 'publish event payload verification_result_ref must be a non-empty control-free string (the real published planning verification result identity)');
-  }
-  if (publishMode === 'verification' && declaredSource !== undefined) {
-    fail('REQUEST_INVALID', 'a verification publish (PVR-only candidate) must not declare verification_result_ref (the acceptance source claim belongs to the acceptance publish)');
-  }
-  const binding = event.binding;
-  if (typeof binding !== 'object' || binding === null || binding.execution_mode !== 'NORMAL') {
-    fail('REQUEST_INVALID', 'publish event binding must be NORMAL');
-  }
-  if (!Array.isArray(binding.authority_refs) || binding.authority_refs.some((value) => typeof value !== 'string' || value.length === 0)) {
-    fail('REQUEST_INVALID', 'publish event binding requires non-empty authority_refs strings');
-  }
-  const bindingKeys = ['execution_mode', 'authority_refs', 'git_basis'];
-  assertClosedKeys(binding, bindingKeys, 'publish event binding');
-  if (binding.git_basis !== undefined) {
-    const gitBasis = binding.git_basis as { head?: unknown };
-    if (typeof gitBasis !== 'object' || gitBasis === null || typeof gitBasis.head !== 'string') {
-      fail('REQUEST_INVALID', 'publish event binding git_basis must be a closed object with a head');
+  if (typeof event !== 'object' || event === null) {
+    push('publish requires a closed semantic event');
+  } else {
+    for (const message of collectClosedKeysFindings(event, EVIDENCE_PUBLISH_EVENT_FIELDS, 'publish event')) push(message);
+    const eventKindKnown = isNonEmptyString(event.event_kind);
+    if (!eventKindKnown && !(rootLayerJudged && typeof event.event_kind !== 'string')) {
+      push('publish event requires a non-empty event_kind');
     }
-    assertClosedKeys(gitBasis, ['head', 'branch', 'worktree'], 'publish event binding git_basis');
+    const payloadIsObject = typeof event.payload === 'object' && event.payload !== null;
+    if (!payloadIsObject && !rootLayerJudged) push('publish event requires a payload object');
+    // Closed nested shapes (PO-S11-A-11): no unknown nested field and no current
+    // pointer (`current_result_ref` & co) may reach the transaction — typed
+    // no-write BEFORE any Git access. The closed payload key set is the catalog
+    // entry's caller-owned field set (the ONE machine owner of the event family's
+    // caller fields); the planning acceptance publish additionally owns the two
+    // publish-layer-only mode/source fields. It is addressable only with the
+    // caller's legal family AND a non-empty event kind.
+    if (payloadIsObject && eventKindKnown && familyKnown) {
+      const payloadKeys = evidencePublishPayloadFields(request.family, event.event_kind);
+      if (payloadKeys === undefined) {
+        push(`publish event kind ${JSON.stringify(event.event_kind)} is not a registered semantic-event family (closed catalog)`);
+      } else {
+        for (const message of collectClosedKeysFindings(event.payload, payloadKeys, 'publish event payload')) {
+          push(message);
+        }
+      }
+    }
+    const payloadObject = payloadIsObject ? (event.payload as Record<string, unknown>) : undefined;
+    // Closed publish mode: `acceptance` (the NORMAL single-segment default) and
+    // the preserved HISTORICAL `verification` two-carrier mode.
+    const publishMode = payloadObject?.publish_mode;
+    if (payloadObject !== undefined) {
+      if (
+        publishMode !== undefined &&
+        (typeof publishMode !== 'string' || !(EVIDENCE_PUBLISH_MODES as readonly string[]).includes(publishMode))
+      ) {
+        push(`publish event payload publish_mode must be one of ${EVIDENCE_PUBLISH_MODES.join(' | ')} (closed)`);
+      }
+      const declaredSource = payloadObject.verification_result_ref;
+      if (declaredSource !== undefined && (!isNonEmptyString(declaredSource) || CONTROL_CHARS_RE.test(declaredSource))) {
+        push(
+          'publish event payload verification_result_ref must be a non-empty control-free string (the real published planning verification result identity)',
+        );
+      }
+      if (publishMode === EVIDENCE_PUBLISH_MODE_VERIFICATION && declaredSource !== undefined) {
+        push(
+          'a verification publish (PVR-only candidate) must not declare verification_result_ref (the acceptance source claim belongs to the acceptance publish)',
+        );
+      }
+    }
+    // S68-B-T01 (PO-S68-B-02..03): the closed carrier of the REAL Role Result.
+    // Shape and family/mode membership only — the family's own closed Result
+    // schema and the correspondence/current-binding judgment stay with the single
+    // source owner below (never a second schema here).
+    const declaredRoleResult = (request as { role_result?: unknown }).role_result;
+    if (declaredRoleResult !== undefined) {
+      if (!rootLayerJudged && (typeof declaredRoleResult !== 'object' || declaredRoleResult === null || Array.isArray(declaredRoleResult))) {
+        push(
+          'publish request role_result must be the real Role Result envelope object (its own family construct output), never an array or a scalar',
+        );
+      }
+      if (!rootRejectedFields.has('role_result') && familyKnown && family !== PLANNING_FAMILY_KEY) {
+        push(
+          `publish request role_result is the source carrier of a NORMAL Planning acceptance publish only (received family ${JSON.stringify(family)}) — closed`,
+        );
+      }
+    }
+    // S73-A-T01 / PO-S73-A-03: the Review PASS report carrier is a review-only
+    // publish-layer field, and its closed shape is the envelope's own carrier
+    // declaration (no second vocabulary here). Whether the derived unit really is
+    // a PASS is decided AFTER derivation in the publish transaction.
+    const declaredReviewReport = (request as { review_report?: unknown }).review_report;
+    if (
+      declaredReviewReport !== undefined &&
+      !rootRejectedFields.has('review_report') &&
+      familyKnown &&
+      !(rootLayerJudged && (typeof declaredReviewReport !== 'object' || declaredReviewReport === null))
+    ) {
+      if (family !== 'review') {
+        push(
+          `publish request review_report belongs to a review publish only (received family ${JSON.stringify(family)}) — the B2 / B3 carrier is the Review PASS report artifact, closed`,
+        );
+      } else {
+        try {
+          validateReviewReport(declaredReviewReport);
+        } catch (error) {
+          push(
+            `publish request review_report is not the closed Review report artifact (${error instanceof Error ? error.message : String(error)}) — closed`,
+          );
+        }
+      }
+    }
+    const binding = event.binding;
+    if (typeof binding !== 'object' || binding === null || binding.execution_mode !== EVIDENCE_PUBLISH_EXECUTION_MODE) {
+      if (!rootLayerJudged) push('publish event binding must be NORMAL');
+    } else {
+      if (!Array.isArray(binding.authority_refs) || binding.authority_refs.some((value) => typeof value !== 'string' || value.length === 0)) {
+        push('publish event binding requires non-empty authority_refs strings');
+      }
+      for (const message of collectClosedKeysFindings(binding, EVIDENCE_PUBLISH_EVENT_BINDING_FIELDS, 'publish event binding')) {
+        push(message);
+      }
+      if (binding.git_basis !== undefined) {
+        const gitBasis = binding.git_basis as { head?: unknown };
+        if (typeof gitBasis !== 'object' || gitBasis === null || typeof gitBasis.head !== 'string') {
+          push('publish event binding git_basis must be a closed object with a head');
+        } else {
+          for (const message of collectClosedKeysFindings(gitBasis, EVIDENCE_PUBLISH_GIT_BASIS_FIELDS, 'publish event binding git_basis')) {
+            push(message);
+          }
+        }
+      }
+    }
   }
   const expected = request.expected_git_basis;
   if (typeof expected !== 'object' || expected === null || !isNonEmptyString(expected.head) || !SHA1_RE.test(expected.head)) {
-    fail('REQUEST_INVALID', 'publish requires a valid expected_git_basis.head');
+    if (!rootLayerJudged) push('publish requires a valid expected_git_basis.head');
+  } else {
+    for (const message of collectClosedKeysFindings(expected, EVIDENCE_PUBLISH_GIT_BASIS_FIELDS, 'publish expected_git_basis')) {
+      push(message);
+    }
   }
-  assertClosedKeys(expected, ['head', 'branch', 'worktree'], 'publish expected_git_basis');
+  return findings;
+}
+
+/**
+ * The write path's projection of the SAME collector: the pre-patch FIRST
+ * finding, with the pre-patch code and text (byte for byte). The publish
+ * transaction keeps refusing at exactly this point.
+ */
+function validateRequest(request: EvidencePublishRequest): void {
+  const [first] = collectEvidencePublishRequestShapeFindings(request);
+  if (first !== undefined) fail('REQUEST_INVALID', first);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -837,11 +1313,30 @@ function cycleAddressHints(rawMetadata: readonly unknown[] | undefined): string[
   return [...cycles].sort();
 }
 
-/** Deterministic concatenation of two carrier reads (first-seen order, no duplicate path/dir). */
+/**
+ * Deterministic concatenation of two carrier reads (first-seen order, no
+ * duplicate path/dir).
+ *
+ * (S58-A-T01 repair, SR-S58-F1; contracts §2.3.2 ② "source overlap takes the
+ * STRONGER obligation") The two reads of ONE assembly are NOT disjoint: a
+ * terminal the FACT-DERIVED read obtained only through the locator walk can be
+ * read by the ADDRESS-HINT read through a NAMED source (the hinted cycle's own
+ * `project-ready` dir), and vice versa (a keyed cycle is a working-set hint the
+ * other read walks to). Such an identity MUST NOT stay in the merged
+ * only-backtrack set: it keeps the full accepted-stage support closure. Only an
+ * identity that NO constituent read obtained from a named source stays exempt,
+ * so the S58-A purpose (a terminal reachable SOLELY through the walk is a
+ * succession relation input) is untouched.
+ */
 function mergeCarrierReads(a: CycleClosureCarrierRead, b: CycleClosureCarrierRead): CycleClosureCarrierRead {
   const concatUnique = (left: readonly string[], right: readonly string[]): string[] => {
     const seen = new Set(left);
     return [...left, ...right.filter((entry) => !seen.has(entry))];
+  };
+  /** The only-backtrack ids of ONE read minus every identity the OTHER read named. */
+  const subtractNamed = (backtrack: readonly string[], named: readonly string[]): string[] => {
+    const namedSet = new Set(named);
+    return backtrack.filter((factId) => !namedSet.has(factId));
   };
   return {
     cycleKeys: concatUnique(a.cycleKeys, b.cycleKeys),
@@ -849,6 +1344,11 @@ function mergeCarrierReads(a: CycleClosureCarrierRead, b: CycleClosureCarrierRea
     plannedStageDirs: concatUnique(a.plannedStageDirs, b.plannedStageDirs),
     publishedPaths: concatUnique(a.publishedPaths, b.publishedPaths),
     views: [...a.views, ...b.views],
+    namedTerminalIds: concatUnique(a.namedTerminalIds, b.namedTerminalIds),
+    backtrackOnlyTerminalIds: concatUnique(
+      subtractNamed(a.backtrackOnlyTerminalIds, b.namedTerminalIds),
+      subtractNamed(b.backtrackOnlyTerminalIds, a.namedTerminalIds),
+    ),
   };
 }
 
@@ -889,7 +1389,18 @@ function collectDirViews(
   authorityRefs: readonly string[],
   excludeFamily?: EvidenceFamilyKey,
   strictDiscovery = false,
-): { readonly ok: true; readonly views: readonly MesFactEnvelope[]; readonly paths: readonly string[] } | { readonly ok: false; readonly reason: string } {
+): {
+  readonly ok: true;
+  readonly views: readonly MesFactEnvelope[];
+  readonly paths: readonly string[];
+  /**
+   * (S98-C-T01 / PO-S98-C-02) The EXACT refs this read validated (commit +
+   * controlled layout path + content SHA-256). They are the same refs the
+   * single relation owner above was asked to read, so an independent carrier
+   * listing can name them without a second read / identity derivation.
+   */
+  readonly refs: readonly CyclePlanningCarrierRef[];
+} | { readonly ok: false; readonly reason: string } {
   let paths: string[];
   try {
     paths = listPublishedUnitPaths(gitRoot, head, dirPrefix, strictDiscovery);
@@ -912,11 +1423,12 @@ function collectDirViews(
   // an empty view set would read damaged archive Evidence as "nothing there".
   if (!archived.ok) {
     if (strictDiscovery || archived.unreadable !== true) return { ok: false, reason: archived.reason };
-    return { ok: true, views: [], paths: [] };
+    return { ok: true, views: [], paths: [], refs: [] };
   }
-  if (paths.length === 0 && archived.locations.length === 0) return { ok: true, views: [], paths: [] };
+  if (paths.length === 0 && archived.locations.length === 0) return { ok: true, views: [], paths: [], refs: [] };
   const groups = new Map<string, { subject: EvidenceSubject; refs: { commit: string; path: string; sha256: string }[] }>();
   const readPaths: string[] = [];
+  const exactRefs: CyclePlanningCarrierRef[] = [];
   // `layoutPath` is the controlled stage-local identity the exact reader owns;
   // `readPath` is the physical path whose blob is read at `head` (identical for
   // a retained unit, the archived position for an archived one).
@@ -942,7 +1454,9 @@ function collectDirViews(
     if (blob === undefined) {
       return { ok: false, reason: `published unit ${JSON.stringify(readPath)} is unreadable at ${head} (no-write)` };
     }
-    group.refs.push({ commit, path: layoutPath, sha256: sha256OfBuffer(blob) });
+    const contentSha256 = sha256OfBuffer(blob);
+    group.refs.push({ commit, path: layoutPath, sha256: contentSha256 });
+    exactRefs.push({ commit, path: layoutPath, sha256: contentSha256 });
     groups.set(key, group);
     readPaths.push(readPath);
     return { ok: true };
@@ -972,7 +1486,239 @@ function collectDirViews(
       };
     }
   }
-  return { ok: true, views, paths: readPaths };
+  return { ok: true, views, paths: readPaths, refs: exactRefs };
+}
+
+/**
+ * (S98-C-T01 / PO-S98-C-01, PO-S98-C-02) The READ-ONLY exact carrier listing of
+ * ONE explicitly named (Stage, delivery cycle).
+ *
+ * Scope is the caller's explicit pair and nothing else: the ONE controlled
+ * `planning` Evidence dir of that (stage, cycle)
+ * (`delivery/stages/<stage>/evidence/<cycle>/planning`). The read reuses the
+ * SAME controlled-directory discovery (`listPublishedUnitPaths`, strict) and
+ * the SAME exact reader / relation owner (`resolveEvidenceBindingViews`) every
+ * other Evidence consumer uses, at the SAME controlled Git basis, so:
+ *
+ *   - other Stages / cycles are never enumerated (no Stage-dir scan, no
+ *     delivery-level scan, no archive scan beyond the controlled rename
+ *     handoff the existing reader already performs);
+ *   - uncommitted worktree files never appear (the listing is a Git TREE read
+ *     at the controlled basis) and the Review report artifact the owner
+ *     excludes from unit discovery stays excluded;
+ *   - an EMPTY controlled dir (no unit published yet) is the legitimate empty
+ *     answer, while an unreadable Git basis, a damaged / out-of-layout /
+ *     owner-rejected unit and a cross-source ambiguity are typed reasons —
+ *     never a silently empty list;
+ *   - every reported ref is `commit` + controlled layout `path` + content
+ *     `sha256` of the blob the exact reader actually verified, so an
+ *     independently saved publish receipt and a byte re-read can be compared
+ *     item by item.
+ *
+ * The list is diagnostic material for a human / Brain to assemble an EXPLICIT
+ * request (`evidence read` / `evidence_binding`): it authorizes nothing, it is
+ * never a source of authorization, and the write paths never discover their
+ * read set through it (they still only read what the request names).
+ */
+export interface CyclePlanningCarrierRef {
+  /** The controlled Git basis commit the blob is re-readable at. */
+  readonly commit: string;
+  /** The controlled stage-local unit path (never the physical archive position). */
+  readonly path: string;
+  /** SHA-256 of the exact blob bytes at `commit:path`. */
+  readonly sha256: string;
+}
+
+/** One scoped exact carrier listing (empty `carriers` = the legal empty dir). */
+export interface CyclePlanningCarrierList {
+  readonly stage_id: string;
+  readonly delivery_cycle_id: string;
+  readonly dir: string;
+  readonly carriers: readonly CyclePlanningCarrierRef[];
+  /** The Planning fact kinds the accepted carriers actually provide. */
+  readonly fact_kinds: readonly ('planning_verification_result' | 'plan_acceptance')[];
+}
+
+/**
+ * (S98-C-T01 bounded repair / PO-S98-C-02) Is the caller-supplied basis of the
+ * carrier listing a COMMIT?
+ *
+ * `listPublishedUnitPaths` hands `head` straight to `git ls-tree <tree-ish>`,
+ * which accepts a TREE object and answers an EMPTY set for a dir the tree does
+ * not carry. A caller-supplied tree would therefore be indistinguishable from
+ * "no unit published yet". The proof here is the object TYPE, the same rule the
+ * whole-store resolver applies to HEAD: only a commit (a tag peels to one) is a
+ * readable basis; a tree / blob / missing object is a typed reason.
+ */
+function verifyCarrierCommitBasis(
+  gitRoot: string,
+  head: string,
+): { readonly ok: true; readonly commit: string } | { readonly ok: false; readonly reason: string } {
+  const objectType = carrierGitProbe(gitRoot, ['cat-file', '-t', head]);
+  if (objectType === null) {
+    return {
+      ok: false,
+      reason: `the carrier listing's Git basis ${JSON.stringify(head)} does not resolve to any object at ${gitRoot} — an unprovable basis is a typed reason, never an empty carrier set`,
+    };
+  }
+  if (objectType !== 'commit' && objectType !== 'tag') {
+    return {
+      ok: false,
+      reason: `the carrier listing's Git basis ${JSON.stringify(head)} names a ${objectType} object, not a commit (git cat-file -t reports ${JSON.stringify(objectType)}; a tree basis makes git ls-tree answer an EMPTY set for a dir it does not carry) — damaged / mistyped basis is a typed reason, never an empty carrier set`,
+    };
+  }
+  const commit = carrierGitProbe(gitRoot, ['rev-parse', '--verify', '--quiet', `${head}^{commit}`]);
+  if (commit === null) {
+    return {
+      ok: false,
+      reason: `the carrier listing's Git basis ${JSON.stringify(head)} is a ${objectType} object that does not peel to a commit (git rev-parse --verify ${head}^{commit} failed) — an unprovable basis is a typed reason, never an empty carrier set`,
+    };
+  }
+  return { ok: true, commit };
+}
+
+/** The read-only exact carrier listing of ONE explicit (stage, cycle). */
+export function listCyclePlanningCarriers(
+  gitRoot: string,
+  head: string | (() => string),
+  stageId: string,
+  deliveryCycleId: string,
+  authorityRefs: readonly string[],
+): { readonly ok: true; readonly read: CyclePlanningCarrierList } | { readonly ok: false; readonly reason: string } {
+  if (!isNonEmptyString(stageId) || !/^S\d+$/.test(stageId)) {
+    return {
+      ok: false,
+      reason: `carrier listing target names a non-canonical Stage id ${JSON.stringify(stageId)} — an unaddressable scope is a typed reason, never a skipped read`,
+    };
+  }
+  if (!isNonEmptyString(deliveryCycleId)) {
+    return {
+      ok: false,
+      reason: `carrier listing target ${JSON.stringify(stageId)} names an empty delivery cycle — an unaddressable scope is a typed reason, never a skipped read`,
+    };
+  }
+  const dir = `delivery/stages/${stageId}/evidence/${deliveryCycleId}/planning`;
+  let resolvedHead: string;
+  try {
+    resolvedHead = typeof head === 'string' ? head : head();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot resolve the controlled Git basis of the carrier listing (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  // (S98-C-T01 bounded repair / PO-S98-C-02) The caller-supplied basis must
+  // NAME A COMMIT before anything is discovered through it. `git ls-tree`
+  // ACCEPTS a tree (and a sub-tree) as its tree-ish and then answers with an
+  // EMPTY set for a dir that tree does not carry, so without this proof a
+  // mistyped / overwritten basis would be read as "nothing published yet" — the
+  // exact fail-open this listing must never expose. The judgement is the SAME
+  // object-TYPE rule the whole-store resolver already applies to HEAD
+  // (`evidence/evidence-binding.ts#resolveWholeStoreHead`, PO-S29-A-05 case C);
+  // a non-commit or unresolvable basis is a typed reason, never an empty list.
+  const basis = verifyCarrierCommitBasis(gitRoot, resolvedHead);
+  if (!basis.ok) return { ok: false, reason: basis.reason };
+  // Storage state decides next: a root whose storage cannot be read is a typed
+  // failure (never read as "nothing published"). The `absent` short-circuit is
+  // the documented "provably no commit object exists" answer; a proven commit
+  // basis above already rules it out, so it can only answer a root without any
+  // history at all.
+  const storage = resolveCarrierStorageState(gitRoot);
+  if (storage.kind === 'unreadable') return { ok: false, reason: storage.reason };
+  if (storage.kind === 'absent') {
+    return { ok: true, read: { stage_id: stageId, delivery_cycle_id: deliveryCycleId, dir, carriers: [], fact_kinds: [] } };
+  }
+  const collected = collectDirViews(gitRoot, basis.commit, dir, authorityRefs, undefined, true);
+  if (!collected.ok) return { ok: false, reason: collected.reason };
+  const carriers = [...collected.refs].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  // Only PLANNING units of exactly THIS (stage, cycle) may ever be named: a
+  // stray / foreign unit is a typed reason, never a silently included carrier.
+  for (const carrier of carriers) {
+    let parsed;
+    try {
+      parsed = parseEvidenceUnitPath(carrier.path);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `published unit path ${JSON.stringify(carrier.path)} is outside the controlled evidence layout (${error instanceof Error ? error.message : String(error)})`,
+      };
+    }
+    if (parsed.family !== 'planning') {
+      return {
+        ok: false,
+        reason: `published unit ${JSON.stringify(carrier.path)} is a ${JSON.stringify(parsed.family)} unit, not a planning carrier of ${JSON.stringify(dir)}`,
+      };
+    }
+    const subject = parsed.subject;
+    if (subject.kind !== 'stage' || subject.stage_id !== stageId || subject.delivery_cycle_id !== deliveryCycleId) {
+      return {
+        ok: false,
+        reason: `published unit ${JSON.stringify(carrier.path)} names another subject than the requested (stage, cycle) — it is never listed as a carrier of it`,
+      };
+    }
+  }
+  const factKinds = new Set<'planning_verification_result' | 'plan_acceptance'>();
+  for (const view of collected.views) {
+    if (view.fact_kind === 'planning_verification_result' || view.fact_kind === 'plan_acceptance') factKinds.add(view.fact_kind);
+  }
+  return {
+    ok: true,
+    read: {
+      stage_id: stageId,
+      delivery_cycle_id: deliveryCycleId,
+      dir,
+      carriers,
+      fact_kinds: [...factKinds].sort(),
+    },
+  };
+}
+
+/**
+ * (S98-C-T01 / PO-S98-C-01) The MISSING-CARRIER diagnosis of ONE
+ * already-refused accepted-generation gap.
+ *
+ * It is a pure read-only supplement for the PUBLIC entry's typed refusal: the
+ * entry already decided (and keeps) its own code, no-write and message; this
+ * returns ONE sentence naming the SAME (stage, cycle)'s legal Planning
+ * carriers and the explicit `evidence_binding` that would deliver them, or
+ * `undefined` when the scope has no legal carrier (so the caller keeps the
+ * original refusal byte for byte). A verification-only (PVR) carrier is named
+ * as verification only — it never implies an acceptance carrier or an accepted
+ * generation. Nothing here authorizes, binds or writes.
+ */
+export function describeUnboundPlanningCarriers(
+  root: string,
+  stageId: string,
+  deliveryCycleId: string,
+  authorityRefs: readonly string[],
+  eventKind: string,
+): string | undefined {
+  let listed: ReturnType<typeof listCyclePlanningCarriers>;
+  try {
+    listed = listCyclePlanningCarriers(root, () => readGitHead(root), stageId, deliveryCycleId, authorityRefs);
+  } catch {
+    // An unprovable listing never replaces / weakens the original refusal.
+    return undefined;
+  }
+  if (!listed.ok || listed.read.carriers.length === 0) return undefined;
+  const kinds = listed.read.fact_kinds;
+  const hasVerification = kinds.includes('planning_verification_result');
+  const hasAcceptance = kinds.includes('plan_acceptance');
+  const kindText = hasAcceptance && hasVerification
+    ? 'both the planning_verification_result (PVR) and plan_acceptance (PA) carriers are present'
+    : hasAcceptance
+      ? 'only the plan_acceptance (PA) carrier is present'
+      : hasVerification
+        ? 'only the planning_verification_result (PVR) carrier is present — a verification carrier alone never implies (and never invents) a plan_acceptance (PA) carrier, so an accepted generation is still not resolvable from it'
+        : 'the published Planning carriers are present';
+  const carrierText = listed.read.carriers
+    .map((carrier) => `${carrier.commit}:${carrier.path} sha256=${carrier.sha256}`)
+    .join(', ');
+  const reviewNote =
+    eventKind === 'execute.stage_review'
+      ? ' (for a non-PASS execute.stage_review also name that Review\'s same-Review-identity published Review unit in the same binding: the operational Finding is never written from a partial carrier set)'
+      : '';
+  return `Legal Planning Evidence carriers of the same (stage, cycle) exist in the controlled Git basis at ${carrierText} — ${kindText}; this request declared no evidence_binding, so its submitted facts cannot carry them: pass those exact refs (commit/path/sha256) explicitly as evidence_binding.evidence_refs with the closed subject {stage_id, delivery_cycle_id}${reviewNote} — a read-only carrier listing authorizes no write`;
 }
 
 /**
@@ -1213,6 +1959,95 @@ export interface CycleClosureCarrierRead {
   readonly publishedPaths: readonly string[];
   /** Published terminal views ∪ planned-Stage views (no durable MES facts). */
   readonly views: readonly MesFactEnvelope[];
+  /**
+   * (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ② NEW) The cycle-bearing
+   * terminals this read obtained ONLY through the locator walk — sorted fact
+   * ids, never a cycle id (the succession relation is judged on identities).
+   * A terminal that the caller's own sources, a keyed cycle or a same-cycle
+   * Stage read already provided is NOT in this set: "other source wins".
+   *
+   * This is a description of the READ (which source a terminal came from), not
+   * a judgement: what a only-backtracked relation input is exempt from belongs
+   * to the existing projection / support owner, which receives this set as
+   * PROVEN source information.
+   */
+  readonly backtrackOnlyTerminalIds: readonly string[];
+  /**
+   * (S58-A-T01 repair, SR-S58-F1; contracts §2.3.2 ②) The cycle-bearing
+   * terminals this read obtained from one of its OWN NAMED directory sources —
+   * a keyed / hint-addressed cycle's `project-ready` dir or a declared
+   * same-cycle Stage dir — sorted fact ids; never a walk-contributed one (the
+   * caller's own input facts are the same for every read of one assembly and
+   * therefore name no overlap).
+   *
+   * This is the complement information the only-backtrack set needs when two
+   * reads of ONE assembly overlap: `mergeCarrierReads` removes every identity a
+   * sibling read named from BOTH only-backtrack sets, so an overlapping
+   * terminal keeps the STRONGER obligation ("source overlap never exempts") and
+   * a terminal reachable ONLY through the walk stays exempt.
+   */
+  readonly namedTerminalIds: readonly string[];
+}
+
+/**
+ * (S58-A-T01 / PO-S58-A-01; ADR-037 + contracts §2.3.2 ①) The closed prefix of
+ * the READ-SIDE locator convention a cycle-bearing terminal's predecessor
+ * reference is resolved through. Declared once, consumed only by
+ * `projectReadyLocatorCycle`; no write path reads it.
+ */
+const PROJECT_READY_LOCATOR_PREFIX = 'mes:fact:project_ready:';
+
+/**
+ * (S58-A-T01 / PO-S58-A-01; ADR-037 + contracts §2.3.2 ①) The READ-SIDE locator
+ * convention of a cycle-bearing terminal's predecessor reference:
+ *
+ *   `mes:fact:project_ready:<delivery_cycle_id>`
+ *
+ * READ side only: it lets a terminal this read has ALREADY adopted name the
+ * delivery cycle of its (Evidence-only) predecessor, so that predecessor can be
+ * probed through the SAME bounded collector. The write side (`mes/terminal.ts`
+ * and every other write path) keeps `fact_id` opaque — nothing parses it back
+ * there (STATIC-50 locator closure).
+ *
+ * `undefined` means "not the locator shape" (foreign prefix, empty cycle,
+ * traversal / nested / control-character cycle): the reference is then NOT
+ * resolved into any read, and the EXISTING fail-closed owners judge it exactly
+ * as before. Addressability is decided by the EXISTING Evidence subject/path
+ * owner (`deriveEvidenceUnitPath` + `parseEvidenceUnitPath`, the same round trip
+ * `cycleAddressHints` applies) — never by a directory scan or a path guess.
+ */
+function projectReadyLocatorCycle(ref: string): string | undefined {
+  if (!ref.startsWith(PROJECT_READY_LOCATOR_PREFIX)) return undefined;
+  const cycle = ref.slice(PROJECT_READY_LOCATOR_PREFIX.length);
+  if (!isNonEmptyString(cycle)) return undefined;
+  try {
+    const terminalDir = path.dirname(deriveEvidenceUnitPath({ kind: 'delivery', delivery_cycle_id: cycle }, 'terminal', 'unit'));
+    const roundTrip = parseEvidenceUnitPath(`${terminalDir}/unit.json`);
+    if (roundTrip.subject.kind !== 'delivery' || roundTrip.subject.delivery_cycle_id !== cycle) return undefined;
+  } catch {
+    return undefined;
+  }
+  return cycle;
+}
+
+/**
+ * (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ②) The optional READ-COMPLETION
+ * input of the carrier collector — a mechanical completion of the SAME read
+ * set, never a new key source:
+ *
+ *   - the caller's own facts are the identities it has ALREADY read: a locator
+ *     predecessor that is one of them stops the walk (it is already in the read
+ *     set — this includes a no-cycle legacy terminal, which is history only and
+ *     never joins the chain);
+ *   - the caller's own cycle-bearing terminals are walk SEEDS: a durable
+ *     terminal this read already has must be able to reach an Evidence-only
+ *     predecessor exactly like a read carrier does.
+ *
+ * It defaults to "nothing to complete", so a caller that omits it keeps the
+ * pre-existing read byte for byte.
+ */
+export interface CycleClosureReadOptions {
+  readonly sourceFacts?: readonly MesFactEnvelope[];
 }
 
 /**
@@ -1239,12 +2074,19 @@ export function collectCycleClosureCarrierViews(
   head: string,
   cycles: readonly string[],
   authorityRefs: readonly string[],
+  options?: CycleClosureReadOptions,
 ): { readonly ok: true; readonly read: CycleClosureCarrierRead } | { readonly ok: false; readonly reason: string } {
   const cycleKeys = [...new Set(cycles.filter((cycle) => isNonEmptyString(cycle)))].sort();
   const terminalViews: MesFactEnvelope[] = [];
   const publishedPaths: string[] = [];
   const plannedStageDirSet = new Set<string>();
   const terminalDirs = cycleKeys.map((cycle) => `delivery/evidence/${cycle}/project-ready`);
+  // (S58-A-T01 / Rule A) Every identity this read has already adopted: the
+  // caller's own sources plus everything read below. A locator predecessor that
+  // is one of them needs no read — it is already part of the read set.
+  const readFactIds = new Set<string>((options?.sourceFacts ?? []).map((fact) => fact.fact_id));
+  /** Every cycle whose `project-ready` dir this read probed (at most once per cycle). */
+  const probedCycles = new Set<string>(cycleKeys);
   for (const [index, terminalDir] of terminalDirs.entries()) {
     const cycle = cycleKeys[index] as string;
     // (runtime-repair F2) The closure-carrier seam requires TYPED discovery:
@@ -1254,6 +2096,7 @@ export function collectCycleClosureCarrierViews(
     publishedPaths.push(...collected.paths);
     terminalViews.push(...collected.views);
     for (const view of collected.views) {
+      readFactIds.add(view.fact_id);
       if (view.fact_kind !== 'project_ready') continue;
       const planned = view.planned_stage_ids;
       if (!Array.isArray(planned)) continue;
@@ -1268,7 +2111,59 @@ export function collectCycleClosureCarrierViews(
     const collected = collectDirViews(gitRoot, head, dir, authorityRefs, undefined, true);
     if (!collected.ok) return collected;
     publishedPaths.push(...collected.paths);
-    stageViews.push(...collected.views);
+    for (const view of collected.views) {
+      stageViews.push(view);
+      readFactIds.add(view.fact_id);
+    }
+  }
+  // (S58-A-T01 / Rule A / PO-S58-A-01) THE locator walk: a terminal this read has
+  // adopted — a caller-source terminal or a read carrier — names its predecessor
+  // by the read-side locator `mes:fact:project_ready:<cycle>`. That predecessor
+  // is read through THIS collector as a TERMINAL BODY ONLY: it is a carrier of
+  // the succession relation, never a reason to widen the read into any Stage
+  // directory of that historical cycle (contracts §2.3.2 ②). The walk advances
+  // along each newly read terminal's own locator and stops at a predecessor that
+  // is already read (a no-cycle legacy terminal included), at a reference outside
+  // the locator shape (the EXISTING fail-closed owners judge it) or at a cycle
+  // this read already probed. It only COMPLETES the relation input: the successor
+  // relation itself stays with the ONE succession owner over the merged facts.
+  // (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ②) The identities this read
+  // obtained from a NON-backtrack source: the caller's own facts, the keyed
+  // cycles' own terminal dirs and their declared same-cycle Stage dirs. A
+  // terminal ALSO reachable from one of them is never "only backtracked".
+  const namedReadIds = new Set<string>(readFactIds);
+  /** Cycle-bearing terminals this read obtained ONLY through the walk. */
+  const walkedTerminalIds = new Set<string>();
+  const walkSeeds: MesFactEnvelope[] = [
+    ...(options?.sourceFacts ?? []).filter((fact) => fact.fact_kind === 'project_ready'),
+    ...terminalViews,
+  ];
+  for (;;) {
+    const next: string[] = [];
+    for (const terminal of walkSeeds) {
+      const ref = terminal.supersedes_project_ready_ref;
+      if (typeof ref !== 'string' || ref.length === 0) continue;
+      if (readFactIds.has(ref)) continue;
+      const cycle = projectReadyLocatorCycle(ref);
+      if (cycle === undefined) continue;
+      if (probedCycles.has(cycle)) continue;
+      next.push(cycle);
+    }
+    if (next.length === 0) break;
+    for (const cycle of [...new Set(next)].sort()) {
+      probedCycles.add(cycle);
+      const terminalDir = `delivery/evidence/${cycle}/project-ready`;
+      terminalDirs.push(terminalDir);
+      const collected = collectDirViews(gitRoot, head, terminalDir, authorityRefs, undefined, true);
+      if (!collected.ok) return collected;
+      publishedPaths.push(...collected.paths);
+      for (const view of collected.views) {
+        terminalViews.push(view);
+        readFactIds.add(view.fact_id);
+        walkSeeds.push(view);
+        if (view.fact_kind === 'project_ready') walkedTerminalIds.add(view.fact_id);
+      }
+    }
   }
   return {
     ok: true,
@@ -1278,6 +2173,24 @@ export function collectCycleClosureCarrierViews(
       plannedStageDirs,
       publishedPaths,
       views: [...terminalViews, ...stageViews],
+      // (S58-A-T01 repair, SR-S58-F1) The cycle-bearing terminals THIS read
+      // obtained from one of its OWN named sources — a keyed / hinted cycle's
+      // `project-ready` dir or a declared same-cycle Stage dir — never one the
+      // walk contributed (those are the only-backtrack description below).
+      // Reported as read description only: `mergeCarrierReads` subtracts them
+      // from a SIBLING read's only-backtrack set, so a terminal two reads both
+      // reached keeps the STRONGER obligation. Caller-supplied facts are not
+      // listed: they are the same input to every read of the assembly (both
+      // reads stop the walk on them), so they can never be an overlap that
+      // turns another read's walk into a "named" source.
+      namedTerminalIds: [
+        ...new Set(
+          [...terminalViews, ...stageViews]
+            .filter((fact) => fact.fact_kind === 'project_ready' && !walkedTerminalIds.has(fact.fact_id))
+            .map((fact) => fact.fact_id),
+        ),
+      ].sort(),
+      backtrackOnlyTerminalIds: [...walkedTerminalIds].filter((factId) => !namedReadIds.has(factId)).sort(),
     },
   };
 }
@@ -1375,6 +2288,20 @@ export interface CycleClosureContext {
   /** The published closure carriers (terminal ∪ planned-Stage supports). */
   readonly carriers: readonly MesFactEnvelope[];
   /**
+   * (S58-A-T01 / PO-S58-A-01; contracts §2.3.2 ②) The PROVEN source
+   * information of this assembly: the cycle-bearing terminals that came ONLY
+   * from the Rule A locator walk. They are succession relation INPUTS; a
+   * terminal also reachable from the caller's own facts, a keyed cycle or a
+   * same-cycle Stage read is never listed here ("other source wins").
+   *
+   * Every terminal keeps the existing succession / reference validation; this
+   * set only lets the EXISTING projection / support owner ask "was this
+   * terminal read for anything but the succession relation?" without inventing
+   * a second source of truth. A caller that never reads it keeps the strict
+   * behaviour byte for byte.
+   */
+  readonly backtrackOnlyTerminalIds: readonly string[];
+  /**
    * The folded READ-ONLY fact set: every caller-supplied source folded with the
    * bounded closure carriers through the ONE identity/FIELD fold owner
    * (`mergeEvidenceViews`).
@@ -1400,22 +2327,25 @@ export interface CycleClosureContext {
  * `absent` is a POSITIVE finding, not a skipped read, so the carrier set is
  * provably empty and closure is decided on the durable facts alone.
  */
+/** Read-only `git` probe of one root: trimmed stdout, or `null` on any failure. */
+function carrierGitProbe(gitRoot: string, args: readonly string[]): string | null {
+  try {
+    const out = execFileSync('git', args, {
+      cwd: gitRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).toString().trim();
+    return out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveCarrierStorageState(
   gitRoot: string,
 ): { readonly kind: 'present' } | { readonly kind: 'absent' } | { readonly kind: 'unreadable'; readonly reason: string } {
   if (!fs.existsSync(path.join(gitRoot, '.git'))) return { kind: 'absent' };
-  const probe = (args: readonly string[]): string | null => {
-    try {
-      const out = execFileSync('git', args, {
-        cwd: gitRoot,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }).toString().trim();
-      return out.length > 0 ? out : null;
-    } catch {
-      return null;
-    }
-  };
+  const probe = (args: readonly string[]): string | null => carrierGitProbe(gitRoot, args);
   if (probe(['rev-parse', '--verify', 'HEAD']) !== null) return { kind: 'present' };
   if (probe(['symbolic-ref', '-q', 'HEAD']) === null) {
     return {
@@ -1459,7 +2389,11 @@ function resolveCarrierStorageState(
  *     Execute-family plan bindings already name, never a directory scan,
  *     status projection, full-root anchor
  *     discovery or a bare request cycle id. It is what `context.cycleKeys`
- *     reports. ZERO keys read NOTHING (no Git read at all); ONE key and N keys
+ *     reports. ZERO keys read NOTHING (no Git read at all) UNLESS a caller
+ *     source terminal seeds the Rule A locator walk (a `project_ready` naming a
+ *     locator-shaped predecessor this read has not adopted): that completion is
+ *     not a key, adds no `cycleKeys` entry and reads only the named predecessor's
+ *     own `project-ready` terminal dir; ONE key and N keys
  *     follow the SAME rule (no caller-selectable threshold, so the closedness
  *     verdict of the write / publish / observation / JIT boundaries cannot
  *     fork).
@@ -1496,11 +2430,14 @@ export function assembleCycleClosureContext(
   sources: readonly (readonly MesFactEnvelope[])[],
   requestCycle?: string,
   cycleAddressMetadata?: readonly unknown[],
+  explicitAnchorCycles?: readonly string[],
 ): { readonly ok: true; readonly context: CycleClosureContext } | { readonly ok: false; readonly phase: 'read' | 'merge'; readonly reason: string } {
   // (1) BOUNDED key derivation: the FACT-DERIVED keys are exactly the cycles the
   // caller's own cycle-bearing PVR/PA facts and Execute-family plan bindings
   // name. Zero derived keys ⇒ no Git read
-  // for a fact-derived read (the Git basis is never even resolved).
+  // for a fact-derived read (the Git basis is never even resolved) — unless the
+  // caller's own terminal seeds the Rule A locator walk, which reads the
+  // predecessor that reference already names (see `hasWalkSeed` below).
   //
   // (S42-A-T01 repair v2 / PO-S42-A-05, plan l.27-28) The PUBLISH SUBJECT is a
   // different thing and is never a key: `requestCycle` names the ONE cycle a
@@ -1515,7 +2452,11 @@ export function assembleCycleClosureContext(
   // subject is exactly one cycle: its own `project-ready` terminal dir plus the
   // same-cycle Stage dirs that terminal declares — never a second cycle, never a
   // directory scan, never a full-root anchor search.
-  const derivedKeys = planningCycleKeys(sources.flat());
+  // (S58-A-T01 / Rule A) The caller's OWN fact set: its identities are what the
+  // locator walk treats as already read, and its cycle-bearing terminals are walk
+  // seeds. It is NOT a key source — `context.cycleKeys` stays exactly the keys.
+  const sourceFacts = sources.flat();
+  const derivedKeys = planningCycleKeys(sourceFacts);
   const publishSubject = isNonEmptyString(requestCycle) ? requestCycle : null;
   const readCycles =
     publishSubject === null ? derivedKeys : [...new Set([...derivedKeys, publishSubject])].sort();
@@ -1524,7 +2465,41 @@ export function assembleCycleClosureContext(
   // They are a THIRD, separate input — never a key, never a subject — and an
   // address only ever drives its own bounded `project-ready` probe. A cycle the
   // caller's own facts already name is not probed twice.
-  const hintedCycles = cycleAddressHints(cycleAddressMetadata).filter((cycle) => !readCycles.includes(cycle));
+  // (S86-A-T01 / PO-S86-A-11..13) EXPLICIT ANCHOR ADDRESSES: the minimal durable
+  // `cycle_anchor` cycles a caller already holds in its OWN durable snapshot,
+  // handed in verbatim as additional bounded read ADDRESSES. They join the
+  // address-only read below (never `planningCycleKeys`, never a `publishSubject`,
+  // never the relation basis and never durable facts), so a cycle a legal
+  // matching terminal already closed stops looking OPEN once only its anchor
+  // survives a Stage rotation. With NO explicit address the union is empty and
+  // this derivation (and every probe downstream of it) stays byte-identical to
+  // the baseline.
+  const anchoredCycles =
+    explicitAnchorCycles === undefined ? [] : explicitAnchorCycles.filter((cycle) => isNonEmptyString(cycle));
+  const hintedCycles = [...new Set([...cycleAddressHints(cycleAddressMetadata), ...anchoredCycles])]
+    .filter((cycle) => !readCycles.includes(cycle))
+    .sort();
+  // (runtime-repair; contracts §2.6.3 `durable-identity-post-exit-terminal-contract`)
+  // ZERO fact-derived keys and ZERO address hints is NOT "nothing to walk": a
+  // CALLER-SOURCE cycle-bearing terminal is a Rule A walk seed, and the
+  // predecessor it names is already-published Evidence that needs no new key
+  // source (its cycle is a property of the reference, never a discovered key).
+  // The collector below therefore also runs when a source terminal names a
+  // locator-shaped predecessor this read has not adopted yet — with an EMPTY
+  // cycle key set, so the keyed read stays empty and ONLY the walk contributes.
+  // The seed test is the walk's own: `project_ready` + a non-empty
+  // `supersedes_project_ready_ref` + the ONE locator-shape owner
+  // (`projectReadyLocatorCycle`) + not already an identity of this read. A
+  // source terminal whose predecessor is already read (the whole chain
+  // addressed) still reads nothing, so the pre-existing shapes stay byte for
+  // byte.
+  const sourceFactIds = new Set<string>(sourceFacts.map((fact) => fact.fact_id));
+  const hasWalkSeed = sourceFacts.some((fact) => {
+    if (fact.fact_kind !== 'project_ready') return false;
+    const ref = fact.supersedes_project_ready_ref;
+    if (!isNonEmptyString(ref) || sourceFactIds.has(ref)) return false;
+    return projectReadyLocatorCycle(ref) !== undefined;
+  });
   let read: CycleClosureCarrierRead = {
     // The read key set is a property of the caller's own sources plus the ONE
     // publish subject, not of the read outcome: it stays reported even when a
@@ -1535,8 +2510,10 @@ export function assembleCycleClosureContext(
     plannedStageDirs: [],
     publishedPaths: [],
     views: [],
+    namedTerminalIds: [],
+    backtrackOnlyTerminalIds: [],
   };
-  if (readCycles.length > 0 || hintedCycles.length > 0) {
+  if (readCycles.length > 0 || hintedCycles.length > 0 || hasWalkSeed) {
     // (1b) The carrier read is bound to a published Git basis, so the STORAGE
     // state decides FIRST: a root that provably has no published unit at all
     // (no repository storage, or a legal unborn repository) has a carrier set
@@ -1557,11 +2534,14 @@ export function assembleCycleClosureContext(
           reason: `cannot resolve the Git basis of the bounded cycle closure carriers (${error instanceof Error ? error.message : String(error)})`,
         };
       }
-      // The FACT-DERIVED key read (unchanged shape): each keyed cycle's own
-      // terminal dir plus the same-cycle Stage dirs its terminal declares.
       let keyed: CycleClosureCarrierRead | undefined;
-      if (readCycles.length > 0) {
-        const carriers = collectCycleClosureCarrierViews(gitRoot, resolvedHead, readCycles, authorityRefs);
+      // The FACT-DERIVED key read (unchanged shape): each keyed cycle's own
+      // terminal dir plus the same-cycle Stage dirs its terminal declares. A
+      // walk-seed-only read passes an EMPTY key set on purpose: no cycle is a
+      // key here, and the SAME collector completes the succession input from
+      // the caller's own terminal seeds.
+      if (readCycles.length > 0 || hasWalkSeed) {
+        const carriers = collectCycleClosureCarrierViews(gitRoot, resolvedHead, readCycles, authorityRefs, { sourceFacts });
         if (!carriers.ok) return { ok: false, phase: 'read', reason: carriers.reason };
         keyed = carriers.read;
       }
@@ -1571,7 +2551,12 @@ export function assembleCycleClosureContext(
       // own (absent) `project-ready` dir and nothing else.
       let hinted: CycleClosureCarrierRead | undefined;
       if (hintedCycles.length > 0) {
-        const carriers = collectCycleClosureCarrierViews(gitRoot, resolvedHead, hintedCycles, authorityRefs);
+        const carriers = collectCycleClosureCarrierViews(gitRoot, resolvedHead, hintedCycles, authorityRefs, {
+          // The SAME read completion: the identities the keyed read already
+          // adopted stop the locator walk here too, so every cycle is probed at
+          // most once per assembly and no unit path is ever read twice.
+          sourceFacts: keyed === undefined ? sourceFacts : [...sourceFacts, ...keyed.views],
+        });
         if (!carriers.ok) return { ok: false, phase: 'read', reason: carriers.reason };
         hinted = carriers.read;
       }
@@ -1598,12 +2583,476 @@ export function assembleCycleClosureContext(
         plannedStageDirs: read.plannedStageDirs,
         publishedPaths: read.publishedPaths,
         carriers: read.views,
+        backtrackOnlyTerminalIds: [...new Set(read.backtrackOnlyTerminalIds)].sort(),
         facts,
       },
     };
   } catch (error) {
     return { ok: false, phase: 'merge', reason: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/** One (stage, cycle) whose stage-scoped Planning Evidence is read by Rule B. */
+export interface CyclePlanningEvidenceTarget {
+  readonly stage_id: string;
+  readonly delivery_cycle_id: string;
+}
+
+/** One bounded Rule B planning read: the probed dirs, the unit paths and the views. */
+export interface CyclePlanningEvidenceRead {
+  readonly dirs: readonly string[];
+  /** Every published unit path discovered and read (one exact blob per path). */
+  readonly publishedPaths: readonly string[];
+  /** The Planning family views of the named (stage, cycle) dirs (never durable). */
+  readonly views: readonly MesFactEnvelope[];
+}
+
+/**
+ * (S58-A-T01 / PO-S58-A-02; contracts §2.3.2 ③) THE bounded Rule B read: the
+ * `planning` Evidence dir of each (stage, cycle) the STATUS working set already
+ * names, and nothing else.
+ *
+ * This is a READ-SIDE completion, never a key source: the caller has already
+ * decided which (stage, cycle) pairs are named by durable facts or by its own
+ * exact address, so this entry never derives a pair itself — it reads exactly
+ * the dirs it is given (`delivery/stages/<stage>/evidence/<cycle>/planning`),
+ * through the SAME controller-dir collector (strict discovery: a Git read
+ * failure is a typed reason, never a silently empty dir) and the SAME archived-
+ * location handoff the carrier read uses. No Stage directory enumeration, no
+ * `delivery/evidence` scan and no archive layout is ever discovered here.
+ *
+ * The write preamble never calls it: `assembleCycleClosureContext`,
+ * `publishEvidenceUnit`, `collectHandlerContext` and `mes/materialize.ts` keep
+ * their pre-existing read sets (contracts ③ write/read separation).
+ */
+export function readCyclePlanningEvidenceViews(
+  gitRoot: string,
+  head: string | (() => string),
+  targets: readonly CyclePlanningEvidenceTarget[],
+  authorityRefs: readonly string[],
+): { readonly ok: true; readonly read: CyclePlanningEvidenceRead } | { readonly ok: false; readonly reason: string } {
+  const pairs: { readonly stage_id: string; readonly delivery_cycle_id: string }[] = [];
+  const seen = new Set<string>();
+  for (const target of targets) {
+    const stage = target.stage_id;
+    const cycle = target.delivery_cycle_id;
+    if (!isNonEmptyString(stage) || !/^S\d+$/.test(stage)) {
+      return {
+        ok: false,
+        reason: `Rule B planning target names a non-canonical Stage id ${JSON.stringify(stage)} — an unaddressable target is a typed reason, never a skipped read`,
+      };
+    }
+    if (!isNonEmptyString(cycle)) {
+      return {
+        ok: false,
+        reason: `Rule B planning target ${JSON.stringify(stage)} names an empty delivery cycle — an unaddressable target is a typed reason, never a skipped read`,
+      };
+    }
+    const key = `${stage}\u0000${cycle}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pairs.push({ stage_id: stage, delivery_cycle_id: cycle });
+  }
+  if (pairs.length === 0) return { ok: true, read: { dirs: [], publishedPaths: [], views: [] } };
+  // The Planning units of a named (stage, cycle) live under the SAME published
+  // Git basis as every other carrier, so the STORAGE state decides first: a root
+  // that provably has no published unit at all (no repository storage / a legal
+  // unborn repository) has an empty Planning view set BY CONSTRUCTION, while
+  // damaged storage stays a typed failure.
+  const storage = resolveCarrierStorageState(gitRoot);
+  if (storage.kind === 'unreadable') return { ok: false, reason: storage.reason };
+  if (storage.kind === 'absent') return { ok: true, read: { dirs: [], publishedPaths: [], views: [] } };
+  let resolvedHead: string;
+  try {
+    resolvedHead = typeof head === 'string' ? head : head();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot resolve the Git basis of the bounded Rule B planning evidence (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  const dirs: string[] = [];
+  const publishedPaths: string[] = [];
+  const views: MesFactEnvelope[] = [];
+  for (const pair of pairs) {
+    const dir = `delivery/stages/${pair.stage_id}/evidence/${pair.delivery_cycle_id}/planning`;
+    dirs.push(dir);
+    const collected = collectDirViews(gitRoot, resolvedHead, dir, authorityRefs, undefined, true);
+    if (!collected.ok) return { ok: false, reason: collected.reason };
+    publishedPaths.push(...collected.paths);
+    views.push(...collected.views);
+  }
+  return { ok: true, read: { dirs, publishedPaths, views } };
+}
+
+/** One (stage, cycle) whose stage-scoped Review Evidence is read for its accepted-stage support. */
+export interface CycleAcceptedStageSupportTarget {
+  readonly stage_id: string;
+  readonly delivery_cycle_id: string;
+}
+
+/** One bounded accepted-stage-support read: the probed dirs, the unit paths and the support views. */
+export interface CycleAcceptedStageSupportRead {
+  readonly dirs: readonly string[];
+  /** Every published unit path discovered and read (one exact blob per path). */
+  readonly publishedPaths: readonly string[];
+  /**
+   * The Review family's accepted-stage support views of the named (stage, cycle)
+   * dirs (never durable). Only the family's declared `stage` fact (its PASS
+   * output, `.agents/contracts/brain/automation/stage-review.md`) is handed on — the
+   * relation shape, the acceptance semantics and the admission decision stay
+   * with their existing single owners.
+   */
+  readonly views: readonly MesFactEnvelope[];
+}
+
+/**
+ * THE bounded accepted-stage-support read: the `review` Evidence dir of each
+ * (stage, cycle) the STATUS working set already names, and nothing else.
+ *
+ * `.agents/contracts/brain/automation/stage-review.md` (PASS) makes the published Review
+ * PASS Evidence unit the carrier of accepted-stage support: "支持视图经单一
+ * owner 重建", MES 不写 Stage fact. The read-side projection therefore cannot
+ * learn about an accepted Stage from the durable store at all — the support is
+ * reconstructed HERE, through the SAME single relation owner (`collectDirViews`
+ * → the family adapter's `rebuild`, which emits the EXISTING closed
+ * accepted-stage-support envelope and closes it with the EXISTING review
+ * oracle), exactly like the neighbouring bounded planning read.
+ *
+ * This is a READ-SIDE completion, never a key source and never a second
+ * identity: the caller has already decided which (stage, cycle) pairs are named
+ * by durable facts or by its own exact address (the closed key-source rule), so
+ * this entry never derives a pair itself — it reads exactly the dirs it is given
+ * (`delivery/stages/<stage>/evidence/<cycle>/review`), through the SAME
+ * controller-dir collector (strict discovery: a Git read failure is a typed
+ * reason, never a silently empty dir) and the SAME archived-location handoff the
+ * carrier read uses. No Stage directory enumeration, no `delivery/evidence`
+ * scan and no archive layout is ever discovered here.
+ *
+ * The write preamble never calls it: `assembleCycleClosureContext`,
+ * `publishEvidenceUnit`, `collectHandlerContext` and `mes/materialize.ts` keep
+ * their pre-existing read sets (write/read separation).
+ */
+export function readCycleAcceptedStageSupportViews(
+  gitRoot: string,
+  head: string | (() => string),
+  targets: readonly CycleAcceptedStageSupportTarget[],
+  authorityRefs: readonly string[],
+): { readonly ok: true; readonly read: CycleAcceptedStageSupportRead } | { readonly ok: false; readonly reason: string } {
+  const pairs: { readonly stage_id: string; readonly delivery_cycle_id: string }[] = [];
+  const seen = new Set<string>();
+  for (const target of targets) {
+    const stage = target.stage_id;
+    const cycle = target.delivery_cycle_id;
+    if (!isNonEmptyString(stage) || !/^S\d+$/.test(stage)) {
+      return {
+        ok: false,
+        reason: `accepted-stage-support target names a non-canonical Stage id ${JSON.stringify(stage)} — an unaddressable target is a typed reason, never a skipped read`,
+      };
+    }
+    if (!isNonEmptyString(cycle)) {
+      return {
+        ok: false,
+        reason: `accepted-stage-support target ${JSON.stringify(stage)} names an empty delivery cycle — an unaddressable target is a typed reason, never a skipped read`,
+      };
+    }
+    const key = `${stage}\u0000${cycle}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pairs.push({ stage_id: stage, delivery_cycle_id: cycle });
+  }
+  if (pairs.length === 0) return { ok: true, read: { dirs: [], publishedPaths: [], views: [] } };
+  // The Review units of a named (stage, cycle) live under the SAME published Git
+  // basis as every other carrier, so the STORAGE state decides first (identical
+  // to the bounded planning read): a root that provably has no published unit at
+  // all has an empty support view set BY CONSTRUCTION, while damaged storage
+  // stays a typed failure.
+  const storage = resolveCarrierStorageState(gitRoot);
+  if (storage.kind === 'unreadable') return { ok: false, reason: storage.reason };
+  if (storage.kind === 'absent') return { ok: true, read: { dirs: [], publishedPaths: [], views: [] } };
+  let resolvedHead: string;
+  try {
+    resolvedHead = typeof head === 'string' ? head : head();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot resolve the Git basis of the bounded accepted-stage-support evidence (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  const dirs: string[] = [];
+  const publishedPaths: string[] = [];
+  const views: MesFactEnvelope[] = [];
+  for (const pair of pairs) {
+    const dir = `delivery/stages/${pair.stage_id}/evidence/${pair.delivery_cycle_id}/review`;
+    dirs.push(dir);
+    const collected = collectDirViews(gitRoot, resolvedHead, dir, authorityRefs, undefined, true);
+    if (!collected.ok) return { ok: false, reason: collected.reason };
+    publishedPaths.push(...collected.paths);
+    // Only the family's declared accepted-stage support (`stage`) enters the
+    // status input: a non-PASS unit rebuilds a Finding/result relation view, and
+    // silently feeding unrelated Review relations into the status read would
+    // change observations the request never asked for. The support itself is
+    // still judged by the projection's ONE existing predicate.
+    views.push(...collected.views.filter((view) => view.fact_kind === 'stage'));
+  }
+  return { ok: true, read: { dirs, publishedPaths, views } };
+}
+
+/**
+ * (S100-A-T02 / PO-S100-A-04; `tech-spec/contracts.md#/entities/cycle-scoped-archive-discovery-contract`)
+ * ONE archived-exit (stage, cycle): the controlled archive provenance proves that
+ * this cycle's Stage Evidence really sits at an archive position.
+ */
+export interface CycleArchivedStagePair {
+  readonly stage_id: string;
+  readonly delivery_cycle_id: string;
+}
+
+/**
+ * THE cycle-scoped controlled-archive DISCOVERY read (§2.6.6): which (stage,
+ * cycle) pairs does the archive PROVENANCE prove for exactly these subject
+ * cycles — and nothing else?
+ *
+ * A Stage that legally exited (`wol stage-rotation` / working-set exit) has its
+ * stage-scoped durable facts cleared, so neither the working set nor the
+ * cycle-closure carrier names it any more; its acceptance survives only as the
+ * controlled archive of its Git Review PASS unit. This read is therefore the
+ * ONLY legal way to learn that address, and it learns it in the order the
+ * contract fixes:
+ *
+ *   1. READ the controlled archive provenance log at the caller's basis
+ *      (`git log --diff-filter=A --name-only <head> -- delivery/archive/`) — one
+ *      bounded read over the controlled layout, never a work-tree directory
+ *      scan;
+ *   2. PROVE from the archive EVENT PATHS (`delivery/archive/<key>/<stage>/
+ *      evidence/<cycle>/…` or `delivery/archive/<stage>/evidence/<cycle>/…`) that
+ *      the Stage's Evidence for the subject cycle really was archived: the Stage
+ *      is located by the controlled path structure (the segment before
+ *      `evidence/`), the cycle by the `evidence/<cycle>` segment, and the whole
+ *      path must map back through the ONE archive-position owner
+ *      (`mapArchivedStagePath`, retained-prefix-wins collision included) — a
+ *      shallow key, a directory SHAPE or a Stage-id-shaped key is never an
+ *      identity (PO-S39-A-07);
+ *   3. hand each proven pair to the EXISTING Stage-bounded reader
+ *      (`readCycleAcceptedStageSupportViews`), which resolves the archived
+ *      position itself and rebuilds the support view through the single family
+ *      adapter; the acceptance verdict stays with `isDurableAcceptedStageSupport`.
+ *
+ * Fail-closed: an unreadable / unparseable provenance log is a typed reason,
+ * NEVER an empty set. A damaged archive LAYOUT is reported by the Stage-bounded
+ * reader that actually verifies the pure rename (blob / mode / uniqueness), not
+ * guessed here. No unbounded scan, no second resolver, no second acceptance
+ * predicate, no MES Stage fact, no write.
+ */
+export function readCycleArchivedStageProvenance(
+  gitRoot: string,
+  head: string | (() => string),
+  subjectCycles: readonly string[],
+): { readonly ok: true; readonly pairs: readonly CycleArchivedStagePair[] } | { readonly ok: false; readonly reason: string } {
+  const wanted = new Set<string>();
+  for (const cycle of subjectCycles) if (isNonEmptyString(cycle)) wanted.add(cycle);
+  // No subject cycle ⇒ nothing is proven and nothing is read (bounded by the
+  // caller's own relation, never by a directory listing).
+  if (wanted.size === 0) return { ok: true, pairs: [] };
+  // The SAME storage discipline the accepted-stage-support read applies: a root
+  // that provably has no published Evidence at all has no archive either (empty
+  // BY CONSTRUCTION), while damaged storage stays a typed failure.
+  const storage = resolveCarrierStorageState(gitRoot);
+  if (storage.kind === 'absent') return { ok: true, pairs: [] };
+  if (storage.kind === 'unreadable') return { ok: false, reason: storage.reason };
+  let resolvedHead: string;
+  try {
+    resolvedHead = typeof head === 'string' ? head : head();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot resolve the Git basis of the cycle-scoped archive provenance read (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  let rawLog: string;
+  try {
+    rawLog = execFileSync(
+      'git',
+      [
+        // Same load-bearing rationale as the archive resolver: a JSON-quoted
+        // non-ASCII path is not an attributable archive event.
+        '-c',
+        'core.quotePath=false',
+        'log',
+        '--diff-filter=A',
+        '--format=@@%H',
+        '--name-only',
+        resolvedHead,
+        '--',
+        ARCHIVE_LAYOUT_PREFIX,
+      ],
+      { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).toString();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `the controlled archive provenance at ${resolvedHead} is not readable (git log failed: ${
+        error instanceof Error ? error.message : String(error)
+      }) — fail-closed, never treated as absent`,
+    };
+  }
+  const pairs = new Map<string, CycleArchivedStagePair>();
+  for (const line of rawLog.split('\n')) {
+    if (line.length === 0 || line.startsWith('@@')) continue;
+    if (!line.startsWith(ARCHIVE_LAYOUT_PREFIX)) {
+      return {
+        ok: false,
+        reason: `the controlled archive provenance at ${resolvedHead} is not parseable (unattributed entry ${JSON.stringify(line)}) — fail-closed, never treated as absent`,
+      };
+    }
+    const archiveRelative = line.slice(ARCHIVE_LAYOUT_PREFIX.length);
+    const segments = archiveRelative.split('/');
+    const evidenceAt = segments.indexOf('evidence');
+    // The controlled archive also carries Map artifacts and stage-level carriers;
+    // only a path with a Stage segment AND a cycle segment after `evidence/` can
+    // name a Stage Evidence unit.
+    if (evidenceAt < 1 || evidenceAt + 1 >= segments.length) continue;
+    const stage = segments[evidenceAt - 1];
+    const cycle = segments[evidenceAt + 1];
+    if (!/^S\d+$/.test(stage) || !wanted.has(cycle)) continue;
+    const mapped = mapArchivedStagePath(archiveRelative, stage);
+    if (mapped === undefined) continue;
+    const unitPrefix = `evidence/${cycle}`;
+    if (mapped.stageRelative !== unitPrefix && !mapped.stageRelative.startsWith(`${unitPrefix}/`)) continue;
+    pairs.set(`${stage}\u0000${cycle}`, { stage_id: stage, delivery_cycle_id: cycle });
+  }
+  return {
+    ok: true,
+    pairs: [...pairs.values()].sort((left, right) =>
+      left.stage_id === right.stage_id
+        ? left.delivery_cycle_id < right.delivery_cycle_id
+          ? -1
+          : 1
+        : left.stage_id < right.stage_id
+          ? -1
+          : 1,
+    ),
+  };
+}
+
+/**
+ * The read-side authority ref every bounded Evidence read carries (§9). ONE
+ * declaration: the CLI reads and the Host turn_end read (S100-A-T02) both pass
+ * exactly this value into the same owner.
+ */
+export const EVIDENCE_READ_AUTHORITY_REFS: readonly string[] = ['tech-spec/contracts.md#9'];
+
+/** One (stage, cycle) whose stage-scoped Review Evidence is read for its Findings. */
+export interface CycleReviewFindingTarget {
+  readonly stage_id: string;
+  readonly delivery_cycle_id: string;
+}
+
+/** One bounded Review-Finding read: the probed dirs, the unit paths and the finding views. */
+export interface CycleReviewFindingRead {
+  readonly dirs: readonly string[];
+  /** Every published unit path discovered and read (one exact blob per path). */
+  readonly publishedPaths: readonly string[];
+  /**
+   * The Review family's `finding` views of the named (stage, cycle) dirs (never
+   * durable). Only the family's declared `finding` fact (its non-PASS output,
+   * `.agents/contracts/brain/automation/stage-review.md`) is handed on — the sparse view
+   * carries identity / scope / accepted Plan relation / ordered
+   * `finding_evidence_refs` and NO operational payload, which is never
+   * fabricated here. Acceptance / currentness stay with their existing owners.
+   */
+  readonly views: readonly MesFactEnvelope[];
+}
+
+/**
+ * (S63-A-T01 / PO-S63-A-04; `tech-spec/contracts.md` §2.3 「产品要求增量（PRD
+ * Context U10）」方案 A) THE bounded Review-Finding read: the `review` Evidence
+ * dir of each (stage, cycle) the STATUS working set already names, and nothing
+ * else.
+ *
+ * The published non-PASS Review unit is the Review-owned carrier of that
+ * Review's Finding identity ("唯一权威仍是 Evidence", the MES side keeps the
+ * operational carrier). The read-side L2 projection therefore cannot see an
+ * Evidence-only Finding at all — it is reconstructed HERE, through the SAME
+ * single relation owner (`collectDirViews` → the family adapter's `rebuild`,
+ * which emits the EXISTING Review finding envelope), exactly like the
+ * neighbouring bounded accepted-stage-support read.
+ *
+ * This is a READ-SIDE completion, never a key source and never a second
+ * identity: the caller has already decided which (stage, cycle) pairs are named
+ * by durable facts or by its own exact address (the closed key-source rule), so
+ * this entry never derives a pair itself — it reads exactly the dirs it is
+ * given (`delivery/stages/<stage>/evidence/<cycle>/review`), through the SAME
+ * controller-dir collector (strict discovery: a Git read failure is a typed
+ * reason, never a silently empty dir). No Stage directory enumeration, no
+ * `delivery/evidence` scan and no archive layout is ever discovered here.
+ *
+ * The write preamble never calls it: `assembleCycleClosureContext`,
+ * `publishEvidenceUnit`, `collectHandlerContext` and `mes/materialize.ts` keep
+ * their pre-existing read sets (write/read separation).
+ */
+export function readCycleReviewFindingViews(
+  gitRoot: string,
+  head: string | (() => string),
+  targets: readonly CycleReviewFindingTarget[],
+  authorityRefs: readonly string[],
+): { readonly ok: true; readonly read: CycleReviewFindingRead } | { readonly ok: false; readonly reason: string } {
+  const pairs: { readonly stage_id: string; readonly delivery_cycle_id: string }[] = [];
+  const seen = new Set<string>();
+  for (const target of targets) {
+    const stage = target.stage_id;
+    const cycle = target.delivery_cycle_id;
+    if (!isNonEmptyString(stage) || !/^S\d+$/.test(stage)) {
+      return {
+        ok: false,
+        reason: `review-finding target names a non-canonical Stage id ${JSON.stringify(stage)} — an unaddressable target is a typed reason, never a skipped read`,
+      };
+    }
+    if (!isNonEmptyString(cycle)) {
+      return {
+        ok: false,
+        reason: `review-finding target ${JSON.stringify(stage)} names an empty delivery cycle — an unaddressable target is a typed reason, never a skipped read`,
+      };
+    }
+    const key = `${stage}\u0000${cycle}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pairs.push({ stage_id: stage, delivery_cycle_id: cycle });
+  }
+  if (pairs.length === 0) return { ok: true, read: { dirs: [], publishedPaths: [], views: [] } };
+  // The Review units of a named (stage, cycle) live under the SAME published Git
+  // basis as every other carrier, so the STORAGE state decides first (identical
+  // to the bounded planning / support reads): a root that provably has no
+  // published unit at all has an empty Finding view set BY CONSTRUCTION, while
+  // damaged storage stays a typed failure.
+  const storage = resolveCarrierStorageState(gitRoot);
+  if (storage.kind === 'unreadable') return { ok: false, reason: storage.reason };
+  if (storage.kind === 'absent') return { ok: true, read: { dirs: [], publishedPaths: [], views: [] } };
+  let resolvedHead: string;
+  try {
+    resolvedHead = typeof head === 'string' ? head : head();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `cannot resolve the Git basis of the bounded review-finding evidence (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  const dirs: string[] = [];
+  const publishedPaths: string[] = [];
+  const views: MesFactEnvelope[] = [];
+  for (const pair of pairs) {
+    const dir = `delivery/stages/${pair.stage_id}/evidence/${pair.delivery_cycle_id}/review`;
+    dirs.push(dir);
+    const collected = collectDirViews(gitRoot, resolvedHead, dir, authorityRefs, undefined, true);
+    if (!collected.ok) return { ok: false, reason: collected.reason };
+    publishedPaths.push(...collected.paths);
+    // Only the family's declared Finding output enters the L2 Finding read: the
+    // PASS unit's accepted-stage support and every other Review relation keep
+    // their own existing read faces, so a PASS support view is never replaced or
+    // widened by this read.
+    views.push(...collected.views.filter((view) => view.fact_kind === 'finding'));
+  }
+  return { ok: true, read: { dirs, publishedPaths, views } };
 }
 
 /**
@@ -1777,11 +3226,33 @@ function collectHandlerContext(
   // gate, no second rule, no cache), and the unit's facts / relations /
   // occupancy / support cohort are derived from the handler's own output,
   // never from these carriers.
+  // (S87 runtime repair / SR-S86-01 FINDING 2 completion) The REVIEW family's
+  // handler DOES resolve the current open delivery cycle
+  // (`mes/semantic-event-review.ts` → `resolveCurrentOpenCycle`), so a durable
+  // `cycle_anchor` in THIS context is a cycle identity input exactly like a
+  // cycle-bearing PVR/PA. The same bounded read-address input the Planning write
+  // guard already passes (`:4301`, PO-S86-A-11..13) is therefore handed in here
+  // too: the minimal durable `cycle_anchor` cycles of the snapshot this pass
+  // ALREADY read. Without it an anchor naming the PREVIOUS generation's cycle is
+  // a cycle key whose matching terminal is reachable by NO read address, so a
+  // legally CLOSED cycle looks OPEN next to the new one and every next-cycle
+  // Review PASS is refused with "multiple open cycles". Pure data (no new read,
+  // no discovery, no new import); closedness still belongs to the single owner
+  // `isCycleClosed` and the carriers stay in-memory only. The terminal / status
+  // read faces stay outside this obligation (contracts §2.6.2) and every other
+  // family passes nothing, keeping its read set byte for byte.
   const closure = assembleCycleClosureContext(
     gitRoot,
     head,
     event.binding.authority_refs,
     [durable, views],
+    undefined,
+    undefined,
+    request.family === 'review'
+      ? durable
+          .filter((fact) => fact.fact_kind === 'cycle_anchor' && isNonEmptyString(fact.delivery_cycle_id))
+          .map((fact) => fact.delivery_cycle_id as string)
+      : undefined,
   );
   if (!closure.ok) {
     return {
@@ -1814,7 +3285,7 @@ function deriveNonPlanningUnit(
   event: EvidencePublishRequest['event'],
   current: readonly MesFactEnvelope[],
   replayCycle?: string,
-): { readonly ok: true; readonly unitId: string; readonly content: string; readonly contentSha256: string } | { readonly ok: false; readonly noWrite: string } {
+): { readonly ok: true; readonly unit: EvidenceUnit; readonly unitId: string; readonly content: string; readonly contentSha256: string } | { readonly ok: false; readonly noWrite: string } {
   const handler = MES_SEMANTIC_EVENT_CATALOG.handlers.get(event.event_kind);
   if (handler === undefined) {
     return { ok: false, noWrite: `no catalog handler for publish event kind ${JSON.stringify(event.event_kind)}` };
@@ -2187,7 +3658,7 @@ function deriveNonPlanningUnit(
       noWrite: `publish produced a ${request.family} unit the single owner rejects (${error instanceof Error ? error.message : String(error)}) — typed no-write before persistence, never an owner-unreadable durable unit`,
     };
   }
-  return { ok: true, unitId, content, contentSha256: sha256OfBuffer(Buffer.from(content, 'utf8')) };
+  return { ok: true, unit, unitId, content, contentSha256: sha256OfBuffer(Buffer.from(content, 'utf8')) };
 }
 
 /**
@@ -2195,6 +3666,18 @@ function deriveNonPlanningUnit(
  * mutator entry (`commitEvidencePurpose`) and the post-commit re-read. Reused
  * unchanged by every family — no second commit implementation.
  */
+/**
+ * One extra controlled artifact written in the SAME commit as the unit (S73-A-T01:
+ * the Review PASS report). Its `path` must already be a canonical root-relative
+ * path derived by the caller's own owner (`evidence/review-report.ts`), never an
+ * argument of a caller.
+ */
+interface PublishExtraArtifact {
+  readonly path: string;
+  readonly content: string;
+  readonly contentSha256: string;
+}
+
 function writeCommitVerifyUnit(
   gitRoot: string,
   dirPrefix: string,
@@ -2203,11 +3686,41 @@ function writeCommitVerifyUnit(
   contentSha256: string,
   preCommitHead: string,
   family: EvidenceFamilyKey,
+  extras: readonly PublishExtraArtifact[] = [],
 ): EvidencePublishResult {
+  // (S73-A-T01 / PO-S73-A-06, E2E-05) Three states of the SAME artifact path at
+  // the pre-commit tree — each one is decided, none is defaulted:
+  //
+  //   - ABSENT                  → written in this commit (the normal publish);
+  //   - PRESENT, IDENTICAL bytes → already carried; skipped from the staged set
+  //     (staging it would be an empty diff and the staged-set barrier would
+  //     refuse a legitimate publish). Never rewritten;
+  //   - PRESENT, DIFFERENT bytes → TYPED CONFLICT, zero write.
+  //
+  // The third state is the veto of E2E-05's "静默选取一条结果": a second Review
+  // PASS unit of the same (stage, cycle) — a legitimately different unit
+  // identity — must never overwrite the carrier the FIRST unit's commit already
+  // publishes. Without this branch the artifact would be silently rewritten on
+  // HEAD while unit #1's commit still claims the earlier bytes, i.e. published
+  // evidence would be replaced instead of conflicted.
+  const deployedArtifacts = new Map<string, Buffer | undefined>();
+  for (const extra of extras) {
+    const deployed = tryReadGitBlob(gitRoot, preCommitHead, extra.path);
+    deployedArtifacts.set(extra.path, deployed);
+    if (deployed !== undefined && sha256OfBuffer(deployed) !== extra.contentSha256) {
+      fail(
+        'CONFLICT_IDENTITY',
+        `the Review report artifact ${JSON.stringify(extra.path)} is already published at ${JSON.stringify(preCommitHead)} with DIFFERENT bytes — published evidence is never overwritten and neither of the two results is silently chosen (typed conflict, zero write)`,
+      );
+    }
+  }
+  const artifactsToWrite = extras.filter((extra) => deployedArtifacts.get(extra.path) === undefined);
+  const exactPaths = [unitPath, ...artifactsToWrite.map((extra) => extra.path)];
   // Controlled purpose: PRE-WRITE scope + dirty gate (reuse the existing
   // engine) — a pre-write failure leaves HEAD/index/worktree unchanged.
-  assertEvidencePurposeScope(gitRoot, 'evidence-publish', [unitPath]);
-  assertEvidencePurposeClean(gitRoot, 'evidence-publish', [unitPath]);
+  assertEvidencePurposeScope(gitRoot, 'evidence-publish', exactPaths);
+  assertEvidencePurposeClean(gitRoot, 'evidence-publish', exactPaths);
+
 
 
   // (S29-A-T02 / PO-S29-A-03..06) Cross-source existing-occupancy admission:
@@ -2249,20 +3762,28 @@ function writeCommitVerifyUnit(
       `cross-source occupancy: durable fact ${JSON.stringify(occupancy.factId)} already exists on the other side (the MES durable snapshot carries the same fact identity) — typed no-write`,
     );
   }
-  const absolute = path.join(gitRoot, ...unitPath.split('/'));
-  // claim-3 (public failure state): an FS partial write (e.g. ENOSPC after a
-  // few bytes) leaves the ACTUAL worktree material behind. It must be closed
-  // as the publish transaction's OWN typed failure carrying the actual
-  // head/index/worktree/published report — never a bare RUNTIME rethrow.
-  try {
-    fs.mkdirSync(path.dirname(absolute), { recursive: true });
-    fs.writeFileSync(absolute, content, 'utf8');
-  } catch (error) {
-    fail(
-      'FS_WRITE_FAILED',
-      `evidence unit worktree write failed (${error instanceof Error ? error.message : String(error)}) — partial unit material may exist uncommitted; actual HEAD/index/worktree/published state report`,
-      captureFailureReport(gitRoot, dirPrefix),
-    );
+  // The unit and every extra artifact (the Review PASS report) are written in
+  // one worktree write pass, then committed by the ONE controlled-purpose
+  // entry below: same commit, no second transaction.
+  for (const [relativePath, artifactContent, label] of [
+    [unitPath, content, 'evidence unit'] as const,
+    ...artifactsToWrite.map((extra) => [extra.path, extra.content, 'review report artifact'] as const),
+  ]) {
+    const absolutePath = path.join(gitRoot, ...relativePath.split('/'));
+    // claim-3 (public failure state): an FS partial write (e.g. ENOSPC after a
+    // few bytes) leaves the ACTUAL worktree material behind. It must be closed
+    // as the publish transaction's OWN typed failure carrying the actual
+    // head/index/worktree/published report — never a bare RUNTIME rethrow.
+    try {
+      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+      fs.writeFileSync(absolutePath, artifactContent, 'utf8');
+    } catch (error) {
+      fail(
+        'FS_WRITE_FAILED',
+        `${label} worktree write failed for ${JSON.stringify(relativePath)} (${error instanceof Error ? error.message : String(error)}) — partial publish material may exist uncommitted; actual HEAD/index/worktree/published state report`,
+        captureFailureReport(gitRoot, dirPrefix),
+      );
+    }
   }
 
   // SINGLE Git mutator: the controlled-purpose commit/post-commit entry
@@ -2275,7 +3796,7 @@ function writeCommitVerifyUnit(
   try {
     const committedRecord = commitEvidencePurpose(gitRoot, {
       purpose: 'evidence-publish',
-      exact_paths: [unitPath],
+      exact_paths: exactPaths,
       expected_head: preCommitHead,
       commit_message: `evidence-publish: ${family} unit ${unitPath}`,
     });
@@ -2302,6 +3823,35 @@ function writeCommitVerifyUnit(
   }
   if (sha256OfBuffer(committedBlob) !== contentSha256) {
     fail('POST_COMMIT_INVALID', `committed unit digest drifted from the serialized content (PO-S11-A-11 post-commit re-read)`, captureFailureReport(gitRoot, dirPrefix));
+  }
+
+  // Every extra artifact must be in the SAME commit with the SAME bytes: a
+  // post-commit re-read of each exact path, never a trust in the working tree.
+  for (const extra of artifactsToWrite) {
+    let extraBlob: Buffer;
+    try {
+      extraBlob = readPlanBlob(gitRoot, commitSha, extra.path);
+    } catch (error) {
+      fail(
+        'POST_COMMIT_INVALID',
+        `post-commit readback of ${JSON.stringify(extra.path)} failed after the real commit landed (${error instanceof Error ? error.message : String(error)}) — the artifact belongs to the unit's own commit`,
+        captureFailureReport(gitRoot, dirPrefix),
+      );
+    }
+    if (sha256OfBuffer(extraBlob) !== extra.contentSha256) {
+      fail(
+        'POST_COMMIT_INVALID',
+        `committed artifact ${JSON.stringify(extra.path)} digest drifted from the serialized content (same-commit carrier re-read)`,
+        captureFailureReport(gitRoot, dirPrefix),
+      );
+    }
+    if (!committed.includes(extra.path)) {
+      fail(
+        'POST_COMMIT_INVALID',
+        `the controlled commit does not report ${JSON.stringify(extra.path)} among its changed files (${committed.join(', ')}) — the artifact must land in the unit's own commit`,
+        captureFailureReport(gitRoot, dirPrefix),
+      );
+    }
   }
 
   return {
@@ -2349,7 +3899,7 @@ function exactReplayNonPlanningUnit(
   request: EvidencePublishRequest,
   event: EvidencePublishRequest['event'],
   current: readonly MesFactEnvelope[],
-): { readonly ok: true; readonly unitId: string; readonly content: string; readonly contentSha256: string } | { readonly ok: false } {
+): { readonly ok: true; readonly unit: EvidenceUnit; readonly unitId: string; readonly content: string; readonly contentSha256: string } | { readonly ok: false } {
   const subjectCycle = request.subject.delivery_cycle_id;
   if (!isCycleClosed(current, subjectCycle)) return { ok: false };
   const scoped = current.filter((fact) => {
@@ -2373,10 +3923,413 @@ function exactReplayNonPlanningUnit(
   return attempt;
 }
 
+/**
+ * Resolve the Review PASS report artifact of one publish (S73-A-T01 /
+ * PO-S73-A-02..03).
+ *
+ * The artifact is the B2 / B3 carrier of `.agents/contracts/brain/automation/runtime.md#/entities/review-result-contract`:
+ * `delivery/stages/<stage>/evidence/<cycle>/review-report.json`, written in the
+ * SAME controlled commit as the Review Evidence unit, transcribed VERBATIM from
+ * the Reviewer envelope's two arrays, never an Evidence `basis` entry and never
+ * a MES fact.
+ *
+ * Fail-closed rules owned here (all BEFORE any Git mutation):
+ *   - the carrier belongs to a review PASS: a non-PASS review unit hands its
+ *     evidence off through `finding_evidence_refs`, so a report there is a
+ *     closed-request refusal (never a second Finding carrier);
+ *   - every `obligation_ref` / carried `target_ref` must resolve in the exact
+ *     tree the commit is built on, and every `enforcement_point` must name a
+ *     file that exists AND a symbol it really contains — an obligation with no
+ *     real enforcement point is the blocking defect of STATIC-29's supplement,
+ *     not a wording issue;
+ *   - the artifact bytes are canonical (`serializeReviewReport`) so a replay is
+ *     byte-identical and a divergence is a typed conflict, never an overwrite.
+ */
+/**
+ * Is this publish the Review PASS that owns the report artifact?
+ *
+ * The VERDICT is the Reviewer's own decision field on the `execute.stage_review`
+ * payload (the closed five caller fields), so it is the primary signal; the
+ * derived unit's accepted-stage support (`stage` fact) is the independent
+ * second one. Either naming PASS makes the carrier mandatory — a PASS is never
+ * accepted without it, whichever way the unit is shaped.
+ */
+function isPublishReviewPass(
+  request: EvidencePublishRequest,
+  derived: {
+    readonly ok: true;
+    readonly unit: EvidenceUnit;
+    readonly content: string;
+    readonly contentSha256: string;
+  },
+): boolean {
+  const payload = request.event.payload as Record<string, unknown>;
+  if (request.family === 'review' && payload.verdict === 'PASS') return true;
+  return derived.unit.facts.some((fact) => fact.fact_kind === 'stage');
+}
+
+function resolveReviewReportArtifact(
+  gitRoot: string,
+  preCommitHead: string,
+  request: EvidencePublishRequest,
+  derived: { readonly ok: true; readonly unit: EvidenceUnit; readonly content: string; readonly contentSha256: string },
+): PublishExtraArtifact | undefined {
+  const declared = (request as { review_report?: unknown }).review_report;
+  if (request.family === 'review' && isPublishReviewPass(request, derived)) {
+    // (S73-A-T01 / PO-S73-A-01..03, B2 / B3) A Review PASS IS its report: the
+    // obligation→enforcement-point table and the non-blocking observations are
+    // the acceptance evidence, so a PASS publish that omits the artifact is a
+    // typed refusal — this is the ONE point where "机制建好、没人调用" is closed
+    // on the product path, not in a helper's own test.
+    if (declared === undefined) {
+      fail(
+        'REQUEST_INVALID',
+        'a Review PASS publish must carry its report artifact (review_report) in the SAME controlled commit as the Review Evidence unit — a PASS without the B2 / B3 carrier is not accepted',
+      );
+    }
+    // The artifact is a VERBATIM transcription of the Reviewer envelope's two
+    // arrays. The Reviewer envelope itself is NOT a publish-request field (the
+    // `execute.stage_review` payload owns the closed five caller fields, and the
+    // report never rides an event payload), so the item-by-item equality is
+    // owed by Brain's acceptance read of the same commit
+    // (`assertReviewReportAcceptable(root, commit, subject, envelope)`); here the
+    // publish transaction owes presence, closed shape and reference closure.
+    void declared;
+  }
+  if (declared === undefined) return undefined;
+  if (request.family !== 'review') {
+    fail(
+      'REQUEST_INVALID',
+      `a review_report belongs to a review publish only (received family ${JSON.stringify(request.family)}) — closed`,
+    );
+  }
+  const isPassUnit = derived.unit.facts.some((fact) => fact.fact_kind === 'stage');
+  if (!isPassUnit) {
+    fail(
+      'REQUEST_INVALID',
+      'a review_report belongs to a Review PASS only — this review unit is non-PASS, whose evidence handoff is the ordered finding_evidence_refs (a report would be a second, forged Finding carrier)',
+    );
+  }
+  let report: ReviewReport;
+  try {
+    report = validateReviewReport(declared);
+  } catch (error) {
+    if (error instanceof ReviewReportError) {
+      fail('REQUEST_INVALID', `the Review report artifact is not closed: ${error.message}`);
+    }
+    throw error;
+  }
+  const errors = reviewReportReferenceErrors(report, gitReviewReportReferenceReader(gitRoot, preCommitHead));
+  if (errors.length > 0) {
+    fail(
+      'NO_WRITE',
+      `the Review report artifact does not resolve at ${JSON.stringify(preCommitHead)}: ${errors.join('; ')} — an acceptance obligation without a real enforcement point is a blocking defect (STATIC-29 supplement), typed no-write`,
+    );
+  }
+  const subject = request.subject as unknown as { readonly stage_id: string; readonly delivery_cycle_id: string };
+  // (S73-A-T01 / PO-S73-A-03) RE-ACCEPTANCE: when this PASS already has its
+  // artifact in the tree (a replay / a second unit of the same cycle), the
+  // acceptance read is executed on the product path — it re-reads the artifact
+  // from the exact commit tree, re-checks the closed shape and re-resolves every
+  // obligation / enforcement-point / carried-target reference. A diverging or
+  // dangling artifact is a typed no-write here, never a silently accepted replay.
+  if (tryReadGitBlob(gitRoot, preCommitHead, reviewReportPath(subject)) !== undefined) {
+    try {
+      assertReviewReportAcceptable(gitRoot, preCommitHead, subject);
+    } catch (error) {
+      fail(
+        'NO_WRITE',
+        `the already-published Review report artifact of ${JSON.stringify(subject.stage_id)}/${JSON.stringify(subject.delivery_cycle_id)} is not acceptable (${error instanceof Error ? error.message : String(error)}) — re-acceptance reads the artifact of the exact commit (typed no-write)`,
+      );
+    }
+  }
+  const artifactPath = reviewReportPath(subject);
+  const artifactContent = serializeReviewReport(report);
+  return {
+    path: artifactPath,
+    content: artifactContent,
+    contentSha256: sha256OfBuffer(Buffer.from(artifactContent, 'utf8')),
+  };
+}
+/**
+ * (S100-B-T02 / PO-S100-B-03..06; contracts
+ * `tech-spec/contracts.md#/entities/project-ready-publish-scope-contract` §2.6.5,
+ * acceptance `tech-spec/acceptance.md#/entities/E2E-109`)
+ *
+ * A — the Stage set the PINNED publish basis' canonical Project Stage Map plans.
+ * ONE exact `cat-file` read of `delivery/project-stage-map.md` at the publish
+ * transaction basis, parsed through the ONE Map seam (`parseStageMap`), and the
+ * Map's own `delivery_cycle_id` header line must be this publish's subject
+ * cycle. A Map that is missing / unreadable / not parseable / declares another
+ * cycle is a typed no-write naming the input and the reason — never an empty
+ * planned set, never a declaration-derived substitute, and never an archive.
+ */
+function readTerminalPublishMapStages(
+  gitRoot: string,
+  basis: string,
+  cycle: string,
+): { readonly ok: true; readonly stages: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  let blob: Buffer;
+  try {
+    blob = execFileSync('git', ['cat-file', 'blob', `${basis}:${CANONICAL_PROJECT_STAGE_MAP_PATH}`], {
+      cwd: gitRoot,
+      encoding: 'buffer',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `the canonical Project Stage Map ${JSON.stringify(CANONICAL_PROJECT_STAGE_MAP_PATH)} is not readable at the pinned publish basis ${JSON.stringify(basis)} (${error instanceof Error ? error.message : String(error)}) — its planned Stage set cannot be verified (typed no-write, no archive)`,
+    };
+  }
+  const markdown = blob.toString('utf8');
+  // The header cycle line is the Map's ONE declared cycle identity (owner:
+  // `.agents/contracts/brain/automation/planning-owner.md#/entities/project-stage-map-contract`).
+  // It is a planning-input line OUTSIDE the closed 7-field table, so it is read
+  // here as the Map's own declaration, never inferred from the table or from the
+  // publish declaration.
+  const declared = /^[ \t]*delivery_cycle_id:[ \t]*(\S+)[ \t]*$/m.exec(markdown);
+  if (declared === null) {
+    return {
+      ok: false,
+      reason: `the canonical Project Stage Map at ${JSON.stringify(basis)} declares no \`delivery_cycle_id:\` header line, so the Map cannot be proven to belong to the publish subject cycle ${JSON.stringify(cycle)} (typed no-write, no archive)`,
+    };
+  }
+  if (declared[1] !== cycle) {
+    return {
+      ok: false,
+      reason: `the canonical Project Stage Map at ${JSON.stringify(basis)} declares delivery cycle ${JSON.stringify(declared[1])} but the publish subject cycle is ${JSON.stringify(cycle)} — a Map of ANOTHER round never verifies this round's planned Stage set (typed no-write, no archive)`,
+    };
+  }
+  let entries: readonly { readonly stage_id: string }[];
+  try {
+    entries = parseStageMap(markdown);
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `the canonical Project Stage Map at ${JSON.stringify(basis)} is not parseable as the closed Map shape (${error instanceof Error ? error.message : String(error)}) — its planned Stage set cannot be verified (typed no-write, no archive)`,
+    };
+  }
+  return { ok: true, stages: [...new Set(entries.map((entry) => entry.stage_id))].sort() };
+}
+
+/**
+ * (S100-B-T02 / PO-S100-B-03..06) B — the SAME-cycle formally accepted Stage
+ * set, enumerated INDEPENDENTLY of A (the Map) and C (the publish declaration).
+ *
+ * Two key sources, both already bounded owners:
+ *  · the pairs the publish's OWN working set names (`context` = the handler
+ *    context's merged durable ∪ bounded cycle-closure carriers), the SAME
+ *    pair derivation the accepted-stage-support read consumes — never a
+ *    directory enumeration and never the declaration;
+ *  · the pairs the controlled cycle-scoped archive provenance PROVES for this
+ *    subject cycle (`readCycleArchivedStageProvenance`, §2.6.6), which is how a
+ *    LEGALLY EXITED Stage stays visible after its stage-scoped durable facts
+ *    were cleared (its accepted Review PASS survives as archived Git Evidence).
+ *
+ * The evidence read is the ONE existing Stage-bounded completion owner
+ * (`readCycleAcceptedStageSupportViews`: exact review-dir ls-tree/cat-file per
+ * named pair, archived positions mapped back to the original stage-local ref by
+ * `resolveArchivedUnitLocations`) and the acceptance verdict is the ONE existing
+ * support predicate — this function adds no second reader, index or judgement.
+ * Unreadable stage evidence / unresolvable archive provenance / an unparseable
+ * accepted-generation graph is a typed no-write (fail-closed), never an empty
+ * accepted set.
+ */
+function readTerminalPublishAcceptedStages(
+  gitRoot: string,
+  basis: string,
+  cycle: string,
+  context: readonly MesFactEnvelope[],
+  authorityRefs: readonly string[],
+): { readonly ok: true; readonly stages: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  // The pairs this publish's OWN working set names, and the pairs a durable
+  // `stage` fact already speaks about. The two are kept apart for the SAME
+  // reason the existing accepted-stage-support owner does it: a pair the durable
+  // side already terminates with a `stage` record keeps THAT verdict, so the
+  // read-side completion can neither supplement nor mask it.
+  const pairs = new Map<string, { readonly stage_id: string; readonly delivery_cycle_id: string }>();
+  const durableVerdicts = new Map<string, MesFactEnvelope[]>();
+  for (const fact of context) {
+    const stage = fact.scope?.stage_id;
+    if (typeof stage !== 'string' || !/^S\d+$/.test(stage)) continue;
+    const boundCycle = bindingCycle(fact);
+    if (fact.fact_kind === 'stage') {
+      // A cycle-less (legacy) stage record speaks for the Stage itself.
+      const key = boundCycle === undefined ? `${stage}\u0000` : `${stage}\u0000${boundCycle}`;
+      durableVerdicts.set(key, [...(durableVerdicts.get(key) ?? []), fact]);
+      continue;
+    }
+    if (boundCycle !== cycle) continue;
+    pairs.set(`${stage}\u0000${cycle}`, { stage_id: stage, delivery_cycle_id: cycle });
+  }
+  const archived = readCycleArchivedStageProvenance(gitRoot, basis, [cycle]);
+  if (!archived.ok) {
+    return {
+      ok: false,
+      reason: `the controlled cycle-scoped archive provenance at ${JSON.stringify(basis)} is not readable / not parseable (${archived.reason}) — the accepted set of legally exited Stages cannot be verified (typed no-write, fail-closed, no archive)`,
+    };
+  }
+  for (const pair of archived.pairs) {
+    if (pair.delivery_cycle_id !== cycle) continue;
+    pairs.set(`${pair.stage_id}\u0000${cycle}`, { stage_id: pair.stage_id, delivery_cycle_id: cycle });
+  }
+  // A pair the durable facts already terminate is NOT re-read from the review
+  // layout: the durable record is its own, already-admitted verdict.
+  const readTargets = [...pairs.values()].filter(
+    (pair) => !durableVerdicts.has(`${pair.stage_id}\u0000${pair.delivery_cycle_id}`) && !durableVerdicts.has(`${pair.stage_id}\u0000`),
+  );
+  readTargets.sort((left, right) =>
+    left.stage_id === right.stage_id
+      ? left.delivery_cycle_id < right.delivery_cycle_id
+        ? -1
+        : 1
+      : left.stage_id < right.stage_id
+        ? -1
+        : 1,
+  );
+  let views: readonly MesFactEnvelope[] = [];
+  if (readTargets.length > 0) {
+    const supports = readCycleAcceptedStageSupportViews(gitRoot, basis, readTargets, authorityRefs);
+    if (!supports.ok) {
+      return {
+        ok: false,
+        reason: `the accepted-stage-support Evidence of the (stage, cycle) pairs this publish names is not readable (${supports.reason}) — the accepted set cannot be verified (typed no-write, no archive)`,
+      };
+    }
+    views = supports.read.views;
+  }
+  // The CURRENT accepted generation of each (stage, cycle): a support bound to a
+  // SUPERSEDED generation is immutable history and never speaks for the current
+  // acceptance. A Stage whose acceptance survives ONLY as archived Git Evidence
+  // (legally exited / Evidence-only generation) has no durable tip by
+  // construction — there the support carrier IS the acceptance record, judged by
+  // the ONE predicate alone (never a fabricated generation).
+  const tips = resolvePlanAcceptanceGenerationTips(context);
+  if (!tips.ok) {
+    return {
+      ok: false,
+      reason: `the current accepted Plan generation set of this publish's working set cannot be resolved (${tips.error}) — the accepted set cannot be verified (typed no-write, no archive)`,
+    };
+  }
+  // ONE support judgement for BOTH carriers: the existing predicate + the
+  // current accepted generation. A support of a superseded generation never
+  // counts, a carrier whose generation is not provable by a durable tip (an
+  // exited / Evidence-only acceptance) is judged by the predicate alone.
+  const speaksForCurrentGeneration = (view: MesFactEnvelope): boolean => {
+    if (!isDurableAcceptedStageSupport(view)) return false;
+    const stage = view.scope?.stage_id;
+    if (typeof stage !== 'string' || bindingCycle(view) !== cycle) return false;
+    const verificationRef = acceptedVerificationRef(view);
+    if (!isNonEmptyString(verificationRef)) return false;
+    const tip = tips.tips.find((fact) => fact.scope?.stage_id === stage && bindingCycle(fact) === cycle);
+    return tip === undefined || acceptedVerificationRef(tip) === verificationRef;
+  };
+  const stages = new Set<string>();
+  for (const view of views) {
+    if (speaksForCurrentGeneration(view)) stages.add(view.scope!.stage_id);
+  }
+  for (const [key, verdicts] of durableVerdicts) {
+    const [stage, boundCycle] = key.split('\u0000');
+    // Legacy cycle-less records stay the Stage's own durable verdict (they are
+    // the shape the existing support predicate accepts for that Stage).
+    if (boundCycle !== undefined && boundCycle !== '' && boundCycle !== cycle) continue;
+    const current = verdicts.filter((fact) => speaksForCurrentGeneration(fact));
+    // 0 → the durable record is not a current accepted-stage support; 1 → the
+    // Stage's current acceptance; 2+ → the existing duplicate-cohort rule's
+    // business (never a silent pick here).
+    if (current.length === 1) stages.add(stage);
+  }
+  return { ok: true, stages: [...stages].sort() };
+}
+
+/**
+ * (S100-B-T02 / PO-S100-B-03..06; contracts §2.6.5) THE A/B/C reconciliation of
+ * one NEW terminal publish, executed as a write precondition (the same shape as
+ * the §2.6.2 pending-cleanup precondition): the pinned basis' Map planned set
+ * (A), the independently enumerated same-cycle formally accepted set (B) and
+ * the request's own declaration (C) must agree item by item.
+ *
+ * On disagreement the publish is deferred with a typed no-write that names every
+ * differing Stage per category — the error chain is cut before the FIRST
+ * irreversible step, so a deferred publish never archives the Map:
+ *  · A−B — the Stage lacks formal acceptance evidence;
+ *  · A−C — the Stage is omitted from the declared publish scope (a Stage that
+ *    also sits in B is marked "accepted but omitted");
+ *  · C−A — the Stage is extra (outside this round's Map);
+ *  · B−A — the Stage is accepted but absent from the current Map (a Map /
+ *    acceptance-range inconsistency Brain resolves through the existing
+ *    Planning route; this check never rewrites the Map).
+ *
+ * An UNVERIFIABLE input (Map missing / unreadable / unparseable / wrong cycle,
+ * unreadable stage evidence, unresolvable accepted-generation graph, unreadable
+ * archive provenance) is the same typed no-write, naming the input and reason.
+ * Byte-identical replays never reach here (the deployed identity gate returns
+ * the existing idempotent result first), and the C2 support-closure superset
+ * oracle stays an INDEPENDENT obligation.
+ */
+function terminalPublishScopeRefusal(
+  gitRoot: string,
+  basis: string,
+  cycle: string,
+  plannedStageIds: readonly unknown[],
+  context: readonly MesFactEnvelope[],
+  authorityRefs: readonly string[],
+): string | undefined {
+  const planned = new Set<string>();
+  for (const stageId of plannedStageIds) {
+    if (typeof stageId !== 'string' || !/^S\d+$/.test(stageId)) {
+      return `the publish declaration carries a non-canonical planned Stage id ${JSON.stringify(stageId)} — the declared Stage set cannot be verified (typed no-write, no archive)`;
+    }
+    planned.add(stageId);
+  }
+  const map = readTerminalPublishMapStages(gitRoot, basis, cycle);
+  if (!map.ok) return map.reason;
+  const accepted = readTerminalPublishAcceptedStages(gitRoot, basis, cycle, context, authorityRefs);
+  if (!accepted.ok) return accepted.reason;
+  const plannedInMap = new Set(map.stages);
+  const acceptedSet = new Set(accepted.stages);
+  const missingAcceptance = map.stages.filter((stage) => !acceptedSet.has(stage));
+  const omitted = map.stages.filter((stage) => !planned.has(stage));
+  const omittedAccepted = omitted.filter((stage) => acceptedSet.has(stage));
+  const extra = [...planned].filter((stage) => !plannedInMap.has(stage)).sort();
+  const acceptedNotInMap = accepted.stages.filter((stage) => !plannedInMap.has(stage));
+  if (missingAcceptance.length === 0 && omitted.length === 0 && extra.length === 0 && acceptedNotInMap.length === 0) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  if (missingAcceptance.length > 0) {
+    parts.push(
+      `缺少正式接纳证据: ${missingAcceptance.join(', ')} (planned by the pinned basis' Map but carrying no readable Stage Review PASS bound to the current accepted generation in cycle ${JSON.stringify(cycle)})`,
+    );
+  }
+  if (omitted.length > 0) {
+    parts.push(
+      `从拟发布范围遗漏: ${omitted.join(', ')}${
+        omittedAccepted.length === 0 ? '' : ` (已接纳但遗漏: ${omittedAccepted.join(', ')})`
+      }`,
+    );
+  }
+  if (extra.length > 0) {
+    parts.push(`多列（不在本轮 Map 计划内）: ${extra.join(', ')}`);
+  }
+  if (acceptedNotInMap.length > 0) {
+    parts.push(
+      `已接纳但不在当前 Map: ${acceptedNotInMap.join(', ')} (Map 与接纳范围不一致，Brain 经既有 Planning route 处理；本核对不改写 Map)`,
+    );
+  }
+  return `terminal publish scope reconciliation deferred the publish of cycle ${JSON.stringify(
+    cycle,
+  )} (typed no-write, zero Git/MES write, no map-archive) — A (Map planned) / B (same-cycle formally accepted) / C (declared) do not agree: ${parts.join('; ')}`;
+}
 function publishNonPlanningUnit(
   gitRoot: string,
   preCommitHead: string,
   request: EvidencePublishRequest,
+  // (S100-B-T01) The declared transaction HEAD is not the live HEAD — allowed
+  // ONLY through the byte-identical replay gate below; any new identity/write
+  // keeps the existing HEAD_MISMATCH write-safety refusal.
+  headMismatch: boolean,
 ): EvidencePublishResult {
   const event = request.event;
   // PO-S11-A-11 / PO-S12-B-03: EVERY exact basis ref must be genuinely
@@ -2399,14 +4352,30 @@ function publishNonPlanningUnit(
     // An exact replay of the already-deployed canonical content is idempotent
     // even after the cycle closed; every new identity / new generation keeps
     // the handler's typed no-write.
+    // (S100-B-T01 / PO-S100-B-02) A declared transaction HEAD that is NOT the
+    // live HEAD is admitted ONLY through that replay: an undeployed identity
+    // under a stale basis keeps the existing HEAD_MISMATCH write-safety
+    // refusal (never the handler's business no-write, which would blur the two).
     const replay = exactReplayNonPlanningUnit(gitRoot, preCommitHead, request, event, contextResult.current);
-    if (!replay.ok) return noWriteResult(preCommitHead, derived.noWrite);
+    if (!replay.ok) {
+      if (headMismatch) {
+        fail('HEAD_MISMATCH', `expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)} does not match current HEAD ${JSON.stringify(preCommitHead)} and this ${request.family} source identity is NOT a deployed byte-identical replay — a NEW publish must take the current HEAD (typed no-write before any write)`);
+      }
+      return noWriteResult(preCommitHead, derived.noWrite);
+    }
     derived = replay;
   }
 
   const unitPath = deriveEvidenceUnitPath(request.subject, request.family, derived.unitId);
   const dirPrefix = familyDirPrefix(request.subject, request.family);
 
+  // (S73-A-T01 / PO-S73-A-03) The Review PASS report artifact: the B2 / B3
+  // carrier travels in the SAME controlled commit as the Review Evidence unit
+  // (runtime.md review-result-contract). It is never a basis entry and never a
+  // MES fact; its references are resolved against the exact tree the publish
+  // commit is built on, so an unresolvable obligation / enforcement point is a
+  // typed no-write BEFORE any Git mutation.
+  const reviewReportArtifact = resolveReviewReportArtifact(gitRoot, preCommitHead, request, derived);
   // (S39-A-T01 F6) A Stage whose Evidence is already controlled-archived is
   // never re-projected into the retained layout by a later publish.
   const archivedRefusal = archivedStagePublishGuard(gitRoot, preCommitHead, request.subject, dirPrefix, request.family);
@@ -2437,17 +4406,74 @@ function publishNonPlanningUnit(
     if (deployedSha !== derived.contentSha256) {
       fail('CONFLICT_IDENTITY', `unit identity ${JSON.stringify(unitPath)} already carries DIFFERENT content at HEAD (same identity, different content no-write)`);
     }
+    // (S73-A-T01 / PO-S73-A-06) The report is part of the SAME commit as the
+    // unit, so a deployed unit is replayed only together with its own artifact:
+    // an artifact that is absent from THAT tree, or differs byte-wise, is never
+    // silently written into a later commit (the published evidence of a
+    // trusted review is never overwritten or retro-fitted).
+    if (reviewReportArtifact !== undefined) {
+      const deployedReport = tryReadGitBlob(gitRoot, preCommitHead, reviewReportArtifact.path);
+      if (deployedReport === undefined) {
+        return noWriteResult(
+          preCommitHead,
+          `the Review Evidence unit ${JSON.stringify(unitPath)} is already deployed at this commit WITHOUT its report artifact ${JSON.stringify(reviewReportArtifact.path)} — the artifact belongs to the unit's own commit and a later publish never retro-fits it (typed no-write)`,
+        );
+      }
+      const deployedReportSha = sha256OfBuffer(deployedReport);
+      if (deployedReportSha !== reviewReportArtifact.contentSha256) {
+        fail(
+          'CONFLICT_IDENTITY',
+          `the deployed report artifact ${JSON.stringify(reviewReportArtifact.path)} differs from the report this review result transcribes (same artifact identity, different content no-write) — published evidence is never overwritten`,
+        );
+      }
+    }
     return {
       unit_path: unitPath,
       commit_sha: preCommitHead,
       pre_commit_head: preCommitHead,
-      changed_files: [unitPath],
+      changed_files: reviewReportArtifact === undefined ? [unitPath] : [unitPath, reviewReportArtifact.path],
       content_sha256: deployedSha,
       idempotent: true,
     };
   }
-
-  return writeCommitVerifyUnit(gitRoot, dirPrefix, unitPath, derived.content, derived.contentSha256, preCommitHead, request.family);
+  // (S100-B-T01 / PO-S100-B-02) Nothing is deployed for this identity: a new
+  // non-planning publish under a stale transaction HEAD keeps the existing
+  // HEAD_MISMATCH write-safety refusal BEFORE the controlled commit.
+  if (headMismatch) {
+    fail('HEAD_MISMATCH', `expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)} does not match current HEAD ${JSON.stringify(preCommitHead)} and this ${request.family} source identity is NOT a deployed byte-identical replay — a NEW publish must take the current HEAD (typed no-write before any write)`);
+  }
+  // (S100-B-T02 / PO-S100-B-03..06; contracts
+  // `tech-spec/contracts.md#/entities/project-ready-publish-scope-contract` §2.6.5,
+  // acceptance `tech-spec/acceptance.md#/entities/E2E-109`) A NEW terminal
+  // publish reconciles the pinned basis' Map planned Stage set (A), the
+  // independently enumerated same-cycle formally accepted Stage set (B) and this
+  // request's own declaration (C) BEFORE the controlled commit. Every
+  // disagreement and every unverifiable input defers the publish with a typed
+  // no-write that names each differing Stage / input — zero Git/MES write, hence
+  // no terminal unit and no map-archive. Byte-identical replays returned above,
+  // so this precondition never touches the idempotent path.
+  if (request.family === 'terminal') {
+    const rawPlanned = (event.payload as unknown as { readonly planned_stage_ids?: unknown }).planned_stage_ids;
+    const scopeRefusal = terminalPublishScopeRefusal(
+      gitRoot,
+      preCommitHead,
+      request.subject.delivery_cycle_id,
+      Array.isArray(rawPlanned) ? rawPlanned : [],
+      contextResult.current,
+      event.binding.authority_refs,
+    );
+    if (scopeRefusal !== undefined) return noWriteResult(preCommitHead, scopeRefusal);
+  }
+  return writeCommitVerifyUnit(
+    gitRoot,
+    dirPrefix,
+    unitPath,
+    derived.content,
+    derived.contentSha256,
+    preCommitHead,
+    request.family,
+    reviewReportArtifact === undefined ? [] : [reviewReportArtifact],
+  );
 }
 
 /**
@@ -2490,74 +4516,22 @@ function archivedStagePublishGuard(
   const stage = subject.stage_id;
   const cycle = subject.delivery_cycle_id;
   const archivedCyclePrefix = `delivery/stages/${stage}/evidence/${cycle}/`;
-  // (SR-S39-04 F2) BOUNDED enumeration, same shape as the reader side: list the
-  // archive keys shallowly, then read only THIS Stage's subtree per key. A literal
-  // pathspec is required because `git ls-tree` matches pathspecs literally (no
-  // wildmatch across `/`), so `delivery/archive/*/<stage>` cannot be used here.
-  let rawKeys: string;
-  try {
-    rawKeys = execFileSync('git', ['ls-tree', '-z', '--full-tree', head, '--', 'delivery/archive/'], {
-      cwd: gitRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).toString();
-  } catch (error) {
-    return `the controlled archive layout "delivery/archive" at ${head} is not enumerable (${error instanceof Error ? error.message : String(error)}) — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, typed no-write, never a silently skipped guard`;
-  }
-  const archiveKeys: string[] = [];
-  for (const keyEntry of rawKeys.split('\u0000')) {
-    if (keyEntry.length === 0) continue;
-    const keyTab = keyEntry.indexOf('\t');
-    if (keyTab <= 0) {
-      return `the controlled archive layout entry ${JSON.stringify(keyEntry)} at ${head} is not a closed Git tree entry — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, typed no-write`;
-    }
-    const keyMeta = keyEntry.slice(0, keyTab).split(' ');
-    if (keyMeta.length !== 3) {
-      return `the controlled archive layout entry ${JSON.stringify(keyEntry)} at ${head} is not a closed Git tree entry — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, typed no-write`;
-    }
-    const keyPath = keyEntry.slice(keyTab + 1);
-    // `ls-tree` without `-r` reports the requested directory itself first.
-    if (keyPath === 'delivery/archive') continue;
-    if (!keyPath.startsWith('delivery/archive/')) {
-      return `the enumerable archive entry ${JSON.stringify(keyPath)} is outside "delivery/archive" — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, typed no-write`;
-    }
-    const keyName = keyPath.slice('delivery/archive/'.length);
-    // A stray file directly under `delivery/archive` names no archive key at all.
-    if (keyName.length === 0 || keyName.includes('/') || keyMeta[1] !== 'tree') continue;
-    archiveKeys.push(keyName);
-  }
-  const rawParts: string[] = [];
-  for (const keyName of archiveKeys.sort()) {
-    try {
-      rawParts.push(
-        execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', head, '--', `delivery/archive/${keyName}/${stage}`], {
-          cwd: gitRoot,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }).toString(),
-      );
-    } catch (error) {
-      return `the controlled archive layout "delivery/archive" at ${head} is not enumerable (${error instanceof Error ? error.message : String(error)}) — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, typed no-write, never a silently skipped guard`;
-    }
-  }
-  const raw = rawParts.join('');
-  for (const entry of raw.split('\u0000')) {
-    if (entry.length === 0) continue;
-    const tab = entry.indexOf('\t');
-    if (tab <= 0) {
-      return `the controlled archive layout entry ${JSON.stringify(entry)} at ${head} is not a closed Git tree entry — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, typed no-write`;
-    }
-    const archivedPath = entry.slice(tab + 1);
-    if (!archivedPath.startsWith('delivery/archive/')) {
-      return `the enumerable archive entry ${JSON.stringify(archivedPath)} is outside "delivery/archive" — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, typed no-write`;
-    }
-    const segments = archivedPath.slice('delivery/archive/'.length).split('/');
-    if (segments.length < 3) continue;
-    if (segments[1] !== stage) continue;
-    const originalPath = `delivery/stages/${segments[1]}/${segments.slice(2).join('/')}`;
-    // (F9) Only THIS delivery cycle's archived layout blocks the publish.
-    if (!originalPath.startsWith(archivedCyclePrefix)) continue;
-    return `Stage ${JSON.stringify(stage)} already carries controlled archived Evidence for delivery cycle ${JSON.stringify(cycle)} at ${JSON.stringify(archivedPath)} (archive head ${head}); publishing another Stage-scoped ${family} unit for that SAME delivery cycle at ${JSON.stringify(dirPrefix)} would re-project the archived cycle back into the retained layout — a typed no-write, never a second physical layout for one archived cycle`;
+  // (S49-A-T01 / PO-S49-A-07 a+b+d) ONE archive-position discriminator, the same
+  // one the reader consumes (`resolveArchivedUnitLocations`: the two closed
+  // prefixes `<stage>` and `<cycle-key>/<stage>` + retained-prefix-wins for the
+  // collision) and the same mapping helper the reader's provenance walk uses
+  // (`mapArchivedStagePath`). Two consequences are structural, not stylistic:
+  //  · NOT blind to the current target — the HEAD side is resolved by the reader
+  //    itself, so `<stage>` archives are found exactly as reads find them;
+  //  · BOUNDED to this Stage — no per-top-level-key probe (`delivery/archive/<k>/<stage>`)
+  //    is issued, because in the current layout a top-level key IS a Stage id and
+  //    such a probe would read `delivery/archive/<another stage>/…`.
+  const archivedAtHead = resolveArchivedUnitLocations(gitRoot, head, archivedCyclePrefix.replace(/\/$/, ''), [], {
+    scope: 'cycle-bucket',
+  });
+  const archivedUnit = archivedAtHead.ok ? archivedAtHead.locations[0] : undefined;
+  if (archivedUnit !== undefined) {
+    return `Stage ${JSON.stringify(stage)} already carries controlled archived Evidence for delivery cycle ${JSON.stringify(cycle)} at ${JSON.stringify(archivedUnit.archivedPath)} (archive head ${head}); publishing another Stage-scoped ${family} unit for that SAME delivery cycle at ${JSON.stringify(dirPrefix)} would re-project the archived cycle back into the retained layout — a typed no-write, never a second physical layout for one archived cycle`;
   }
   // (SR-S39-03) The HEAD tree above is only the CURRENT archive position. An
   // archive EVENT is durable in history: when the archived entries are deleted
@@ -2567,6 +4541,12 @@ function archivedStagePublishGuard(
   // layout the F6/F9 judgment forbids. The provenance log reachable from this
   // head is authoritative for the archive EVENT, whether or not its entries
   // survive at HEAD.
+  //
+  // (S49-A-T01) BOTH closed prefixes are probed with LITERAL, Stage-bounded
+  // pathspecs — the current `<stage>` target and the retained
+  // `<cycle-key>/<stage>` history — and each logged path is mapped back through
+  // the ONE mapping owner. A retained-only pathspec would silently miss every
+  // current-layout archive event.
   let rawLog: string;
   try {
     rawLog = execFileSync(
@@ -2580,6 +4560,7 @@ function archivedStagePublishGuard(
         '--name-only',
         head,
         '--',
+        `delivery/archive/${stage}`,
         `delivery/archive/*/${stage}/*`,
       ],
       { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
@@ -2598,14 +4579,208 @@ function archivedStagePublishGuard(
     if (!parsed.startsWith('delivery/archive/')) {
       return `the archive provenance log of Stage ${JSON.stringify(stage)} at ${head} is not parseable (unattributed entry ${JSON.stringify(parsed)}) — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived (a typed no-write, never an assumed-unarchived source)`;
     }
-    const segments = parsed.slice('delivery/archive/'.length).split('/');
-    if (segments.length < 3) continue;
-    if (segments[1] !== stage) continue;
-    const originalPath = `delivery/stages/${stage}/${segments.slice(2).join('/')}`;
-    if (!originalPath.startsWith(archivedCyclePrefix)) continue;
-    return `Stage ${JSON.stringify(stage)} already carries controlled archived Evidence for delivery cycle ${JSON.stringify(cycle)} (archive commit ${archiveCommit} introduced ${JSON.stringify(originalPath)}); publishing another Stage-scoped ${family} unit for that SAME delivery cycle at ${JSON.stringify(dirPrefix)} would re-project the archived cycle back into the retained layout — a typed no-write, never a second physical layout for one archived cycle; the archive EVENT is durable history, deleting the archived entries at ${head} does not un-archive the cycle`;
+    const mapped = mapArchivedStagePath(parsed.slice('delivery/archive/'.length), stage);
+    if (mapped === undefined) continue;
+    if (!`delivery/stages/${stage}/${mapped.stageRelative}`.startsWith(archivedCyclePrefix)) continue;
+    return `Stage ${JSON.stringify(stage)} already carries controlled archived Evidence for delivery cycle ${JSON.stringify(cycle)} (archive commit ${archiveCommit} introduced ${JSON.stringify(`delivery/stages/${stage}/${mapped.stageRelative}`)}); publishing another Stage-scoped ${family} unit for that SAME delivery cycle at ${JSON.stringify(dirPrefix)} would re-project the archived cycle back into the retained layout — a typed no-write, never a second physical layout for one archived cycle; the archive EVENT is durable history, deleting the archived entries at ${head} does not un-archive the cycle`;
+  }
+  // A damaged current archive position (a carrier rewritten or removed after the
+  // archive) is still a typed no-write — and unless the durable event above
+  // already answered, this is the diagnosis the caller gets.
+  if (!archivedAtHead.ok) {
+    return `the archive positions of Stage ${JSON.stringify(stage)} for delivery cycle ${JSON.stringify(cycle)} at ${head} are not readable (${archivedAtHead.reason}) — the ${family} publish cannot prove that Stage ${JSON.stringify(stage)} is not already archived, a typed no-write, never a silently skipped guard`;
   }
   return undefined;
+}
+
+/** The current binding a VERIFICATION publish's real Role Result must correspond to. */
+interface VerificationRoleResultBinding {
+  readonly stageId: string;
+  readonly actionToken: string;
+  readonly verdict: string;
+  readonly candidatePlanRef: string;
+  readonly planDigest: string;
+  readonly authorityRefs: readonly string[];
+  readonly executionMode: string;
+  readonly expectedHead: string;
+}
+
+/**
+ * S68-B-T01 / PO-S68-B-02..03 — the source judgment of ONE verification
+ * publish whose carrier is the REAL Role Result itself (its own family's
+ * construct output).
+ *
+ * The two retained bars of the §9.1 narrowing, and nothing else:
+ *  - the carrier IS a real Role Result: it must close through the SAME
+ *    same-source family schema the producing role constructs its Result with
+ *    (`validateSpvResultEnvelope`). A partial / prose-shaped / hand-assembled
+ *    object is a receiver's account of a Result, never a source
+ *    (`SOURCE_UNRESOLVED`);
+ *  - it corresponds to the declared event AND the current binding: the exact
+ *    `actionToken` / `verdict` / `stage_id` / `candidate_plan_ref`, the NORMAL
+ *    execution mode, declared authority within the publish binding, the exact
+ *    Git basis of THIS publish, and a candidate Plan digest that the Result's
+ *    OWN `(git_basis.head, candidate_plan_ref)` exact blob really produces
+ *    (`SOURCE_MISMATCH` otherwise).
+ *
+ * There is deliberately NO witness requirement here: no Host transcript, no
+ * `PI_SESSION_FILE` parent session, no `PROOFLOOP_SESSION_*` locator and no
+ * Herdr Link send/dispatch record is consulted (contracts §9.1 / U16 / O-S5).
+ */
+function assertRealVerificationRoleResult(
+  gitRoot: string,
+  carrier: unknown,
+  binding: VerificationRoleResultBinding,
+): void {
+  let result: Record<string, unknown>;
+  try {
+    result = validateSpvResultEnvelope(carrier) as Record<string, unknown>;
+  } catch (error) {
+    const detail =
+      error instanceof EnvelopeValidationError
+        ? `${error.code}: ${error.message}`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    fail(
+      'SOURCE_UNRESOLVED',
+      `the verification publish carried no real Role Result: the supplied carrier does not close as the stage-plan-verifier's own Result envelope (${detail}) — a receiver's account of a Result is never the source (contracts §9.1 / PO-S68-B-03), typed no-write before any write`,
+    );
+  }
+
+  const mismatches: string[] = [];
+  if (result.stage_id !== binding.stageId) {
+    mismatches.push(`stage_id ${JSON.stringify(result.stage_id)} != ${JSON.stringify(binding.stageId)}`);
+  }
+  if (result.actionToken !== binding.actionToken) {
+    mismatches.push(`actionToken ${JSON.stringify(result.actionToken)} != the flow-declared action_token ${JSON.stringify(binding.actionToken)}`);
+  }
+  if (result.verdict !== binding.verdict) {
+    mismatches.push(`verdict ${JSON.stringify(result.verdict)} != the flow-declared verdict ${JSON.stringify(binding.verdict)}`);
+  }
+  if (result.candidate_plan_ref !== binding.candidatePlanRef) {
+    mismatches.push(`candidate_plan_ref ${JSON.stringify(result.candidate_plan_ref)} != the flow-declared candidate ${JSON.stringify(binding.candidatePlanRef)}`);
+  }
+  if (result.execution_mode !== binding.executionMode) {
+    mismatches.push(`execution_mode ${JSON.stringify(result.execution_mode)} != the publish binding mode ${JSON.stringify(binding.executionMode)}`);
+  }
+  const declaredAuthority = Array.isArray(result.authority_refs) ? (result.authority_refs as unknown[]) : [];
+  for (const ref of declaredAuthority) {
+    if (typeof ref !== 'string' || !binding.authorityRefs.includes(ref)) {
+      mismatches.push(`authority_ref ${JSON.stringify(ref)} is not within the publish binding authority_refs`);
+    }
+  }
+  const resultBasis = (result.git_basis ?? {}) as { head?: unknown };
+  const verifiedHead = typeof resultBasis.head === 'string' ? resultBasis.head : '';
+  // (S100-B-T01 / PO-S100-B-01..02 / E2E-105, contracts publish-basis-ancestor-replay)
+  // The Role Result's verified Plan baseline may be an EARLIER history commit
+  // than this publish's transaction HEAD (SPV signs at X, HEAD moves to Y
+  // before the controlled publish). What stays closed is the history itself: an
+  // off-chain / unreachable / fabricated Result basis is refused here, and the
+  // exact Plan blob at that verified baseline must carry the declared digest
+  // (below) — a stale-but-real baseline is never a blind pass.
+  if (!isHistoryAncestor(gitRoot, verifiedHead, binding.expectedHead)) {
+    mismatches.push(`git_basis.head ${JSON.stringify(resultBasis.head)} is not on the history of this publish's exact Git basis ${JSON.stringify(binding.expectedHead)} (an off-chain / unreachable / forged Result basis is never a legal Plan baseline)`);
+  }
+  if (mismatches.length > 0) {
+    fail(
+      'SOURCE_MISMATCH',
+      `the supplied Role Result does not correspond to the declared event / current binding: ${mismatches.join('; ')} — typed no-write before any write (contracts §9.1 / PO-S68-B-03)`,
+    );
+  }
+
+  // The candidate Plan digest must be the exact blob of the Result's OWN basis
+  // (never the worktree, never the latest HEAD, never the publish's own word) —
+  // one of the independently read Plan digests the publish requires to agree.
+  let blob: Buffer;
+  try {
+    blob = readPlanBlob(gitRoot, verifiedHead, binding.candidatePlanRef);
+  } catch {
+    fail(
+      'SOURCE_MISMATCH',
+      `the Role Result's exact candidate Plan blob ${verifiedHead}:${binding.candidatePlanRef} is not resolvable — the Result's Plan identity cannot close (typed no-write)`,
+    );
+  }
+  const derivedDigest = sha256OfBuffer(blob);
+  if (derivedDigest !== binding.planDigest) {
+    fail(
+      'SOURCE_MISMATCH',
+      `the Role Result's own exact Plan blob digest ${derivedDigest} does not equal the flow-declared plan_digest ${binding.planDigest} — the Result verified different Plan bytes than this publish declares (typed no-write)`,
+    );
+  }
+}
+
+/** Deterministic durable identity of one delivery cycle's minimal identity anchor. */
+function cycleAnchorFactId(cycle: string): string {
+  return `mes:fact:cycle_anchor:${cycle}`;
+}
+
+/**
+ * (S86-A-T01 / ADR-059 / ADR-060 / contracts §2.6 例外二 / §2.6.2)
+ * Materialize — or OBSERVE — the minimal durable `cycle_anchor` of ONE delivery
+ * cycle, through the EXISTING MES transaction layer, in the SAME controlled
+ * publish path that just committed the cycle's planning Evidence unit.
+ *
+ * Why here and in this order: Git Evidence and MES are two stores and there is
+ * NO cross-store atomic transaction (ADR-060 修正一). The anchor is therefore
+ * written AFTER the Evidence commit landed, sequentially and idempotently:
+ *
+ *   - an already-durable anchor for the cycle is never rewritten (`present`, no
+ *     write at all — append-only, byte-stable across replays, and a cycle's
+ *     SECOND publish never produces a second anchor);
+ *   - a successful write is `materialized` (exactly one durable fact, no scope,
+ *     no Stage/Plan detail — it is never an Execute carrier);
+ *   - a failing write is RETURNED, never thrown: the Git commit already landed,
+ *     so this call reports the crash window as-is (two columns, no rollback, no
+ *     auto-retry). The next publish of the same cycle — a byte-identical replay
+ *     included — heals it through this same call.
+ *
+ * Only the cycle identity is derived here; the fact content is fixed by that
+ * identity plus this publish's own authority refs, so a replay cannot mint a
+ * different anchor.
+ */
+function materializeCycleAnchor(
+  gitRoot: string,
+  cycle: string,
+  authorityRefs: readonly string[],
+): EvidenceCycleAnchorReport {
+  const factId = cycleAnchorFactId(cycle);
+  try {
+    const durable = readMesSnapshotFacts(gitRoot);
+    if (durable.some((fact) => fact.fact_id === factId)) {
+      return { fact_id: factId, state: 'present' };
+    }
+    const anchor: MesFactEnvelope = {
+      schema_version: MES_SCHEMA_VERSION,
+      fact_id: factId,
+      fact_kind: 'cycle_anchor',
+      created_by: 'brain',
+      authority_refs: [...authorityRefs],
+      delivery_cycle_id: cycle,
+    };
+    createMesTransactionLayer(gitRoot).commit({
+      facts: [anchor],
+      binding: { execution_mode: 'NORMAL', authority_refs: [...authorityRefs] },
+    });
+    return { fact_id: factId, state: 'materialized' };
+  } catch (error) {
+    return {
+      fact_id: factId,
+      state: 'failed',
+      reason: `cycle anchor ${JSON.stringify(factId)} was NOT written although the planning Evidence Git commit already landed (${error instanceof Error ? error.message : String(error)}) — two columns (Git committed / anchor not landed) are reported as-is: not rolled back, not retried, never fabricated; a later publish of the same cycle (byte-identical replay included) heals the anchor`,
+    };
+  }
+}
+
+/** Attach the anchor column to ONE already-committed planning publish result. */
+function attachCycleAnchor(
+  gitRoot: string,
+  result: EvidencePublishResult,
+  cycle: string,
+  authorityRefs: readonly string[],
+): EvidencePublishResult {
+  if (!isNonEmptyString(cycle)) return result;
+  return { ...result, cycle_anchor: materializeCycleAnchor(gitRoot, cycle, authorityRefs) };
 }
 
 export function publishEvidenceUnit(root: string, request: EvidencePublishRequest, context?: EvidencePublishContext): EvidencePublishResult {
@@ -2622,7 +4797,7 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
   // untouched and no `delivery/**` path is ever created.
   const canonicalRoot = context?.canonicalRoot;
   if (canonicalRoot === undefined) {
-    fail('ROOT_UNSAFE', `no flow/Host admission context canonical root supplied — the S11-B-T07 legal target root judgment on ${JSON.stringify(gitRoot)} cannot be established (missing admission input is a typed no-write, never a skipped guard): ${gitRoot}`);
+    fail('ROOT_UNSAFE', `no canonical root locator was supplied for this publish — the S11-B-T07 legal target root judgment on ${JSON.stringify(gitRoot)} cannot be established: the flow/Host canonical root locator is missing (a missing admission input is a typed no-write, never a skipped guard; the target root itself is NOT the failing identity): ${gitRoot}`);
   }
   try {
     assertLegalTargetRoot(gitRoot, canonicalRoot);
@@ -2634,20 +4809,37 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
       if (error.code === 'ADMISSION.ROOT_UNINITIALIZED') {
         fail('ROOT_UNINITIALIZED', `target root ${JSON.stringify(gitRoot)} does not satisfy the mechanism initialization / safe-write precondition (S11-B-T07 legal target root admission ${error.code}: ${error.message}) — an initialized isolated target root is required, typed no-write before any write`);
       }
+      if (error.code === 'ADMISSION.REQUEST_INVALID') {
+        // S53-A-T01 / PO-S53-A-01: the judgment refused the LOCATOR'S VALUE
+        // (empty / not an exact Git toplevel / an unresolvable path). The public
+        // refusal is attributed to the canonical root locator value it was given
+        // — never re-framed as a target-root identity failure.
+        fail('ROOT_UNSAFE', `the canonical root locator value ${JSON.stringify(canonicalRoot)} supplied for this publish is not a legal canonical root (S11-B-T07 legal target root admission ${error.code}: ${error.message}) — the refusal is attributed to the canonical root locator's VALUE, not to the target root's identity, typed no-write before any write`);
+      }
       fail('ROOT_UNSAFE', `target root ${JSON.stringify(gitRoot)} cannot establish a legal safe-write identity (S11-B-T07 admission ${error.code}: ${error.message}) — typed no-write before any write`);
     }
     throw error;
   }
   const preCommitHead = readGitHead(gitRoot);
-  if (request.expected_git_basis.head !== preCommitHead) {
-    fail('HEAD_MISMATCH', `expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)} does not match current HEAD ${JSON.stringify(preCommitHead)}`);
+  // (S100-B-T01 / PO-S100-B-01..02 / E2E-105, contracts publish-basis-ancestor-replay)
+  // The HEAD lock and the idempotency gate swapped order: a byte-identical
+  // replay of an ALREADY DEPLOYED unit must be judged by its own identity +
+  // content SHA-256 before any HEAD comparison, so an SPV verdict signed at an
+  // earlier commit is never mis-blocked by an advanced HEAD. What is NOT
+  // relaxed: (a) a NEW identity still requires `expected_git_basis.head` to be
+  // the CURRENT HEAD (refused below, before any write), and (b) even a replay
+  // must name a basis on THIS history — a fabricated / off-chain expected head
+  // is not a "stale replay", it is a type mismatch, and stays HEAD_MISMATCH.
+  const headMismatch = request.expected_git_basis.head !== preCommitHead;
+  if (headMismatch && !isHistoryAncestor(gitRoot, request.expected_git_basis.head, preCommitHead)) {
+    fail('HEAD_MISMATCH', `expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)} does not match current HEAD ${JSON.stringify(preCommitHead)} (and it is not on this HEAD's history, so it is not a replay of a deployed unit either)`);
   }
   if (request.family !== PLANNING_FAMILY_KEY) {
     // S12-B-T01: the closed four-family surface — the three non-Planning
     // families derive their unit through the SAME catalog handler over the
     // published-units-derived context and are admitted by the single relation
     // owner before persistence; the shared transaction tail is reused.
-    return publishNonPlanningUnit(gitRoot, preCommitHead, request);
+    return publishNonPlanningUnit(gitRoot, preCommitHead, request, headMismatch);
   }
   const event = request.event;
   const payload = event.payload as Record<string, unknown>;
@@ -2657,7 +4849,6 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
   const planDigest = isNonEmptyString(payload.plan_digest) ? payload.plan_digest : '';
   const actionToken = isNonEmptyString(payload.action_token) ? payload.action_token : '';
   const verdict = isNonEmptyString(payload.verdict) ? payload.verdict : '';
-const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance';
   const planBasis = request.basis.find((entry) => entry.path === candidatePlanRef);
   if (planBasis === undefined) {
     fail('REQUEST_INVALID', `publish basis must contain the exact Plan blob ref for ${JSON.stringify(candidatePlanRef)}`);
@@ -2695,22 +4886,47 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
   ) {
     fail('REQUEST_INVALID', `publish request subject ${JSON.stringify(requestSubject)} must equal the payload-derived subject ${JSON.stringify(subject)} (no-write)`);
   }
-// PO-S11-B-20b (verification-mode admission, fail-closed): consume the
-  // S11-B-T13 source intake record cross-check on the flow-declared source
-  // event identity BEFORE any verification unit production or write. This is
-  // the VERIFICATION obligation (contracts §9.1 / PO-S11-B-20b): the
-  // Role→Brain delivery transcript must support the event tuple. An absent
-  // intake context (no locator env + host) is an UNADDRESSABLE typed no-write
-  // — never a skip. An ACCEPTANCE publish is NOT re-validated through a second
-  // T13 Role-delivery record: its real Role/Brain source is the SAME binding
-  // already-published verification_result_ref (promotion equality, resolved
-  // below via resolveRealVerificationSource → SOURCE_UNRESOLVED /
-  // SOURCE_MISMATCH); the locator only comes from the process/Host context
-  // and the request can never supply it.
-  if (publishMode === 'verification') {
+  // (S111-A-T01 / S68-B-T01 / PO-S68-B-02..03) The source of a NORMAL Planning
+  // single-unit acceptance publish is the REAL Role Result of the current
+  // binding, presented through ONE of its two carriers (contracts §9.1
+  // source-requirement narrowing / U16 / O-S5):
+  //  - the Role Result itself, as its own family's construct output in
+  //    `role_result`; or
+  //  - the receiver's own Host transcript record of that Result (the existing
+  //    S11-B-T13 intake cross-check via `context.intake`).
+  // Neither carrier is a PRECONDITION of the other: the independent source
+  // witness, and the Herdr Link send/dispatch binding that witness observes,
+  // are no longer required to admit a publish whose real Result + current
+  // binding are in place. What stays closed is the source itself: a MISSING real
+  // Result (only a receiver's account of it) is `SOURCE_UNRESOLVED`, any
+  // carrier / correspondence / exact-basis mismatch is `SOURCE_MISMATCH`
+  // ("接收方自述不足以单独证明完成"). The PVR and the PA are BOTH derived from
+  // this ONE accepted source event; the caller never names a second carrier.
+  // A HISTORICAL two-carrier acceptance carries its own source ref; that source
+  // is resolved at the exact published PVR path in `derivePublishUnit`, never
+  // through the NORMAL single-unit role_result/intake carriers.
+  const payloadForMode = event.payload as Record<string, unknown>;
+  const legacyDeclaredSource =
+    ((payloadForMode.publish_mode as string | undefined) ?? EVIDENCE_PUBLISH_DEFAULT_MODE) === EVIDENCE_PUBLISH_MODE_ACCEPTANCE &&
+    isNonEmptyString(payloadForMode.verification_result_ref);
+  if (legacyDeclaredSource) {
+    // No source carrier required here: the historical acceptance names the
+    // already-published verification unit (promotion equality closes above).
+  } else if (request.role_result !== undefined) {
+    assertRealVerificationRoleResult(gitRoot, request.role_result, {
+      stageId,
+      actionToken,
+      verdict,
+      candidatePlanRef,
+      planDigest,
+      authorityRefs: event.binding.authority_refs,
+      executionMode: event.binding.execution_mode,
+      expectedHead: request.expected_git_basis.head,
+    });
+  } else {
     const intake = context?.intake;
     if (intake === undefined) {
-      fail('INTAKE_REJECTED', `no flow/Host source intake context (transcript locator env + host) supplied for ${JSON.stringify(actionToken)} — the S11-B-T13 delivery-record cross-check is unaddressable (unaddressable is a typed no-write, never a skipped guard); no verification unit produced (PO-S11-B-20b)`);
+      fail('INTAKE_REJECTED', `no real Role Result carrier and no flow/Host source intake context (transcript locator env + host) supplied for ${JSON.stringify(actionToken)} — the source of this NORMAL Planning acceptance publish is absent (a receiver's account is never a source, and an unaddressable witness is a typed no-write rather than a skipped guard); no planning unit produced (PO-S68-B-03)`);
     }
     // S30-A-T01: the SOURCE identity is the schema-v2 four-tuple. The cycle is
     // NOT passed to the intake owner — it stays the Evidence subject / binding /
@@ -2727,7 +4943,22 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
       fail('INTAKE_REJECTED', `source intake admission rejected the flow-declared source event identity before any write (${judgment.code}: ${judgment.reason}) — typed no-write, no unit produced (PO-S11-B-20b)`);
     }
   }
-  const unitId = planningIdentity([stageId, cycle, candidatePlanRef, planDigest, actionToken, verdict]);
+  // (S111-A-T01) The NORMAL Planning acceptance is ONE formal result: its
+  // carrier identity IS the source identity digest — the same digest the PVR
+  // fact identity embeds. That is the re-readable carrier identity the exact
+  // reader uses to tell this shape apart from a historical acceptance unit.
+  //
+  // The HISTORICAL two-carrier acceptance keeps its `plan_acceptance`-qualified
+  // identity (two formal results of one source event need two identities), so
+  // already-published acceptance units stay readable and replayable unchanged.
+  const publishMode = (payload.publish_mode as string | undefined) ?? EVIDENCE_PUBLISH_DEFAULT_MODE;
+  const legacyAcceptanceSource = isNonEmptyString(payload.verification_result_ref);
+  const sourceIdentityParts = [stageId, cycle, candidatePlanRef, planDigest, actionToken, verdict];
+  const unitId = planningIdentity(
+    publishMode === EVIDENCE_PUBLISH_MODE_ACCEPTANCE && legacyAcceptanceSource
+      ? [...sourceIdentityParts, EVIDENCE_PUBLISH_ACCEPTANCE_UNIT_IDENTITY_TAG]
+      : sourceIdentityParts,
+  );
   const unitPath = deriveEvidenceUnitPath(subject, PLANNING_FAMILY_KEY, unitId);
 
   // IDEMPOTENCY / CONFLICT-IDENTITY GATE (PO-S11-A-11, F2/F3) — runs BEFORE
@@ -2799,6 +5030,12 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
         return noWriteResult(preCommitHead, `historical published-units relation closure failed (single owner ${error instanceof Error ? error.message : String(error)}) — typed no-write, never silently skipped`);
       }
     }
+    // (S57 runtime repair) No durable-side scope here: a HISTORICAL replay
+    // derives its canonical content over the published planning units of the
+    // unit's OWN add commit (a Planning dir carries no terminal), so no retained
+    // terminal is in its validated set and the exemption has nothing to decide.
+    // Passing none keeps the replay derivation byte-identical to the deployed
+    // unit it must reproduce.
     const canonical = derivePublishUnit(gitRoot, addCommit ?? preCommitHead, event, request, subject, unitPath, historicalEnvelopes);
     if (!canonical.ok) {
       return noWriteResult(preCommitHead, canonical.noWrite);
@@ -2806,14 +5043,26 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
     if (deployedSha !== canonical.contentSha256) {
       fail('CONFLICT_IDENTITY', `unit identity ${JSON.stringify(unitPath)} already carries content that is OWNER-ADMISSIBLE but NOT this source identity's complete closed published content (byte-exact canonical publish output differs: support/succession/facts/basis/provenance must equal the identity's actual published relations) — typed no-write`);
     }
-    return {
-      unit_path: unitPath,
-      commit_sha: preCommitHead,
-      pre_commit_head: preCommitHead,
-      changed_files: [unitPath],
-      content_sha256: deployedSha,
-      idempotent: true,
-    };
+    return attachCycleAnchor(
+      gitRoot,
+      {
+        unit_path: unitPath,
+        commit_sha: preCommitHead,
+        pre_commit_head: preCommitHead,
+        changed_files: [unitPath],
+        content_sha256: deployedSha,
+        idempotent: true,
+      },
+      cycle,
+      event.binding.authority_refs,
+    );
+  }
+
+  // (S100-B-T01 / PO-S100-B-01..02) A NEW planning identity under a stale
+  // transaction HEAD is still the existing write-safety refusal: only the
+  // byte-identical replay returned above may proceed from an earlier basis.
+  if (headMismatch) {
+    fail('HEAD_MISMATCH', `expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)} does not match current HEAD ${JSON.stringify(preCommitHead)} and this source identity is NOT a deployed byte-identical replay — a NEW publish must take the current HEAD (typed no-write before any write)`);
   }
 
 
@@ -2869,14 +5118,22 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
     fail('PLAN_BLOB_MISMATCH', `exact Plan blob ${preCommitHead}:${candidatePlanRef} SHA-256 does not match the publish basis (PO-S11-A-13)`);
 }
 
-  // PO-S11-B-11c (exact candidate basis): a VERIFICATION publish must bind
-  // the Plan basis to THE EXACT Git basis of THIS publish — the flow-declared
-  // `stage-plan` candidate boundary (expected_git_basis.head). A basis ref
-  // that is not the exact basis of this publish (old / wrong ref) is a typed
-  // no-write pre-write. (Replays returned idempotently above on their
-  // historical exact basis; only NEW identities reach this gate.)
-  if (publishMode === 'verification' && planBasis.ref !== request.expected_git_basis.head) {
-    fail('BASIS_MISMATCH', `verification publish basis ref ${JSON.stringify(planBasis.ref)} is not this publish's exact Git basis (expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)}) — the Plan basis must be the exact basis of THIS publish (PO-S11-B-11c), typed no-write before any write`);
+  // PO-S11-B-11c (exact candidate basis) + S100-B-T01 (contracts
+  // publish-basis-ancestor-replay / E2E-105): a VERIFICATION publish binds the
+  // Plan basis to THIS publish's history — the declared `basis[].ref` is the
+  // Plan baseline the SPV actually verified and may be an EARLIER commit than
+  // the transaction HEAD. Its blob digest already had to equal the declared
+  // plan_digest (above), and the exact blob at the transaction HEAD must still
+  // carry that same digest, so "Plan content unchanged from the verified basis
+  // to this publish" is proven by bytes, not by ref equality. An off-chain /
+  // unreachable basis ref stays a typed no-write. (Replays returned
+  // idempotently above on their historical basis; only NEW identities reach
+  // this gate.)
+  if (
+    planBasis.ref !== request.expected_git_basis.head &&
+    !isHistoryAncestor(gitRoot, planBasis.ref, request.expected_git_basis.head)
+  ) {
+    fail('BASIS_MISMATCH', `NORMAL Planning publish basis ref ${JSON.stringify(planBasis.ref)} is neither this publish's exact Git basis (expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)}) nor on its history — the Plan basis must be the verified Plan baseline of THIS publish (PO-S11-B-11c / contracts §9.1), typed no-write before any write`);
   }
 
   // Published-units-derived relation set (the same (stage, cycle) planning
@@ -2938,14 +5195,34 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
   // never resurrects an old generation into the derivation (the write-side
   // occupancy admission stays the first owner of the identity collision and
   // throws CONFLICT_IDENTITY exactly as before).
-  const wouldBeIdentity = sourceIdentityDigest([stageId, cycle, candidatePlanRef, planDigest, actionToken, verdict]);
+  // The durable FACT identity of this source event derives from the source
+  // identity parts ALONE (never from the unit identity above): the PVR/PA fact
+  // ids are the same in both publish phases of one source event.
+  const wouldBeIdentity = sourceIdentityDigest(sourceIdentityParts);
   const wouldBePvrId = `mes:fact:planning_verification_result:${wouldBeIdentity}`;
   const wouldBePaId = `mes:fact:plan_acceptance:${wouldBeIdentity}`;
   let planningCurrent: readonly MesFactEnvelope[];
+  // (SR-S42-R5-01 / PO-S42-A-03) The relation basis of THIS publish pass — the
+  // durable MES predecessors ∪ the published units, WITHOUT the closure carriers
+  // collected below. It is built by the SAME merge owner over the SAME two
+  // inputs (one prefix of the closure assembly's fold, so it can never disagree
+  // with the merged context or fail where the merge did not), and it is the ONLY
+  // input the relation closure may treat as a candidate.
+  let planningBasis: readonly MesFactEnvelope[] = [];
+  // (SR-S42-R5-01 / PO-S42-A-03) The READ-ONLY closure carriers this pass read:
+  // closure input only, never the relation basis.
+  let closureCarriers: readonly MesFactEnvelope[] = [];
+  // (S57 runtime repair / E2E-63 legacy-terminal supplement) The DURABLE-side
+  // identity set of THIS publish pass: exactly the MES snapshot facts read here
+  // (the store read the closure is validated against), handed to the unit
+  // derivation so the shared closure oracle can prove durable membership of a
+  // retained terminal. The ids THIS publish materializes are added there.
+  let durableFactIds: ReadonlySet<string> | undefined;
   try {
     const durable = readMesSnapshotFacts(gitRoot).filter(
       (fact) => fact.fact_id !== wouldBePvrId && fact.fact_id !== wouldBePaId,
     );
+    durableFactIds = new Set(durable.map((fact) => fact.fact_id));
     // (runtime-repair) The handler's "current open delivery cycle" resolution
     // must see the SAME closure carriers the request-cycle gate reads. The
     // bounded key set is exactly the cycles the planning facts ALREADY in this
@@ -2960,6 +5237,19 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
       preCommitHead,
       event.binding.authority_refs,
       [durable, publishedEnvelopes],
+      undefined,
+      undefined,
+      // (S86-A-T01 / PO-S86-A-11..13) The planning guard's own cycle identity
+      // input: the minimal durable `cycle_anchor` cycles of the durable snapshot
+      // this pass ALREADY read are named here as explicit bounded read
+      // addresses. A cycle a legal matching terminal already closed therefore
+      // stops looking OPEN once only its anchor survives the rotation — the
+      // terminal (and its declared same-cycle support) is read through the SAME
+      // collector and decided by the SAME `isCycleClosed`, never derived from
+      // the sources or the address metadata and never a key / subject.
+      durable
+        .filter((fact) => fact.fact_kind === 'cycle_anchor' && isNonEmptyString(fact.delivery_cycle_id))
+        .map((fact) => fact.delivery_cycle_id as string),
     );
     if (!closure.ok) {
       return noWriteResult(
@@ -2970,13 +5260,22 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
       );
     }
     planningCurrent = closure.context.facts;
+    planningBasis = mergeEvidenceViews(durable, publishedEnvelopes);
+    closureCarriers = closure.context.carriers;
   } catch (error) {
     return noWriteResult(
       preCommitHead,
       `planning publish cannot merge the durable MES predecessors with the published context (${error instanceof Error ? error.message : String(error)}) — typed no-write, never a silently empty or unmerged context`,
     );
   }
-  const derived = derivePublishUnit(gitRoot, preCommitHead, event, request, subject, unitPath, planningCurrent);
+  // (SR-S42-R5-01 / PO-S42-A-03) The handler keeps the MERGED context (its cycle
+  // resolution must see the same closure carriers the gate reads), while the
+  // relation closure gets the basis WITHOUT them and the carriers as its scoped
+  // closure input — the canonical `mes/transaction.ts` separation.
+  const derived = derivePublishUnit(gitRoot, preCommitHead, event, request, subject, unitPath, planningCurrent, durableFactIds, {
+    facts: planningBasis,
+    closureViews: closureCarriers,
+  });
   if (!derived.ok) {
     // claim-1 (source authenticity): a missing/unresolvable real Role/Brain
     // verification source is a typed failure BEFORE any write — never a
@@ -3003,14 +5302,19 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
   if (existing !== undefined) {
     const existingSha = sha256OfBuffer(existing);
     if (existingSha === contentSha256) {
-      return {
-        unit_path: unitPath,
-        commit_sha: preCommitHead,
-        pre_commit_head: preCommitHead,
-        changed_files: [unitPath],
-        content_sha256: contentSha256,
-        idempotent: true,
-      };
+      return attachCycleAnchor(
+        gitRoot,
+        {
+          unit_path: unitPath,
+          commit_sha: preCommitHead,
+          pre_commit_head: preCommitHead,
+          changed_files: [unitPath],
+          content_sha256: contentSha256,
+          idempotent: true,
+        },
+        cycle,
+        event.binding.authority_refs,
+      );
     }
     fail('CONFLICT_IDENTITY', `unit identity ${JSON.stringify(unitPath)} already carries DIFFERENT content at HEAD (same identity, different content no-write)`);
   }
@@ -3022,5 +5326,10 @@ const publishMode = (payload.publish_mode as string | undefined) ?? 'acceptance'
 
   // The shared transaction tail (controlled-purpose dirty gate + the single
   // Git mutator entry + post-commit re-read) is reused unchanged.
-  return writeCommitVerifyUnit(gitRoot, dirPrefix, unitPath, content, contentSha256, preCommitHead, PLANNING_FAMILY_KEY);
+  return attachCycleAnchor(
+    gitRoot,
+    writeCommitVerifyUnit(gitRoot, dirPrefix, unitPath, content, contentSha256, preCommitHead, PLANNING_FAMILY_KEY),
+    cycle,
+    event.binding.authority_refs,
+  );
 }

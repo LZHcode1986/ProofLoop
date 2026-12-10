@@ -35,12 +35,13 @@ import { EnvelopeValidationError } from '../envelope/mechanism';
 import type { EnvelopePayload } from '../envelope/mechanism';
 import {
   errorEnvelope,
+  isClosedJsonObject,
   okEnvelope,
   type CliCommand,
   type CliEnvelope,
+  type CliFinding,
   type CliRequestInput,
 } from './proofloop-common';
-
 // ---------------------------------------------------------------------------
 // Closed entry operations (machine-declared `envelope_entry_operations`).
 // ---------------------------------------------------------------------------
@@ -123,6 +124,32 @@ function isValidationErrorShape(error: unknown): boolean {
 }
 
 /**
+ * The already-constructed typed blocker a family may attach to its own
+ * validation error (`error.blocker` — e.g. the §3.4 `DISPATCH_INCOMPLETE`
+ * classification produced by `authority-contribution-message`).
+ *
+ * The adapter CARRIES it; it never re-classifies or re-words it. The CLI
+ * envelope's closed field set is untouched (no new finding code, no second
+ * error semantics): the payload travels on the existing `result` slot, exactly
+ * like the WOL two-column typed outcome (`outcomeEnvelope`) — `ok: false` plus a
+ * faithful structured result — so the failure response stays inside the closed
+ * envelope the dispatcher already prints.
+ */
+function attachedBlocker(error: unknown): Record<string, unknown> | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const blocker = (error as { blocker?: unknown }).blocker;
+  return typeof blocker === 'object' && blocker !== null && !Array.isArray(blocker)
+    ? (blocker as Record<string, unknown>)
+    : null;
+}
+
+/** Attach the family-classified blocker (if any) to a canonical failure envelope. */
+function withAttachedBlocker(envelope: CliEnvelope, error: unknown): CliEnvelope {
+  const blocker = attachedBlocker(error);
+  return blocker === null ? envelope : { ...envelope, result: blocker };
+}
+
+/**
  * Map a registry/entry failure onto the canonical CLI failure envelope:
  *  - `EnvelopeValidationError` (the closed entry + mechanism surface) already
  *    carries its own §7 code (RESULT_INVALID | RESULT_BINDING_MISMATCH) —
@@ -143,10 +170,17 @@ function isValidationErrorShape(error: unknown): boolean {
  *    code — never downgraded to RESULT_INVALID;
  *  - non-validation errors (real runtime faults; no validation shape, no
  *    binding code) stay RUNTIME.FAILURE — never masked as RESULT_INVALID.
+ *
+ * A family-classified refusal keeps travelling inside that SAME closed failure
+ * envelope: when the family attached its already-constructed typed blocker to the
+ * error (`error.blocker`), the adapter puts that payload on the existing
+ * `result` slot and leaves the code / message / finding set as they were — the
+ * caller reads the §3.4 `DISPATCH_INCOMPLETE` route_code + subtype from the one
+ * response the dispatcher prints, without a second error field system.
  */
 function envelopeFailure(command: CliCommand, error: unknown): CliEnvelope {
   if (error instanceof EnvelopeValidationError) {
-    return errorEnvelope(command, error.code, envelopeErrorMessage(error));
+    return withAttachedBlocker(errorEnvelope(command, error.code, envelopeErrorMessage(error)), error);
   }
   const record =
     typeof error === 'object' && error !== null ? (error as { code?: unknown; outcome?: unknown }) : null;
@@ -162,9 +196,85 @@ function envelopeFailure(command: CliCommand, error: unknown): CliEnvelope {
     return errorEnvelope(command, 'RESULT_BINDING_MISMATCH', envelopeErrorMessage(error));
   }
   if (code === 'RESULT_INVALID' || isValidationErrorShape(error)) {
-    return errorEnvelope(command, 'RESULT_INVALID', envelopeErrorMessage(error));
+    return withAttachedBlocker(errorEnvelope(command, 'RESULT_INVALID', envelopeErrorMessage(error)), error);
   }
   return errorEnvelope(command, 'RUNTIME.FAILURE', envelopeErrorMessage(error));
+}
+
+// ---------------------------------------------------------------------------
+// Entry-layer shape findings (S94-E-T01 / PO-S94-E-01)
+// ---------------------------------------------------------------------------
+
+/** The entry's own USAGE finding for the closed `kind` request field. */
+function missingKindFinding(): CliFinding {
+  return { code: 'USAGE', message: 'envelope <construct|validate> requires the closed "kind" request field' };
+}
+
+/** The entry's own USAGE finding for the `payload` request field. */
+function missingPayloadFinding(operation: string | null): CliFinding {
+  return { code: 'USAGE', message: `envelope ${operation} requires the "payload" request field` };
+}
+
+/**
+ * (S94-E-T01 / PO-S94-E-01; contracts §1.1「同一对象报全」) The `envelope`
+ * entry's OWN request layer, collected in the entry's existing order from the
+ * RAW request object: the closed `kind` presence and the `payload` presence.
+ * The findings reuse the exact refusal text of the command path. A non-string
+ * `kind` / non-object `payload` is the request-root layer's own type finding
+ * (its members are never guessed), so only a TRULY missing / empty field is
+ * reported here.
+ */
+export function collectEnvelopePresenceFindings(
+  command: CliCommand,
+  record: Record<string, unknown>,
+): readonly CliFinding[] {
+  const findings: CliFinding[] = [];
+  const kind = record.kind;
+  if (kind === undefined || (typeof kind === 'string' && kind.length === 0)) {
+    findings.push(missingKindFinding());
+  }
+  if (record.payload === undefined) findings.push(missingPayloadFinding(command.operation));
+  return findings;
+}
+
+/**
+ * The `envelope` entry's family payload layer through the SAME registry entry
+ * the command uses. Only addressable with a usable `kind` and an object
+ * `payload`; the failure is mapped by the SAME `envelopeFailure` owner, so an
+ * assembled refusal carries exactly the command path's code and text.
+ */
+export function collectEnvelopePayloadFindings(
+  command: CliCommand,
+  record: Record<string, unknown>,
+): readonly CliFinding[] {
+  const kind = record.kind;
+  const payload = record.payload;
+  if (typeof kind !== 'string' || kind.length === 0 || !isClosedJsonObject(payload)) return [];
+  try {
+    envelopeEntry(command.operation, kind, payload);
+    return [];
+  } catch (error) {
+    return envelopeFailure(command, error).findings;
+  }
+}
+
+/**
+ * (S94-E-T01 / PO-S94-E-01; contracts §1.1「同一对象报全」) The `envelope`
+ * entry's OWN request layers for the common rejection assembly, in the entry's
+ * existing order. Both layers are fields of the SAME request object, so the
+ * family payload layer is collected only while the refusal is ALREADY certain
+ * (an earlier finding exists). With a clean request the unchanged command path
+ * stays the reporter, so a single family error keeps its pre-patch response byte
+ * for byte — including the family-attached typed blocker on the result slot.
+ */
+export function collectEnvelopeRequestShapeFindings(
+  command: CliCommand,
+  record: Record<string, unknown>,
+  alreadyRejected: boolean,
+): readonly CliFinding[] {
+  const presence = collectEnvelopePresenceFindings(command, record);
+  if (presence.length === 0 && !alreadyRejected) return presence;
+  return [...presence, ...collectEnvelopePayloadFindings(command, record)];
 }
 
 /**
@@ -202,10 +312,12 @@ export function runEnvelopeDomain(
     );
   }
   if (request.kind === undefined || typeof request.kind !== 'string' || request.kind.length === 0) {
-    return errorEnvelope(command, 'USAGE', 'envelope <construct|validate> requires the closed "kind" request field');
+    const finding = missingKindFinding();
+    return errorEnvelope(command, finding.code, finding.message);
   }
   if (request.payload === undefined) {
-    return errorEnvelope(command, 'USAGE', `envelope ${command.operation} requires the "payload" request field`);
+    const finding = missingPayloadFinding(command.operation);
+    return errorEnvelope(command, finding.code, finding.message);
   }
   try {
     const envelope = envelopeEntry(command.operation, request.kind, request.payload);

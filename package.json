@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b packages/kernel packages/runtime"
+    "build": "tsc -b --force packages/kernel packages/runtime"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

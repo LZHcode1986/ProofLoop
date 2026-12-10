@@ -1,7 +1,7 @@
 /**
  * Deterministic Git boundary closure for the public `proofloop boundary close`
  * command (the Boundary CLI architecture blueprint,
- * Part B §4–§7; .agents/contracts/brain/commit-boundary.md is the semantic
+ * Part B §4–§7; .agents/contracts/brain/automation/commit-boundary.md is the semantic
  * source for per-type scope and canonical commit messages).
  *
  * This module owns only mechanical Git facts and writes. Brain decides when a
@@ -29,6 +29,7 @@ export const BOUNDARY_TYPES = [
   'baseline-authority',
   'stage-plan',
   'artifact-archive',
+  'map-archive',
   'slice-output',
   'authority-update',
   'workflow-contract-update',
@@ -39,6 +40,72 @@ export const BOUNDARY_TYPES = [
 ] as const;
 
 export type BoundaryType = (typeof BOUNDARY_TYPES)[number];
+
+/**
+ * (S100-F-T01 / PO-S100-F-01; STATIC-40) The `expected_worktree` TARGET of every
+ * boundary type — this module is the Git request owner, so the declaration of
+ * "which worktree does this request's mechanical transaction run in" lives here
+ * and nowhere else. The record is TOTAL over `BoundaryType`: adding a boundary
+ * type is a compile error until its target is declared, so no second list can
+ * drift.
+ *
+ * `ownership` is the closed ownership axis (the query renders the target per
+ * kind, the CLI target validator consumes the same declaration instead of
+ * keeping its own worktree-targeted set); `diagnostic_label` is the ownership
+ * phrase a wrong-side refusal must name, and `expected_worktree` is the
+ * operator-facing meaning of the field for that shape.
+ */
+export type BoundaryExpectedWorktreeOwnership =
+  | 'primary-project-root'
+  | 'slice-lane-worktree'
+  | 'prototype-lane-worktree';
+
+export interface BoundaryExpectedWorktreeTarget {
+  readonly ownership: BoundaryExpectedWorktreeOwnership;
+  /** Ownership phrase a wrong-side refusal names (never re-typed at the refusal). */
+  readonly diagnostic_label: string;
+  /** Operator-facing meaning of `expected_worktree` for this boundary type. */
+  readonly expected_worktree: string;
+}
+
+const PRIMARY_PROJECT_ROOT_TARGET: BoundaryExpectedWorktreeTarget = {
+  ownership: 'primary-project-root',
+  diagnostic_label: 'the canonical Project Root (主仓)',
+  expected_worktree:
+    'expected_worktree 的目标归属是主仓（canonical Project Root）：普通 boundary 的机械事务在主仓执行；该字段可省略或必须为 "."，任何其它目标在写前 typed 拒绝',
+};
+const SLICE_LANE_TARGET: BoundaryExpectedWorktreeTarget = {
+  ownership: 'slice-lane-worktree',
+  diagnostic_label: 'the canonical Slice lane worktree',
+  expected_worktree:
+    'expected_worktree 的目标是 canonical Slice lane worktree（同一 Git common repository 的 linked worktree）：必须显式给出，且等于本 boundary 自己 stage 与 slice 的 lane .proofloop/worktrees/<stage>-<slice>；其它 lane 或缺少该字段在写前 typed 拒绝',
+};
+const PROTOTYPE_LANE_TARGET: BoundaryExpectedWorktreeTarget = {
+  ownership: 'prototype-lane-worktree',
+  diagnostic_label: 'the Prototype lane worktree',
+  expected_worktree:
+    'expected_worktree 的目标是 Prototype lane worktree（同一 Git common repository）：必须显式给出且位于 .proofloop/worktrees/prototype- 之下；其它目标或缺少该字段在写前 typed 拒绝',
+};
+
+/**
+ * Held by reference (never a copy, never frozen — the same discipline as the
+ * other owner constants in this module): the query and the CLI target
+ * validator both read THIS declaration at call time, so a re-bound declaration
+ * moves both answers together.
+ */
+export const BOUNDARY_EXPECTED_WORKTREE_TARGETS: Readonly<Record<BoundaryType, BoundaryExpectedWorktreeTarget>> = {
+  'baseline-authority': PRIMARY_PROJECT_ROOT_TARGET,
+  'stage-plan': PRIMARY_PROJECT_ROOT_TARGET,
+  'artifact-archive': PRIMARY_PROJECT_ROOT_TARGET,
+  'map-archive': PRIMARY_PROJECT_ROOT_TARGET,
+  'slice-output': SLICE_LANE_TARGET,
+  'authority-update': PRIMARY_PROJECT_ROOT_TARGET,
+  'workflow-contract-update': PRIMARY_PROJECT_ROOT_TARGET,
+  'prototype-checkpoint': PROTOTYPE_LANE_TARGET,
+  'stage-close': PRIMARY_PROJECT_ROOT_TARGET,
+  'direct-fix': PRIMARY_PROJECT_ROOT_TARGET,
+  'runtime-repair': PRIMARY_PROJECT_ROOT_TARGET,
+};
 
 export interface BoundaryCloseRequest {
   readonly boundary_type: BoundaryType;
@@ -68,17 +135,72 @@ export interface BoundaryCloseRequest {
   readonly other_slice_declared_files?: readonly string[];
   readonly paths?: readonly string[];
   readonly description?: string;
-  /**
-   * Full-Stage cross-directory archive cycle-key (artifact-archive ONLY). When
-   * present, the staged rename set must cover EXACTLY the complete tracked
-   * inventory of `delivery/stages/<stage>/**` renamed (same relative suffix)
-   * into `delivery/archive/<archive_cycle_key>/<stage>/**` — the ONE
-   * controlled archive transaction (Runtime-internal git mv batch; see
-   * stage-archive.ts). Absent = the legacy Brain-pre-staged single same-Stage
-   * rename. Any other boundary type → REQUEST_INVALID.
-   */
-  readonly archive_cycle_key?: string;
   readonly expected_branch?: string;
+}
+
+/** One Task's declared module scope inside the accepted Plan's Slice. */
+export interface BoundaryPlanTaskScope {
+  readonly code_paths: readonly string[];
+  readonly test_paths: readonly string[];
+}
+
+/**
+ * The Runtime-derived module scope of ONE Slice (accepted Plan per-Task
+ * `execution_scope`). Derived facts only — never a caller-declared value.
+ */
+export interface BoundaryPlanScope {
+  /**
+   * Union of this Slice's per-Task `code_paths` + `test_paths`: the TOLERANCE
+   * basis (a dirty path inside it but outside the declared Work Packet `paths`
+   * is the recorded one-level crossing) and the level-2 refusal boundary.
+   */
+  readonly slice_roots: readonly string[];
+  /** Per-Task module scope of this Slice — the level-1 attribution evidence. */
+  readonly task_scopes: Readonly<Record<string, BoundaryPlanTaskScope>>;
+}
+
+/**
+ * Runtime-derived boundary inputs (S62-D-T01). These are NEVER part of the
+ * public request face: the caller cannot declare them, and the Runtime derives
+ * them from the durable lane Work / accepted Plan facts it owns.
+ */
+export interface BoundaryCloseOptions {
+  /**
+   * `slice-output` ONLY: the accepted Plan's module scope of this Slice.
+   * It (a) bounds the tolerated dirty scope (tolerance only — the commit set is
+   * never widened by it), and (b) lets the Runtime DERIVE the committable
+   * declaration face from the actual dirty set when the caller supplies no
+   * `paths` (the derived face is `dirty ∩ slice_roots`).
+   */
+  readonly plan_scope?: BoundaryPlanScope;
+  /**
+   * `slice-output` ONLY: the pre-freeze durable CV PASS precheck
+   * (contracts §4.4 `slice-output-cv-pass-precheck` / E2E-106).
+   *
+   * The public adapter supplies it from the SAME `slice-output-derivation` owner
+   * that resolved this lane's durable Work (that module owns the read set + the
+   * controlled-basis derivation; the boundary engine cannot import the CV basis
+   * owner without a module cycle). The engine invokes it EXACTLY ONCE, after the
+   * committable face is resolved and BEFORE any staging / commit, and it is
+   * ABSENT for a lane with no durable Work, so historical / pure-Git fixtures
+   * keep the original behavior byte for byte. The thunk is read-only: it must
+   * write neither MES nor Git and refuses with its own typed no-write.
+   */
+  readonly cv_pass_precheck?: () => void;
+}
+
+/**
+ * Structured record of ONE tolerated (level-1) out-of-scope dirty path: it lies
+ * inside this Slice's accepted-Plan module scope of ANOTHER Task, so it is not
+ * committed, but the result names the exact path and the module evidence that
+ * tolerates it.
+ */
+export interface BoundaryPlanScopeCrossing {
+  readonly path: string;
+  /** Owning Task ids of the SAME Slice whose module scope contains `path`. */
+  readonly task_ids: readonly string[];
+  /** The matching module roots (their `execution_scope` evidence). */
+  readonly module_roots: readonly string[];
 }
 
 export interface BoundaryCloseResult {
@@ -90,6 +212,14 @@ export interface BoundaryCloseResult {
   readonly dirty_after: boolean;
   /** Dirty paths explicitly tolerated and left uncommitted. */
   readonly tolerated_paths: readonly string[];
+  /**
+   * `slice-output` ONLY, present exactly when the Runtime derived this Slice's
+   * accepted-Plan module scope: every tolerated (level-1) dirty path with its
+   * owning-Task module evidence. The tolerated set is EMPTY when nothing was
+   * tolerated. Absent for every other boundary type and for a lane whose Plan
+   * scope is not durably derivable (old generation Plan / no durable Work).
+   */
+  readonly plan_scope_crossings?: readonly BoundaryPlanScopeCrossing[];
 }
 
 export type GitBoundaryErrorCode =
@@ -105,7 +235,13 @@ export type GitBoundaryErrorCode =
   | 'BOUNDARY.COMMIT_FAILED'
   | 'BOUNDARY.POST_COMMIT_INVALID'
   | 'BOUNDARY.SLICE_POLICY_REQUIRED'
-  | 'BOUNDARY.SLICE_POLICY_INVALID';
+  | 'BOUNDARY.SLICE_POLICY_INVALID'
+  // (S100-D-T02 / PO-S100-D-02; contracts §4.4 `slice-output-cv-pass-precheck`)
+  // The `slice-output` candidate freeze requires the ONE trustworthy current
+  // durable CV PASS on the SAME controlled basis the freeze would commit. This is
+  // the boundary engine's OWN typed refusal (business precondition, not a
+  // malformed request) and the single member this check adds to the closed set.
+  | 'BOUNDARY.CV_PASS_REQUIRED';
 
 export class GitBoundaryError extends Error {
   public readonly code: GitBoundaryErrorCode;
@@ -143,20 +279,34 @@ const GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/@-]*$/;
 const CANDIDATE_REF_PREFIX = 'proofloop';
 /** Read-only archive root: only the controlled artifact-archive transaction may write it. */
 const ARCHIVE_ROOT = 'delivery/archive';
-/** Canonical archive cycle-key path segment (full-Stage cross-directory archive only). */
-const ARCHIVE_CYCLE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/**
+ * Legacy ADR-044 Map archive root (tech-spec contracts §6 / §6.1): the
+ * generation-directory form `<root>/<cycle-key>/project-stage-map.md` is a
+ * READ-ONLY historical snapshot. It is NOT part of the current generation set
+ * (ADR-045), it produces no new files, and NO boundary type may write it.
+ */
+export const MAP_ARCHIVE_LEGACY_ROOT = 'delivery/stage-map-archive';
+/**
+ * Current Map archive face (ADR-045 / commit-boundary.md): the controlled
+ * `map-archive` pure-rename destination is
+ * `delivery/archive/project-stage-map-<NN>.md`, `<NN>` two-digit zero-padded,
+ * starting at `01` and incremented by exactly one per rotation.
+ */
+export const MAP_ARCHIVE_PATH_RE = /^delivery\/archive\/project-stage-map-(\d{2})\.md$/;
 /** Boundary types whose canonical commit message embeds ids/digests, not a free-form description. */
-const ID_MESSAGE_TYPES: ReadonlySet<BoundaryType> = new Set([
+export const ID_MESSAGE_TYPES: ReadonlySet<BoundaryType> = new Set([
   'baseline-authority',
   'stage-plan',
   'artifact-archive',
+  'map-archive',
   'slice-output',
   'stage-close',
 ]);
 
 /** Boundary types whose exact commit set is declared by the request `paths`. */
-const EXACT_PATH_TYPES: ReadonlySet<BoundaryType> = new Set([
+export const EXACT_PATH_TYPES: ReadonlySet<BoundaryType> = new Set([
   'artifact-archive',
+  'map-archive',
   'authority-update',
   'workflow-contract-update',
   'prototype-checkpoint',
@@ -165,12 +315,72 @@ const EXACT_PATH_TYPES: ReadonlySet<BoundaryType> = new Set([
 ]);
 
 /** Boundary types that must declare a canonical stage id. */
-const STAGE_REQUIRED_TYPES: ReadonlySet<BoundaryType> = new Set([
+export const STAGE_REQUIRED_TYPES: ReadonlySet<BoundaryType> = new Set([
   'stage-plan',
   'artifact-archive',
   'slice-output',
   'stage-close',
 ]);
+
+/**
+ * ONE boundary request-root field's presence rule (S91-F-T01 / PO-S91-F-01;
+ * contracts §1.1 `cli-shape-visibility-contract` — the per-kind required /
+ * forbidden two columns).
+ *
+ * This is the DECLARATIVE mirror of the conditions the request validator in
+ * this module already applies: it changes NO validation behaviour, and it holds
+ * the owner constants BY REFERENCE (never a copy), so a mutated constant moves
+ * the rendered column. `field` names a `BoundaryCloseRequest` field; a field
+ * with no rule keeps the owner-decides (`conditional`) verdict.
+ */
+export interface BoundaryRequestFieldPresenceRule {
+  readonly field: string;
+  /** REQUIRED for the members of any of these LIVE owner constants. */
+  readonly required_sets?: readonly ReadonlySet<BoundaryType>[];
+  /** REQUIRED for exactly these kinds (an explicit validator condition). */
+  readonly required_types?: readonly BoundaryType[];
+  /** REQUIRED for every kind that is NOT a member of any of these LIVE owner constants. */
+  readonly required_except_sets?: readonly ReadonlySet<BoundaryType>[];
+  /** FORBIDDEN for the members of any of these LIVE owner constants. */
+  readonly forbidden_sets?: readonly ReadonlySet<BoundaryType>[];
+  /** FORBIDDEN for exactly these kinds (an explicit validator condition). */
+  readonly forbidden_types?: readonly BoundaryType[];
+  /** FORBIDDEN for every kind that is NOT one of these kinds. */
+  readonly forbidden_except_types?: readonly BoundaryType[];
+  /** REQUIRED regardless of the boundary kind. */
+  readonly required_always?: boolean;
+  /** FORBIDDEN regardless of the boundary kind. */
+  readonly forbidden_always?: boolean;
+}
+
+/**
+ * The boundary request-root presence columns (必填 / 禁填), derived from the
+ * SAME owner constants the validator reads plus that validator's own per-type
+ * conditions:
+ *   - `STAGE_REQUIRED_TYPES` / `EXACT_PATH_TYPES` / `ID_MESSAGE_TYPES` members;
+ *   - the closed `map-archive` request face (expected_head + expected_branch
+ *     required; stage / slice / description / tolerated_paths forbidden);
+ *   - the `slice-output` face (slice + expected_head + attempt_scope required;
+ *     tolerated_paths forbidden);
+ *   - `prototype-checkpoint` (expected_branch required);
+ *   - `attempt_scope` / `other_slice_declared_files` stay slice-output ONLY;
+ *   - `archive_cycle_key` is not part of ANY request face.
+ * Requiredness of the fields OUTSIDE these two columns, and any per-request
+ * refinement, stays the owner validator's judgment — the query says so.
+ */
+export const BOUNDARY_REQUEST_FIELD_PRESENCE_RULES: readonly BoundaryRequestFieldPresenceRule[] = [
+  { field: 'boundary_type', required_always: true },
+  { field: 'stage', required_sets: [STAGE_REQUIRED_TYPES], forbidden_types: ['map-archive'] },
+  { field: 'slice', required_types: ['slice-output'], forbidden_types: ['map-archive'] },
+  { field: 'expected_head', required_types: ['slice-output', 'map-archive'] },
+  { field: 'expected_branch', required_types: ['prototype-checkpoint', 'map-archive'] },
+  { field: 'attempt_scope', required_types: ['slice-output'], forbidden_except_types: ['slice-output'] },
+  { field: 'other_slice_declared_files', forbidden_except_types: ['slice-output'] },
+  { field: 'tolerated_paths', forbidden_types: ['slice-output', 'map-archive'] },
+  { field: 'paths', required_sets: [EXACT_PATH_TYPES] },
+  { field: 'description', required_except_sets: [ID_MESSAGE_TYPES], forbidden_sets: [ID_MESSAGE_TYPES] },
+  { field: 'archive_cycle_key', forbidden_always: true },
+];
 
 function fail(code: GitBoundaryErrorCode, message: string): never {
   throw new GitBoundaryError(code, message);
@@ -364,36 +574,41 @@ function hasStagedIndex(entries: readonly StatusEntry[]): boolean {
   return entries.some((entry) => entry.index !== ' ' && entry.index !== '?');
 }
 
-function pathWithin(relative: string, base: string): boolean {
+export function pathWithin(relative: string, base: string): boolean {
   return relative === base || relative.startsWith(`${base.replace(/\/$/, '')}/`);
 }
 
+/** Root-bound / non-protected / duplicate-free normalisation of ONE path list. */
+function normalizeSliceOutputPaths(root: string, values: readonly string[], label: string): string[] {
+  const normalized = values.map((value, index) => relativePath(root, value, `${label}[${index}]`));
+  if (new Set(normalized).size !== normalized.length) {
+    fail('BOUNDARY.SLICE_POLICY_INVALID', `slice-output ${label} must be duplicate-free`);
+  }
+  return normalized;
+}
+
 /**
- * Slice-output Work Packet path policy (P0 interleaved isolation).
+ * THE single authoritative Slice-policy check over the FINAL committable face
+ * and the tolerated other-Slice list.
  *
- * Every committable path (`paths`) and every tolerated other-Slice path
- * (`other_slice_declared_files`) is canonical, root-bound and never
- * protected (via `relativePath`); each list is duplicate-free; and the two
+ * Every committable path and every tolerated other-Slice path is canonical,
+ * root-bound and never protected; each list is duplicate-free; and the two
  * lists are mutually NON-OVERLAPPING — a prefix overlap would silently widen
  * the tolerated scope into the committable scope, so it fails closed with
  * `BOUNDARY.SLICE_POLICY_INVALID` before any Git write.
  *
- * `paths` is required for slice-output (`BOUNDARY.SLICE_POLICY_REQUIRED`).
+ * It is called exactly ONCE per boundary, after the face is resolved (declared
+ * `paths`, or the Runtime-derived `dirty ∩ accepted-Plan Slice scope`) and
+ * before any staging, so BOTH input paths pass through the same rules and no
+ * route can bypass them.
  */
-function assertSliceOutputPolicy(request: BoundaryCloseRequest, root: string): void {
-  if (request.paths === undefined || request.paths.length === 0) {
-    fail('BOUNDARY.SLICE_POLICY_REQUIRED', 'slice-output requires a declared Work Packet allowed scope (paths)');
-  }
-  const committable = request.paths.map((value, index) => relativePath(root, value, `paths[${index}]`));
-  if (new Set(committable).size !== committable.length) {
-    fail('BOUNDARY.SLICE_POLICY_INVALID', 'slice-output paths must be duplicate-free');
-  }
-  const tolerated = (request.other_slice_declared_files ?? []).map((value, index) =>
-    relativePath(root, value, `other_slice_declared_files[${index}]`),
-  );
-  if (new Set(tolerated).size !== tolerated.length) {
-    fail('BOUNDARY.SLICE_POLICY_INVALID', 'slice-output other_slice_declared_files must be duplicate-free');
-  }
+function assertSliceOutputFacePolicy(
+  root: string,
+  face: readonly string[],
+  toleratedRaw: readonly string[],
+): void {
+  const committable = normalizeSliceOutputPaths(root, face, 'committable');
+  const tolerated = normalizeSliceOutputPaths(root, toleratedRaw, 'other_slice_declared_files');
   for (const value of committable) {
     for (const base of tolerated) {
       if (pathWithin(value, base) || pathWithin(base, value)) {
@@ -403,6 +618,40 @@ function assertSliceOutputPolicy(request: BoundaryCloseRequest, root: string): v
         );
       }
     }
+  }
+}
+
+/**
+ * Pre-Git Slice-policy input gate (sequential, no `return` branching): `paths`
+ * is required (`BOUNDARY.SLICE_POLICY_REQUIRED`) unless a durably identifiable
+ * lane lets the Runtime derive the committable face from the actual dirty set,
+ * and ONLY the input shapes of the caller-supplied lists are normalised here
+ * (root-bound / non-protected / duplicate-free) so a malformed policy fails
+ * before any Git access. The overlapping rule needs the resolved face and runs
+ * in the single authoritative check above, before staging.
+ */
+function assertSliceOutputPolicy(
+  request: BoundaryCloseRequest,
+  root: string,
+  options?: BoundaryCloseOptions,
+): void {
+  const tolerated = request.other_slice_declared_files ?? [];
+  const declaredPaths =
+    request.paths === undefined || request.paths.length === 0 ? undefined : request.paths;
+  if (declaredPaths === undefined && options?.plan_scope === undefined) {
+    fail('BOUNDARY.SLICE_POLICY_REQUIRED', 'slice-output requires a declared Work Packet allowed scope (paths)');
+  }
+  // Sequential, never `return`-branched. A DECLARED face is fully knowable
+  // before any Git access, so it is validated here in full (shape + overlap) —
+  // a malformed declared policy still fails closed without any Git inspection.
+  // With an omitted `paths` only the tolerated list's shape can be checked
+  // here; the resolved derived face is then validated by the SAME authoritative
+  // call before staging.
+  if (declaredPaths !== undefined) {
+    assertSliceOutputFacePolicy(root, declaredPaths, tolerated);
+  }
+  if (declaredPaths === undefined) {
+    normalizeSliceOutputPaths(root, tolerated, 'other_slice_declared_files');
   }
 }
 
@@ -443,22 +692,117 @@ function requireToleratedPaths(request: BoundaryCloseRequest, root: string): str
   return values.sort();
 }
 
-/** Approved authority roots (commit-boundary.md authority-update scope). */
-const AUTHORITY_ROOTS: readonly string[] = ['PRD.md', 'progress.md', 'tech-spec'];
+/**
+ * Approved authority roots (commit-boundary.md authority-update scope).
+ *
+ * The approved set has two faces: the canonical Authority Pack
+ * (`CANONICAL_AUTHORITY_ROOTS`) and the governance record face
+ * (`GOVERNANCE_RECORD_ROOTS`). `authority-context.md` is the governance record
+ * face — the PRD Context ledger that `workflow.md` pairs with `PRD.md` — and
+ * `progress.md` is the human-readable progress projection; both travel in the
+ * Authority Pack but are records (`tech-spec/contracts.md` §6.0), not authority.
+ *
+ * The four members below are the ONLY literal definition of the approved set:
+ * the authority-update face and the baseline-authority prefix face consume
+ * `APPROVED_ROOTS`, and runtime-repair extends it instead of repeating it.
+ */
+const CANONICAL_AUTHORITY_ROOTS: readonly string[] = ['PRD.md', 'tech-spec'];
+const GOVERNANCE_RECORD_ROOTS: readonly string[] = ['authority-context.md', 'progress.md'];
+/** The one approved-root set shared by the authority-update and baseline-authority faces. */
+const APPROVED_ROOTS: readonly string[] = [...CANONICAL_AUTHORITY_ROOTS, ...GOVERNANCE_RECORD_ROOTS];
 
 /** Canonical Project Stage Map path (commit-boundary.md stage-plan scope). */
 export const CANONICAL_STAGE_MAP_PATH = 'delivery/project-stage-map.md';
 
-/** runtime-repair forbidden roots: Stage artifacts, authority documents and agent configuration. */
+/** runtime-repair forbidden roots: Stage artifacts, the approved roots above and agent configuration. */
 const RUNTIME_REPAIR_DENIED_ROOTS: readonly string[] = [
   'delivery',
-  'PRD.md',
-  'progress.md',
-  'tech-spec',
+  ...APPROVED_ROOTS,
   '.agents',
   '.opencode',
   '.pi',
 ];
+
+/**
+ * Type guard over the single-writer planning surfaces (commit-boundary.md
+ * "Canonical Stage Map path and archive root are type-guarded"):
+ *
+ *  - the canonical Map path is requested ONLY by `stage-plan` (the Planner
+ *    content face) and `map-archive` (as the pure-rename source); every other
+ *    type is refused, which mechanically closes the second-writer face;
+ *  - the legacy `delivery/stage-map-archive/**` root is READ-ONLY for every
+ *    type (a historical snapshot outside the current generation set);
+ *  - the current archive face `delivery/archive/project-stage-map-<NN>.md` is
+ *    READ-ONLY for every type except the `map-archive` rename destination.
+ *
+ * The judgement is mechanical (`BOUNDARY.SCOPE_VIOLATION`, no Git access) and
+ * runs for EVERY boundary type before any staging or commit.
+ */
+function assertMapSurfaceTypeGuard(type: BoundaryType, paths: readonly string[]): void {
+  for (const value of paths) {
+    if (value === CANONICAL_STAGE_MAP_PATH && type !== 'stage-plan' && type !== 'map-archive') {
+      fail(
+        'BOUNDARY.SCOPE_VIOLATION',
+        `${type} boundary cannot write the canonical Project Stage Map ${CANONICAL_STAGE_MAP_PATH}: only stage-plan (content face) and map-archive (rename source) may`,
+      );
+    }
+    if (pathWithin(value, MAP_ARCHIVE_LEGACY_ROOT)) {
+      fail(
+        'BOUNDARY.SCOPE_VIOLATION',
+        `${type} boundary cannot write the read-only legacy Map archive root ${MAP_ARCHIVE_LEGACY_ROOT}: ${value}`,
+      );
+    }
+    if (MAP_ARCHIVE_PATH_RE.test(value) && type !== 'map-archive') {
+      fail(
+        'BOUNDARY.SCOPE_VIOLATION',
+        `${type} boundary cannot write the read-only Map archive face ${ARCHIVE_ROOT}/project-stage-map-<NN>.md: ${value}`,
+      );
+    }
+  }
+}
+
+/**
+ * Closed `map-archive` request face (commit-boundary.md): EXACTLY two `paths`,
+ * in this order — the canonical Map rename source, then
+ * `delivery/archive/project-stage-map-<NN>.md`. `<NN>` is two-digit
+ * zero-padded, starts at `01` and increments by one per rotation; it travels
+ * only inside the destination path and the commit message (no request field,
+ * no pointer).
+ */
+function mapArchiveDestination(request: BoundaryCloseRequest): { readonly path: string; readonly number: number } {
+  const paths = request.paths;
+  if (paths === undefined || paths.length !== 2) {
+    fail(
+      'BOUNDARY.REQUEST_INVALID',
+      'map-archive requires exactly two paths: the canonical Map source followed by the archive destination',
+    );
+  }
+  if (paths[0] !== CANONICAL_STAGE_MAP_PATH) {
+    fail(
+      'BOUNDARY.REQUEST_INVALID',
+      `map-archive path[0] must be the canonical Map source ${CANONICAL_STAGE_MAP_PATH}, received ${JSON.stringify(paths[0])}`,
+    );
+  }
+  const destination = paths[1];
+  if (typeof destination !== 'string') {
+    fail('BOUNDARY.REQUEST_INVALID', 'map-archive path[1] must be the archive destination path');
+  }
+  const match = MAP_ARCHIVE_PATH_RE.exec(destination);
+  if (match === null) {
+    fail(
+      'BOUNDARY.REQUEST_INVALID',
+      `map-archive path[1] must be ${ARCHIVE_ROOT}/project-stage-map-<NN>.md (<NN> two-digit zero-padded), received ${JSON.stringify(destination)}`,
+    );
+  }
+  const number = Number(match[1]);
+  if (!Number.isInteger(number) || number < 1) {
+    fail(
+      'BOUNDARY.REQUEST_INVALID',
+      `map-archive <NN> must be a two-digit zero-padded rotation number starting at 01, received ${JSON.stringify(match[1])}`,
+    );
+  }
+  return { path: destination, number };
+}
 
 /**
  * Per-type containment policy over the declared exact paths (blueprint §6 +
@@ -467,13 +811,14 @@ const RUNTIME_REPAIR_DENIED_ROOTS: readonly string[] = [
  * (.git/** and .proofloop/** trees) always applies on top for every type.
  */
 function assertExactTypeScope(request: BoundaryCloseRequest, declared: readonly string[]): void {
+  assertMapSurfaceTypeGuard(request.boundary_type, declared);
   switch (request.boundary_type) {
     case 'authority-update':
       for (const value of declared) {
-        if (!AUTHORITY_ROOTS.some((base) => pathWithin(value, base))) {
+        if (!APPROVED_ROOTS.some((base) => pathWithin(value, base))) {
           fail(
             'BOUNDARY.SCOPE_VIOLATION',
-            `authority-update paths are limited to approved authority roots (${AUTHORITY_ROOTS.join(', ')}): ${value}`,
+            `authority-update paths are limited to approved authority roots (${APPROVED_ROOTS.join(', ')}): ${value}`,
           );
         }
       }
@@ -509,6 +854,12 @@ function assertExactTypeScope(request: BoundaryCloseRequest, declared: readonly 
         }
       }
       return;
+    case 'map-archive':
+      // The request face is closed by mapArchiveDestination(): exactly the two
+      // canonical paths (rename source then the numbered archive destination).
+      // Nothing else may travel in `paths` for this type.
+      mapArchiveDestination(request);
+      return;
     default:
       return;
   }
@@ -520,7 +871,7 @@ function prefixScope(request: BoundaryCloseRequest): readonly string[] {
   const stage = validateStage(request.stage, STAGE_REQUIRED_TYPES.has(type));
   switch (type) {
     case 'baseline-authority':
-      return ['PRD.md', 'progress.md', 'tech-spec'];
+      return APPROVED_ROOTS;
     case 'stage-plan':
       return [`delivery/stages/${stage as string}`, CANONICAL_STAGE_MAP_PATH];
     case 'stage-close':
@@ -545,11 +896,14 @@ function requestedPaths(
   request: BoundaryCloseRequest,
   root: string,
   actual: readonly string[],
+  options?: BoundaryCloseOptions,
 ): string[] {
   if (EXACT_PATH_TYPES.has(request.boundary_type)) {
     const declared = requirePaths(request, root);
     assertExactTypeScope(request, declared);
-    if (request.boundary_type === 'artifact-archive') return declared;
+    // Pre-staged-rename types: the declared paths ARE the (staged) rename
+    // endpoints, so the ordinary "declared path is dirty" check does not apply.
+    if (request.boundary_type === 'artifact-archive' || request.boundary_type === 'map-archive') return declared;
     const dirty = new Set(actual);
     const missing = declared.filter((value) => !dirty.has(value));
     if (missing.length > 0) {
@@ -561,11 +915,8 @@ function requestedPaths(
     return declared;
   }
   const allowed = request.boundary_type === 'slice-output'
-    ? (request.paths ?? [])
+    ? sliceOutputCommittableAllowed(request, actual, options)
     : prefixScope(request);
-  if (request.boundary_type === 'slice-output' && (request.paths === undefined || request.paths.length === 0)) {
-    fail('BOUNDARY.SLICE_POLICY_REQUIRED', 'slice-output requires a declared Work Packet allowed scope (paths)');
-  }
   const selected = actual.filter((value) => allowed.some((base) => pathWithin(value, base)));
   if (selected.length === 0) {
     fail(
@@ -574,6 +925,33 @@ function requestedPaths(
     );
   }
   return selected;
+}
+
+/**
+ * `slice-output`'s committable declaration face. A declared Work Packet scope
+ * (`paths`) is used verbatim (explicit narrowing stays legal). Without one, the
+ * Runtime derives the face from the ACTUAL dirty set intersecting the accepted
+ * Plan's module scope of this Slice — never from a caller-supplied business
+ * list, and never wider than the Plan proves.
+ */
+function sliceOutputCommittableAllowed(
+  request: BoundaryCloseRequest,
+  actual: readonly string[],
+  options?: BoundaryCloseOptions,
+): readonly string[] {
+  if (request.paths !== undefined && request.paths.length > 0) return request.paths;
+  const planScope = options?.plan_scope;
+  if (planScope === undefined) {
+    fail('BOUNDARY.SLICE_POLICY_REQUIRED', 'slice-output requires a declared Work Packet allowed scope (paths)');
+  }
+  const derived = actual.filter((value) => planScope.slice_roots.some((base) => pathWithin(value, base)));
+  if (derived.length === 0) {
+    fail(
+      'BOUNDARY.NO_CHANGES',
+      `no pending Git changes inside the accepted Plan module scope of this Slice (${planScope.slice_roots.join(', ')})`,
+    );
+  }
+  return derived;
 }
 
 /**
@@ -642,14 +1020,27 @@ function readIndexEntries(root: string, path: string): readonly string[] {
 }
 
 /**
+ * (S49-A-T01 / PO-S49-A-06) The closed set of a full-Stage archive: the Stage's
+ * own `plan.md` and its `evidence/**` only. Kept byte-equivalent to the
+ * entry-layer rule in `stage-archive.ts` (the two layers must not answer for one
+ * another, so each owns its own judgement over the same closed set).
+ */
+function isClosedArchiveSetStageSuffix(stageRelative: string): boolean {
+  return stageRelative === 'plan.md' || stageRelative.startsWith('evidence/');
+}
+
+/**
  * Validate the already-staged exact pure rename set for artifact-archive.
- * Two closed forms (commit-boundary.md):
- *  - LEGACY (no `archive_cycle_key`): exactly ONE staged pure Git rename whose
- *    source AND destination stay inside the same Stage directory.
- *  - FULL-STAGE ARCHIVE (`archive_cycle_key` present): a bounded multi-file
- *    rename set covering EXACTLY the complete tracked inventory of
- *    `delivery/stages/<stage>/**` at the pre-commit HEAD, each file renamed
- *    (same relative suffix) into `delivery/archive/<archive_cycle_key>/<stage>/**`.
+ * Two closed forms (commit-boundary.md), discriminated STRUCTURALLY:
+ *  - LEGACY: exactly ONE staged pure Git rename whose source AND destination
+ *    stay inside the same Stage directory.
+ *  - FULL-STAGE ARCHIVE: a bounded multi-file rename set covering EXACTLY the
+ *    complete tracked inventory of `delivery/stages/<stage>/**` at the
+ *    pre-commit HEAD, each file renamed (same relative suffix) into
+ *    `delivery/archive/<stage>/**`. (S49-A-T01) The destination derives from the
+ *    Stage identity ALONE — `archive_cycle_key` is not part of the request face
+ *    — and the migrated inventory is closed to `plan.md` ∪ `evidence/**`, so the
+ *    closed set IS the refusal face at this boundary owner too.
  * Brain (or the controlled stage-archive transaction) pre-executes the
  * `git mv` batch; the adapter verifies that the staged result covers precisely
  * the declared source/destination paths, preserves each source blob/mode, and
@@ -685,17 +1076,35 @@ function assertArtifactArchiveRename(
   // side remains in the index (the destination) while the other was removed
   // by the move (the source). This also proves the source is fully unstaged.
   const stageBase = `delivery/stages/${request.stage as string}`;
-  const archiveBase =
-    request.archive_cycle_key !== undefined
-      ? `${ARCHIVE_ROOT}/${request.archive_cycle_key}/${request.stage as string}`
-      : undefined;
-  if (archiveBase === undefined && stagedEntries.length !== 1) {
+  const archiveBase = `${ARCHIVE_ROOT}/${request.stage as string}`;
+  // (S49-A-T01) The two lawful forms are discriminated by the STAGED RENAME
+  // SHAPE, never by a request field: a staged destination under the read-only
+  // archive root is the full-Stage cross-directory archive; every other staged
+  // rename is the legacy single same-Stage form. A request field could be
+  // silently dropped, a staged tree cannot.
+  const crossDirectory = stagedEntries.some((entry) =>
+    entry.paths.some((stagedPath) => pathWithin(stagedPath, ARCHIVE_ROOT)),
+  );
+  if (!crossDirectory && stagedEntries.length !== 1) {
     fail(
       'BOUNDARY.RENAME_INVALID',
-      `artifact-archive without archive_cycle_key requires exactly one staged pure Git rename covering exactly the declared paths (found ${stagedEntries.length})`,
+      `artifact-archive requires exactly one staged pure same-Stage Git rename when no destination is staged under ${ARCHIVE_ROOT}/ (found ${stagedEntries.length})`,
     );
   }
-  if (archiveBase !== undefined) {
+  if (crossDirectory) {
+    // (S49-A-T01 / PO-S49-A-03 layer ③) The archive ROOT is the canonical
+    // destination of a full-Stage archive, so a ROOT that ever existed in Git
+    // history makes this a SECOND archive of the same Stage — refused here,
+    // independently of the per-file destination history check below (with a fresh
+    // suffix set that check passes while the ROOT is still single-use).
+    if (runGit(root, ['rev-list', 'HEAD', '--', archiveBase], 'BOUNDARY.RENAME_INVALID').trim().length > 0) {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        `artifact-archive full-Stage archive root must never have existed in Git history: ${archiveBase}`,
+      );
+    }
+  }
+  if (crossDirectory) {
     // Full-Stage archive mode: the staged sources must cover EXACTLY the
     // complete tracked inventory of the Stage directory at the pre-commit HEAD
     // (source inventory drift — an extra or missing tracked file — fails).
@@ -714,6 +1123,19 @@ function assertArtifactArchiveRename(
       fail(
         'BOUNDARY.SCOPE_VIOLATION',
         `artifact-archive full-Stage rename must cover exactly the tracked Stage inventory (expected=${trackedSources.join(',')} actual=${stagedSources.join(',')})`,
+      );
+    }
+    // (S49-A-T01 / PO-S49-A-06) The closed archive set is the boundary OWNER's
+    // own refusal face: the Stage may carry `plan.md` and `evidence/**` only.
+    // This judgement is independent of the entry-layer precheck in
+    // stage-archive.ts — neither may answer for the other.
+    const outsideClosedSet = stagedSources.filter(
+      (source) => !isClosedArchiveSetStageSuffix(source.slice(stageBase.length + 1)),
+    );
+    if (outsideClosedSet.length > 0) {
+      fail(
+        'BOUNDARY.SCOPE_VIOLATION',
+        `artifact-archive full-Stage archive is closed to plan.md ∪ evidence/** at ${stageBase}/; out-of-set staged Stage entries: ${outsideClosedSet.join(',')}`,
       );
     }
   }
@@ -739,7 +1161,7 @@ function assertArtifactArchiveRename(
         `artifact-archive requires exactly one staged rename side (one path in the index, the other fully removed): ${pathA}, ${pathB}`,
       );
     }
-    if (archiveBase === undefined) {
+    if (!crossDirectory) {
       // Legacy same-Stage containment (commit-boundary.md: source and
       // destination are explicit paths inside the same Stage directory).
       if (!pathWithin(source, stageBase) || !pathWithin(destination, stageBase)) {
@@ -797,7 +1219,7 @@ function assertArtifactArchiveRename(
     // Full-Stage archive mode additionally refuses a destination that EVER
     // existed in Git history (even though now deleted) — archive destinations
     // are single-use.
-    if (archiveBase !== undefined && runGit(root, ['rev-list', 'HEAD', '--', destination], 'BOUNDARY.RENAME_INVALID').trim().length > 0) {
+    if (crossDirectory && runGit(root, ['rev-list', 'HEAD', '--', destination], 'BOUNDARY.RENAME_INVALID').trim().length > 0) {
       fail(
         'BOUNDARY.RENAME_INVALID',
         `artifact-archive destination must never have existed in Git history: ${destination}`,
@@ -821,6 +1243,124 @@ function assertArtifactArchiveRename(
     }
   }
 }
+
+/**
+ * Validate the already-staged exact pure rename set for `map-archive`
+ * (commit-boundary.md / E2E-75 ①+②).
+ *
+ * Brain pre-executes the exact `git mv`
+ * `delivery/project-stage-map.md` → `delivery/archive/project-stage-map-<NN>.md`;
+ * this validator NEVER runs `git mv`, never writes Map bytes and never changes
+ * the worktree or index. It understands only mechanical Git facts:
+ *  - exactly ONE staged pure rename (index `R`, clean worktree on both
+ *    endpoints) and no other index entry, covering precisely the declared paths;
+ *  - the source is the canonical Map path, tracked at the pre-commit HEAD;
+ *  - the destination is absent at the pre-commit HEAD and NEVER existed in Git
+ *    history (single-use archive);
+ *  - the destination `<NN>` is the NEXT two-digit rotation number (starting at
+ *    01, incrementing by one; no decrement, gap or collision);
+ *  - the staged destination blob/mode equals the HEAD source blob/mode
+ *    byte-for-byte (a copy+delete or rename+edit is not a rename).
+ */
+function assertMapArchiveRename(
+  root: string,
+  request: BoundaryCloseRequest,
+  before: readonly StatusEntry[],
+  requested: readonly string[],
+  preCommitHead: string,
+): void {
+  const archiveDestination = mapArchiveDestination(request);
+  const source = CANONICAL_STAGE_MAP_PATH;
+  const destination = archiveDestination.path;
+  const stagedEntries = before.filter((entry) => entry.index !== ' ' && entry.index !== '?');
+  for (const entry of stagedEntries) {
+    if (entry.index !== 'R' || entry.worktree !== ' ' || entry.paths.length !== 2) {
+      fail(
+        'BOUNDARY.RENAME_INVALID',
+        'map-archive requires exactly one staged pure rename with a clean worktree on both endpoints',
+      );
+    }
+  }
+  if (stagedEntries.length !== 1) {
+    fail(
+      'BOUNDARY.RENAME_INVALID',
+      `map-archive requires exactly one staged pure Git rename (found ${stagedEntries.length})`,
+    );
+  }
+  const renamePaths = stagedEntries[0].paths.slice().sort();
+  if (requested.length !== renamePaths.length || requested.some((value, index) => value !== renamePaths[index])) {
+    fail(
+      'BOUNDARY.RENAME_INVALID',
+      'map-archive requires the declared paths to cover exactly the staged pure Git rename set',
+    );
+  }
+  // Role identification is mechanical: after `git mv` the SOURCE is fully
+  // removed from the index and only the destination remains staged.
+  const sourceIndex = readIndexEntries(root, source);
+  const destinationIndex = readIndexEntries(root, destination);
+  if (sourceIndex.length !== 0 || destinationIndex.length !== 1) {
+    fail(
+      'BOUNDARY.RENAME_INVALID',
+      `map-archive requires the canonical Map source to be fully removed from the index and only the archive destination staged: ${source}, ${destination}`,
+    );
+  }
+  // Source tracked at the pre-commit HEAD.
+  const headLines = runGit(root, ['ls-tree', preCommitHead, '--', source], 'BOUNDARY.RENAME_INVALID')
+    .trim()
+    .split('\n')
+    .filter((line) => line.length > 0);
+  if (headLines.length !== 1) {
+    fail('BOUNDARY.RENAME_INVALID', `map-archive source is not tracked at the pre-commit HEAD: ${source}`);
+  }
+  const headObject = parseGitObjectLine(headLines[0], `HEAD:${source}`);
+  // Destination novelty at the pre-commit HEAD.
+  const destinationHeadLines = runGit(root, ['ls-tree', preCommitHead, '--', destination], 'BOUNDARY.RENAME_INVALID')
+    .trim()
+    .split('\n')
+    .filter((line) => line.length > 0);
+  if (destinationHeadLines.length !== 0) {
+    fail(
+      'BOUNDARY.RENAME_INVALID',
+      `map-archive destination must be absent at the pre-commit HEAD: ${destination}`,
+    );
+  }
+  // Generation identity is single-use: a destination that EVER existed in Git
+  // history (even when deleted at the read head) is refused.
+  if (runGit(root, ['rev-list', 'HEAD', '--', destination], 'BOUNDARY.RENAME_INVALID').trim().length > 0) {
+    fail(
+      'BOUNDARY.RENAME_INVALID',
+      `map-archive destination must never have existed in Git history: ${destination}`,
+    );
+  }
+  // Rotation numbering (ADR-045): `<NN>` starts at 01 and increments by
+  // exactly one per archive. A decrement, a skipped number or a collision with
+  // an existing archive is a typed refusal — never guessed or fallback-admitted.
+  const existingNumbers = runGit(root, ['ls-tree', '-r', '--name-only', preCommitHead, '--', ARCHIVE_ROOT], 'BOUNDARY.RENAME_INVALID')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => MAP_ARCHIVE_PATH_RE.exec(line))
+    .filter((match): match is RegExpExecArray => match !== null)
+    .map((match) => Number(match[1]));
+  const expectedNumber = existingNumbers.length === 0 ? 1 : Math.max(...existingNumbers) + 1;
+  if (archiveDestination.number !== expectedNumber) {
+    fail(
+      'BOUNDARY.RENAME_INVALID',
+      `map-archive <NN> must be the next two-digit rotation number ${String(expectedNumber).padStart(2, '0')} (starting at 01, incrementing by one), received ${String(archiveDestination.number).padStart(2, '0')}`,
+    );
+  }
+  const destinationEntry = parseIndexEntryLine(destinationIndex[0], `index:${destination}`);
+  if (destinationEntry.stage !== '0') {
+    fail('BOUNDARY.RENAME_INVALID', `map-archive destination has unresolved merge-conflict stages: ${destination}`);
+  }
+  if (destinationEntry.blob !== headObject.blob || destinationEntry.mode !== headObject.mode) {
+    fail(
+      'BOUNDARY.RENAME_INVALID',
+      `map-archive must be a pure rename: the staged destination blob/mode differs from the HEAD source (${destinationEntry.blob} ${destinationEntry.mode} != ${headObject.blob} ${headObject.mode})`,
+    );
+  }
+}
+
 /**
  * Canonical commit messages (commit-boundary.md workflows, blueprint §19):
  * id-bearing types use the fixed `<type>: <ids>` form and reject a free-form
@@ -844,6 +1384,10 @@ function commitMessage(request: BoundaryCloseRequest): string {
         return `${type}: ${request.stage as string}`;
       case 'artifact-archive':
         return `artifact-archive: ${request.stage as string}`;
+      case 'map-archive':
+        // The <NN> rotation number travels only inside the destination path and
+        // this stable message; the archived bytes stay byte-identical.
+        return `map-archive: ${String(mapArchiveDestination(request).number).padStart(2, '0')}`;
       case 'slice-output':
         return `slice-output: ${request.stage as string}-${request.slice as string}`;
     }
@@ -1053,10 +1597,21 @@ function toleratedBoundaryScope(
   request: BoundaryCloseRequest,
   root: string,
   explicitTolerated: readonly string[],
- ): readonly string[] {
+  options?: BoundaryCloseOptions,
+): readonly string[] {
   if (request.boundary_type === 'slice-output') {
-    // slice-output has its own typed other-Slice tolerance field.
-    return [...(request.paths ?? []), ...(request.other_slice_declared_files ?? [])];
+    // slice-output has its own typed other-Slice tolerance field, plus the
+    // Runtime-derived Slice module scope (accepted Plan execution_scope of this
+    // Slice): a dirty path inside the Plan's Slice scope but outside the
+    // declared Work Packet `paths` is the recorded one-level crossing — it
+    // stays uncommitted and is reported through `plan_scope_crossings`, never
+    // committed. The derived scope is TOLERANCE ONLY: the committed set stays
+    // `dirty ∩ paths`, or `dirty ∩ slice_roots` when `paths` is omitted.
+    return [
+      ...(request.paths ?? []),
+      ...(request.other_slice_declared_files ?? []),
+      ...(options?.plan_scope?.slice_roots ?? []),
+    ];
   }
   if (EXACT_PATH_TYPES.has(request.boundary_type)) {
     const declared = requirePaths(request, root);
@@ -1091,8 +1646,9 @@ function assertStrictBoundaryScope(
   root: string,
   actual: readonly string[],
   explicitTolerated: readonly string[],
- ): void {
-  const tolerated = toleratedBoundaryScope(request, root, explicitTolerated);
+  options?: BoundaryCloseOptions,
+): void {
+  const tolerated = toleratedBoundaryScope(request, root, explicitTolerated, options);
   const outside = actual.filter((value) => !tolerated.some((base) => pathWithin(value, base)));
   if (outside.length > 0) {
     fail(
@@ -1103,7 +1659,11 @@ function assertStrictBoundaryScope(
 }
 
 /** Close one deterministic Git boundary. The caller owns recovery decisions. */
-export function closeGitBoundary(root: string, request: BoundaryCloseRequest): BoundaryCloseResult {
+export function closeGitBoundary(
+  root: string,
+  request: BoundaryCloseRequest,
+  options?: BoundaryCloseOptions,
+): BoundaryCloseResult {
   // ---- Closed static request validation (no Git access, fail fast) ----
   // Public-export contract: direct callers bypass the CLI closed-schema
   // parser, so the boundary_type closed set is re-checked HERE, before any
@@ -1176,19 +1736,42 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
       'tolerated_paths is not valid for slice-output; use other_slice_declared_files',
     );
   }
-  // archive_cycle_key is artifact-archive ONLY (the full-Stage cross-directory
-  // archive transaction identity). Any other boundary type → typed no-write.
-  if (request.boundary_type !== 'artifact-archive' && request.archive_cycle_key !== undefined) {
+  // (S49-A-T01 / PO-S49-A-03) `archive_cycle_key` is NOT part of the current
+  // request face: the controlled full-Stage archive destination is derived from
+  // the Stage identity alone (`delivery/archive/<stage>/`). A request that still
+  // carries the field — own property, ANY value — is a typed no-write, never a
+  // silently ignored surplus field (a "value-only" check would let the field
+  // pass whenever it is present without a valid cycle-key shape).
+  if (Object.prototype.hasOwnProperty.call(request as object, 'archive_cycle_key')) {
     fail(
       'BOUNDARY.REQUEST_INVALID',
-      `archive_cycle_key is only valid for artifact-archive, not ${request.boundary_type}`,
+      `archive_cycle_key is not part of the ${request.boundary_type} request face (the archive destination is derived from the Stage: delivery/archive/<stage>/)`,
     );
   }
-  if (request.archive_cycle_key !== undefined && !ARCHIVE_CYCLE_KEY_RE.test(request.archive_cycle_key)) {
-    fail(
-      'BOUNDARY.REQUEST_INVALID',
-      `archive_cycle_key must be a canonical cycle-key path segment, received ${JSON.stringify(request.archive_cycle_key)}`,
-    );
+  // `map-archive` carries NO Stage/Slice/tolerance/description face: the
+  // rotation judgment (when to rotate, i.e. the `<NN>` rotation number) is
+  // Brain's, relayed ONLY through the canonical two-path rename request and the
+  // stable commit message. Every other request field is a typed no-write.
+  if (request.boundary_type === 'map-archive') {
+    if (expectedHead === undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'map-archive requires expected_head');
+    }
+    if (request.expected_branch === undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'map-archive requires expected_branch');
+    }
+    if (request.stage !== undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'map-archive carries no stage (the Map generation is not Stage-scoped)');
+    }
+    if (request.slice !== undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'map-archive carries no slice');
+    }
+    if (request.description !== undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'description is not part of the canonical map-archive commit message');
+    }
+    if (request.tolerated_paths !== undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'map-archive carries no tolerance list: the only scope is the exact rename pair');
+    }
+    mapArchiveDestination(request);
   }
 
   // ---- Canonical Git facts ----
@@ -1216,15 +1799,20 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
   // inspection, and the tolerated-scope derivation below can trust the
   // already-validated lists.
   if (request.boundary_type === 'slice-output') {
-    assertSliceOutputPolicy(request, gitRoot);
+    assertSliceOutputPolicy(request, gitRoot, options);
   }
 
   const before = parseStatus(runGit(gitRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], 'BOUNDARY.GIT_UNAVAILABLE'));
   // Ordinary boundaries require an initially empty Git index. artifact-archive
-  // is the ONE exception: Brain pre-executes the exact `git mv`, so the index
-  // already carries a single staged rename, which assertArtifactArchiveRename
-  // verifies is the ONLY staged entry before commit.
-  if (request.boundary_type !== 'artifact-archive' && hasStagedIndex(before)) {
+  // and map-archive are the TWO pre-staged-rename exceptions: Brain
+  // pre-executes the exact `git mv`, so the index already carries a single
+  // staged rename, which the matching validator below verifies is the ONLY
+  // staged entry before commit.
+  if (
+    request.boundary_type !== 'artifact-archive' &&
+    request.boundary_type !== 'map-archive' &&
+    hasStagedIndex(before)
+  ) {
     fail('BOUNDARY.INDEX_NOT_EMPTY', 'boundary close requires an initially empty Git index');
   }
   // Root-bound/protection gate over EVERY dirty path: a modified tracked file
@@ -1236,23 +1824,41 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
   assertToleratedPathsAreDirty(toleratedPaths, actual);
   // Strict dirty gate runs before staging: listed tolerated files are allowed
   // to remain dirty, but the candidate selection below excludes them exactly.
-  assertStrictBoundaryScope(request, gitRoot, actual, toleratedPaths);
+  assertStrictBoundaryScope(request, gitRoot, actual, toleratedPaths, options);
   const selectionActual = actual.filter((value) => !toleratedPaths.includes(value));
-  const requested = requestedPaths(request, gitRoot, selectionActual);
+  const requested = requestedPaths(request, gitRoot, selectionActual, options);
+  if (request.boundary_type === 'slice-output') {
+    // The FINAL committable face — declared `paths` or the Runtime-derived
+    // `dirty ∩ accepted-Plan Slice scope` — always passes the SAME policy rule
+    // set before staging: a tolerated other-Slice path can never reach the
+    // commit set, and the derived face is never silently subtracted from (an
+    // overlap is a typed no-write, not a filtered commit).
+    assertSliceOutputFacePolicy(gitRoot, requested, request.other_slice_declared_files ?? []);
+  }
+  // Single-writer planning surfaces (commit-boundary.md): the canonical Map
+  // path only for stage-plan/map-archive, the Map archive root only for
+  // map-archive. Applied to the FINAL selected set for EVERY boundary type,
+  // before any staging or commit.
+  assertMapSurfaceTypeGuard(request.boundary_type, requested);
 
   // Read-only archive protection (PO-S32-D-03): only the controlled
-  // artifact-archive transaction may write delivery/archive. Every other
-  // boundary type refuses it fail-closed BEFORE any Git write.
+  // artifact-archive transaction may write delivery/archive — plus, on the
+  // current Map archive face, the controlled `map-archive` numbered pure-rename
+  // destination. Every other boundary path refuses it fail-closed BEFORE any
+  // Git write.
   if (request.boundary_type !== 'artifact-archive') {
     const archiveHit = requested.find((value) => value === ARCHIVE_ROOT || value.startsWith(`${ARCHIVE_ROOT}/`));
     if (archiveHit !== undefined) {
-      fail(
-        'BOUNDARY.SCOPE_VIOLATION',
-        `${request.boundary_type} boundary cannot write the read-only archive root ${ARCHIVE_ROOT}: ${archiveHit}`,
-      );
+      const isMapArchiveDestination = request.boundary_type === 'map-archive' && MAP_ARCHIVE_PATH_RE.test(archiveHit);
+      if (!isMapArchiveDestination) {
+        fail(
+          'BOUNDARY.SCOPE_VIOLATION',
+          `${request.boundary_type} boundary cannot write the read-only archive root ${ARCHIVE_ROOT}: ${archiveHit}`,
+        );
+      }
     }
   }
-  let pureArchiveRename = false;
+  let preStagedRename = false;
   if (request.boundary_type === 'artifact-archive') {
     // Artifact-archive responsibility: Brain pre-executes the exact `git mv`
     // and leaves the rename staged. This adapter NEVER runs `git mv`; it only
@@ -1261,8 +1867,29 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
     // complete against the CURRENT status before commit; a validation failure
     // must not change worktree or index.
     assertArtifactArchiveRename(gitRoot, request, before, requested, preCommitHead);
-    pureArchiveRename = true;
+    preStagedRename = true;
   }
+  if (request.boundary_type === 'map-archive') {
+    // Map-archive responsibility (Brain owns which cycle / when / the
+    // `<cycle-key>`): Brain pre-executes the exact Map `git mv` and leaves the
+    // single pure rename staged. This adapter NEVER runs `git mv`, never writes
+    // Map bytes, and validates only the mechanical Git facts against the
+    // CURRENT status before commit.
+    assertMapArchiveRename(gitRoot, request, before, requested, preCommitHead);
+    preStagedRename = true;
+  }
+  // (S100-D-T02 / PO-S100-D-02; contracts §4.4 `slice-output-cv-pass-precheck`)
+  // The committable face is resolved; BEFORE any staging / commit the tree being
+  // frozen must already carry the ONE trustworthy current durable CV PASS on the
+  // SAME controlled basis (`execute.git_candidate` consumes the same filtered
+  // read set + the same CV basis reader). The check is supplied by the public
+  // adapter from the SAME `slice-output-derivation` owner that resolved this
+  // lane's durable Work, and it is ABSENT for a lane with no durable Work
+  // (historical / pure-Git fixtures keep the original behavior). Read-only: it
+  // writes neither MES nor Git, and a refusal leaves HEAD / index / worktree as
+  // they were. The earlier `BOUNDARY.NO_CHANGES` path already returned, so a
+  // frozen lane's idempotent rerun keeps its existing shape.
+  if (request.boundary_type === 'slice-output') options?.cv_pass_precheck?.();
   const message = commitMessage(request);
 
 // ---- Stage exactly the validated set + run the shared staged-set barrier,
@@ -1270,7 +1897,7 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
   //      runs AFTER git add and BEFORE git commit, so a concurrently injected
   //      index entry fails BOUNDARY.SCOPE_VIOLATION pre-commit with HEAD
   //      unchanged — the SAME engine path the purpose entry reuses (F4).
-  if (pureArchiveRename) {
+  if (preStagedRename) {
     // Brain already staged the exact rename; the shared barrier still runs
     // (staged-set equality + drift guard) BEFORE the commit — same engine.
     assertBoundaryPathsStaged(gitRoot, requested);
@@ -1309,7 +1936,34 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
       `committed changed-file set drifted from the validated boundary (expected=${requested.join(',')} actual=${committed.join(',')})`,
     );
   }
-  const dirtyAfter = runGit(gitRoot, ['status', '--porcelain=v1', '--untracked-files=all'], 'BOUNDARY.POST_COMMIT_INVALID').trim().length > 0;
+  const postCommitStatus = parseStatus(runGit(gitRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], 'BOUNDARY.POST_COMMIT_INVALID'));
+  const dirtyAfter = statusPaths(postCommitStatus).length > 0;
+  // Level-1 crossings are a STRUCTURED record, not just `dirty_after = true`:
+  // each tolerated dirty path inside this Slice's accepted-Plan module scope is
+  // named together with the owning Task(s) of the SAME Slice and the exact
+  // module roots that tolerate it. Present only when the Runtime derived the
+  // Plan scope; every other boundary type/lane keeps the closed result shape.
+  const planScope = request.boundary_type === 'slice-output' ? options?.plan_scope : undefined;
+  const planScopeCrossings: BoundaryPlanScopeCrossing[] | undefined =
+    planScope === undefined
+      ? undefined
+      : statusPaths(postCommitStatus)
+          .map((value, index) => relativePath(gitRoot, value, `dirty path after commit[${index}]`))
+          .filter((value) => !committed.includes(value) && planScope.slice_roots.some((base) => pathWithin(value, base)))
+          .sort()
+          .map((value) => {
+            const owning = Object.entries(planScope.task_scopes)
+              .map(([taskId, scope]) => ({
+                taskId,
+                roots: [...scope.code_paths, ...scope.test_paths].filter((base) => pathWithin(value, base)),
+              }))
+              .filter((entry) => entry.roots.length > 0);
+            return {
+              path: value,
+              task_ids: owning.map((entry) => entry.taskId).sort(),
+              module_roots: [...new Set(owning.flatMap((entry) => entry.roots))].sort(),
+            };
+          });
   return {
     boundary_type: request.boundary_type,
     pre_commit_head: preCommitHead,
@@ -1318,6 +1972,7 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
     changed_files: committed,
     dirty_after: dirtyAfter,
     tolerated_paths: toleratedPaths,
+    ...(planScopeCrossings !== undefined ? { plan_scope_crossings: planScopeCrossings } : {}),
   };
 }
 /**
@@ -1325,7 +1980,7 @@ export function closeGitBoundary(root: string, request: BoundaryCloseRequest): B
  *
  * The purpose is a SEPARATE closed set from `BOUNDARY_TYPES`: the public
  * `boundary close` CLI can never select an Evidence purpose or destination
- * (.agents/contracts/brain/commit-boundary.md; the destination is derived by
+ * (.agents/contracts/brain/automation/commit-boundary.md; the destination is derived by
  * the Evidence layer from the unit identity). Only the Evidence publish
  * transaction (a later Task) drives Git writes through this purpose, reusing
  * the existing dirty-gate / index / scope / commit / post-commit engine —
@@ -1350,14 +2005,18 @@ export function assertEvidencePurposeScope(root: string, purpose: EvidencePurpos
   if (new Set(resolved).size !== resolved.length) {
     fail('BOUNDARY.REQUEST_INVALID', 'evidence paths must be duplicate-free');
   }
-  // Read-only archive protection (PO-S32-D-03): the ordinary Evidence purpose
-  // writer can never target the controlled archive root.
-  const archiveHit = resolved.find((value) => value === ARCHIVE_ROOT || value.startsWith(`${ARCHIVE_ROOT}/`));
-  if (archiveHit !== undefined) {
-    fail(
-      'BOUNDARY.SCOPE_VIOLATION',
-      `the controlled Evidence writer cannot write the read-only archive root ${ARCHIVE_ROOT}: ${archiveHit}`,
-    );
+  // Read-only archive protection (PO-S32-D-03 / commit-boundary.md): the
+  // ordinary Evidence purpose writer can never target the controlled Stage
+  // archive root (the Map archive face lives inside it), nor the legacy Map
+  // generation-directory root.
+  for (const archiveRoot of [ARCHIVE_ROOT, MAP_ARCHIVE_LEGACY_ROOT]) {
+    const archiveHit = resolved.find((value) => pathWithin(value, archiveRoot));
+    if (archiveHit !== undefined) {
+      fail(
+        'BOUNDARY.SCOPE_VIOLATION',
+        `the controlled Evidence writer cannot write the read-only archive root ${archiveRoot}: ${archiveHit}`,
+      );
+    }
   }
   return resolved.sort();
 }
