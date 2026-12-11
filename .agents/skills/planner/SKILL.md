@@ -176,6 +176,8 @@ Task decomposition 顺序固定为：Slice outcome → Slice obligations → Tas
 
 每个 Task 继续满足 closure 原则：local closure；verification closure；future-HOW independence（implementation choice 留在 execution-owned Plan scope）；natural TDD `RED → implementation → GREEN` 保持在自然实现闭环内，不跨 Task 切碎；dependency 指向真实 predecessor result/seam；code/test ownership 清楚且可追踪。
 
+阻塞依赖检查：每条阻塞依赖都要能指出下游实际消费的结果、事实或接口。只有实现顺序、没有产出依赖的，删除该边；指错生产者的，改指经证实的生产者；真实前提尚未查明的，先查证，不猜测也不删边绕过。
+
 - `code_paths`/`test_paths` 是 ownership boundary：`test_paths` 登记 seam 所属模块的测试目录（owner：`tech-spec/contracts.md` 4.1），不是 decomposition source；
 - `obligation_state: EXISTING_SEAM` 的 Task 是 satisfied predecessor：它由 current snapshot 的既有实现满足，可由 machine-verifiable seam 独立证明，不要求新的实现工作，也不阻塞依赖它的 Task（`.agents/contracts/brain/automation/planning-owner.md#/entities/thin-plan-machine-contract` §4.1 / `.agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier` §4.3）。
 
