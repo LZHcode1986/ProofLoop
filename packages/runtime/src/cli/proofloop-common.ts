@@ -77,7 +77,9 @@ export const CANONICAL_DOMAINS = [
   // Git boundary adapter, the dedicated mechanical Integration adapter, the
   // mechanical Git worktree seam (create/list/remove), the mechanical MES
   // persistence adapter (`mes materialize`; high-level semantic events only —
-  // never routing, dispatch or next action), the WOL cross-owner coordination
+  // never routing, dispatch or next action) plus its request-free infrastructure
+  // initialization (`mes init`; S115-A-T01 — no operational fact, no route), the
+  // WOL cross-owner coordination
   // shell (`wol cleanup|stage-rotation`; two-phase, two-column — never a next
   // action, never a route) and the controlled Flow Evidence mechanical entry
   // (`evidence publish|read`; the ONLY public entry that can
@@ -130,11 +132,16 @@ export const DOMAIN_REGISTRY: Readonly<Record<CanonicalDomain, DomainRegistryEnt
   // integration entry): the raw `git rebase`/`reset` sequence is unreachable
   // outside this sealed seam.
   worktree: { domain: 'worktree', operations: ['create', 'list', 'remove', 'rebuild'] },
-  // `mes` exposes EXACTLY the low-level materialization primitive: the former
-  // Stage-transition operation is retired, so its kinds are unknown operations
-  // here (typed refusal before any request input / state read), never a
-  // fallback to a second dispatcher.
-  mes: { domain: 'mes', operations: ['materialize'] },
+  // (S115-A-T01 / contracts §2.2.1 `mes-init-cli-contract`; ADR-099) `mes`
+  // exposes exactly TWO operations: the low-level materialization primitive and
+  // the request-free infrastructure initialization. `init` is NOT a semantic
+  // event kind and never enters the event validator — it only calls the ONE
+  // initialization implementation (`initializeMes`) after the generic root
+  // resolution and the EMPTY request-root check. The former Stage-transition
+  // operation stays retired: its kinds are unknown operations here (typed
+  // refusal before any request input / state read), never a fallback to a
+  // second dispatcher.
+  mes: { domain: 'mes', operations: ['materialize', 'init'] },
   evidence: { domain: 'evidence', operations: ['publish', 'read'] },
   envelope: { domain: 'envelope', operations: ['construct', 'validate'] },
   // Read-only shape visibility query (S57-B-T02): one operation, no mutation.
@@ -897,6 +904,12 @@ export const REQUEST_KNOWN_FIELDS_BY_OPERATION: Readonly<Record<string, Readonly
   // request field — Runtime re-reads it from that finding, so a caller can
   // neither forge nor drift the rebuild target.
   'worktree:rebuild': new Set(['domain', 'operation', 'stage', 'slice', 'conflict_finding_ref']),
+  // (S115-A-T01 / tech-spec/contracts.md#/entities/mes-init-cli-contract) `mes init`
+  // is a request-FREE infrastructure operation: its request-root closed set is
+  // EMPTY, so `domain`, `operation`, `event_kind`, `payload`, `binding` and any
+  // other key are unknown fields. The empty set is the ONE owner of that rule —
+  // the entry never forwards init into the semantic-event closed sets below.
+  'mes:init': new Set(),
   // Flow Evidence publish: family + closed stage subject + exact source refs +
   // the closed semantic event (event_kind/payload/binding) + expected basis.
   // The unit destination path, durable facts, snapshot and current chain
@@ -1117,7 +1130,7 @@ export function parseClosedRequestObject(value: unknown, domain: string, operati
     for (const key of unknownFields) rejectField(key);
     findings.push(
       shapeFinding(
-        `unknown field(s) in request input for domain "${domain}": ${unknownFields.join(', ')} (closed schema: ${[...known].join(', ')})`,
+        `unknown field(s) in request input for domain "${domain}": ${unknownFields.join(', ')} (closed schema: ${known.size === 0 ? 'empty' : [...known].join(', ')})`,
       ),
     );
   }

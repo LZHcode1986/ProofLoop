@@ -15,6 +15,39 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 const MODE_ENTRY_TYPE = "proofloop:brain_mode";
 
+/**
+ * 进程级（非持久、非状态）模式变化信号。
+ * `proofloop-flow-control.ts` 与本扩展是两个独立模块实例、各自持有模块作用域；
+ * 只有进程级共享面能把「模式 entry 刚变化」这一事实送达观察入口。
+ * 共享面只承载 listener 集合：不存 enabled 状态、不做判定；每次变化后观察侧
+ * 重新读取本会话自己的 mode entry，mode entry 仍是唯一状态权威。
+ */
+const MODE_CHANGE_SIGNAL = Symbol.for("proofloop:brain-mode-signal");
+
+interface ModeChangeSignalHost {
+	[key: symbol]: unknown;
+}
+
+function modeChangeListeners(): Set<() => void> {
+	const host = globalThis as unknown as ModeChangeSignalHost;
+	const existing = host[MODE_CHANGE_SIGNAL];
+	if (existing instanceof Set) return existing as Set<() => void>;
+	const created = new Set<() => void>();
+	host[MODE_CHANGE_SIGNAL] = created;
+	return created;
+}
+
+/** 只广播「刚变化」这一事实；一个观察者失败不阻断模式开关本身（fail-open）。 */
+function publishModeChange(): void {
+	for (const listener of [...modeChangeListeners()]) {
+		try {
+			listener();
+		} catch {
+			// 观察侧的失败留在观察侧，模式开关照常完成。
+		}
+	}
+}
+
 // Canonical Brain 事实来源路径（仅作 prompt pointer 引用，不读取文件内容）。
 const BRAIN_WORKFLOW_CONTRACT = ".agents/contracts/brain/hitl/workflow.md for HITL events / .agents/contracts/brain/automation/workflow.md for automation events";
 
@@ -107,6 +140,10 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("brain", {
 		description: "Switch to Brain orchestration mode — append canonical Brain pointer to system prompt",
 		handler: async (_args, ctx) => {
+			// (U59 / PO-S117-A-13) A repeated switch is idempotent: the same mode
+			// writes no second mode entry and produces no change notification. The
+			// mode entry stays the single state authority.
+			if (state.enabled) return;
 			state.enabled = true;
 
 			// 持久化模式状态到 session
@@ -114,12 +151,16 @@ export default function (pi: ExtensionAPI): void {
 
 			ctx.ui.notify("🧠 Brain orchestration mode activated", "info");
 			updateStatus(ctx);
+			publishModeChange();
 		},
 	});
 
 	pi.registerCommand("standard", {
 		description: "Switch back to Standard coding mode",
 		handler: async (_args, ctx) => {
+			// (U59 / PO-S117-A-13) Symmetric idempotence: leaving a mode that is
+			// already left writes nothing and notifies nothing.
+			if (!state.enabled) return;
 			state.enabled = false;
 
 			// 持久化模式状态到 session
@@ -127,6 +168,7 @@ export default function (pi: ExtensionAPI): void {
 
 			ctx.ui.notify("💻 Standard coding mode restored", "info");
 			updateStatus(ctx);
+			publishModeChange();
 		},
 	});
 

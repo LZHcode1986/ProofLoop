@@ -18,8 +18,16 @@
  *     envelope (exit 2) and never retries;
  *   - rejects `execution_mode: MES_MAINTENANCE` (NORMAL-only seam).
  *
- * `mes` exposes EXACTLY this one operation. The former Stage-transition shell
- * is retired (`.agents/contracts/brain/automation/runtime.md#/entities/public-mechanical-cli`):
+ * `mes` exposes exactly TWO operations. The low-level primitive is
+ * `materialize` (above). The other one is `init` (S115-A-T01 /
+ * `tech-spec/contracts.md#/entities/mes-init-cli-contract`, ADR-099): the
+ * request-free infrastructure initialization that calls the ONE existing
+ * implementation (`initializeMes`) and returns its `MesInitRecord` or `null`.
+ * It performs no event validation, produces no operational fact, writes only
+ * the minimal `.proofloop/mes/init.json` closed metadata when needed, and remits
+ * no next step / route / flow permission — Brain still decides `PROPOSE_READY`
+ * on its own. The former Stage-transition shell is retired
+ * (`.agents/contracts/brain/automation/runtime.md#/entities/public-mechanical-cli`):
  * an `advance` operation is refused by the closed-registry gate as an unknown
  * operation BEFORE the request input or any state is read, and the target
  * coordination face is the WOL shell's `cleanup` / `stage-rotation`
@@ -27,6 +35,8 @@
  * second dispatcher and no transitional kind registration here.
  */
 import { createMesSemanticEventMaterializer, MesMaterializationError } from '../mes/materialize';
+import { initializeMes, MesBootstrapError } from '../mes/bootstrap';
+import type { MesInitRecord } from '../mes/bootstrap';
 import type { MesMaterializationResult } from '../mes/materialize';
 import { TASK_START_EVENT_KIND } from '../mes/semantic-event-task-start';
 import type { MesSemanticEvent, MesSemanticEventBinding } from '../mes/semantic-event';
@@ -79,6 +89,12 @@ function taskStartJitProjection(eventKind: string, result: MesMaterializationRes
 
 /** Run one closed `mes` operation and return the canonical CLI envelope. */
 export function runMesDomain(root: string, command: CliCommand, request: CliRequestInput): CliEnvelope {
+  // (S115-A-T01 / PO-S115-A-01..05; `tech-spec/contracts.md#/entities/mes-init-cli-contract`)
+  // `init` is the request-free infrastructure operation: the generic CLI has
+  // already resolved the project root and refused a non-empty request root, so
+  // this branch only calls the initializer. It never enters the semantic-event
+  // layers below (no event kind, no payload, no binding).
+  if (command.operation === 'init') return runMesInitDomain(root, command);
   if (command.operation !== 'materialize') {
     return errorEnvelope(
       command,
@@ -119,6 +135,25 @@ export function runMesDomain(root: string, command: CliCommand, request: CliRequ
   }
 }
 
+/**
+ * The `mes init` receipt (S115-A-T01): `result` is the initializer's OWN
+ * `MesInitRecord` (fresh write / replay of the same legal record) or `null`
+ * (legal seed-backed or post-recovery store). An initializer refusal keeps its
+ * ORIGINAL typed reason and diagnosis on the existing `MES.RUNTIME_FAILURE`
+ * code — the stored state is never reinterpreted, rewritten or backfilled.
+ */
+function runMesInitDomain(root: string, command: CliCommand): CliEnvelope {
+  try {
+    const record: MesInitRecord | null = initializeMes(root);
+    return okEnvelope(command, record);
+  } catch (error) {
+    if (error instanceof MesBootstrapError) {
+      return errorEnvelope(command, 'MES.RUNTIME_FAILURE', `${error.code}: ${error.message}`);
+    }
+    return errorEnvelope(command, 'MES.RUNTIME_FAILURE', errorMessage(error));
+  }
+}
+
 /** One MES event-layer finding on the CLI's own typed code (same owner map). */
 function mesFindingToCliFinding(finding: MesEventShapeFinding): CliFinding {
   return { code: failureCode(finding.code), message: finding.message };
@@ -143,6 +178,11 @@ export function collectMesRequestShapeFindings(
   request: CliRequestInput,
   record: Record<string, unknown>,
 ): readonly CliFinding[] {
+  // (S115-A-T01) `mes init` has NO entry-level request layers: its request-root
+  // closed set is EMPTY, so there is no event kind ⇒ payload ⇒ binding chain to
+  // collect — and asking the adapter here would initialize MES during request
+  // validation. The empty root set stays the ONE rule owner.
+  if (command.operation === 'init') return [];
   const kind = record.event_kind;
   if (kind === undefined) {
     const refused = runMesDomain(root, command, request);

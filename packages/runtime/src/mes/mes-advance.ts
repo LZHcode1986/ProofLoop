@@ -4,10 +4,12 @@
  *
  * What this module is now
  * ----------------------
- *  - the retired transition shell's public operation is GONE: `mes` exposes
- *    exactly `materialize`, so every former `kind` is an unknown-operation
- *    typed refusal at the CLI closed-registry gate, before any request input
- *    or state read, with zero Git/MES write
+ *  - the retired transition shell's public operation is GONE: the `mes`
+ *    public closed set is `materialize` plus the request-free infrastructure
+ *    initialization `init` (`tech-spec/contracts.md#/entities/mes-init-cli-contract`;
+ *    init is NOT a transition carrier), so every former transition `kind` is an
+ *    unknown-operation typed refusal at the CLI closed-registry gate, before
+ *    any request input or state read, with zero Git/MES write
  *    (`.agents/contracts/brain/automation/runtime.md#/entities/public-mechanical-cli`);
  *  - no closed `kind` set, dispatch table, runtime/mes owner set,
  *    request/outcome field set or second runner is registered here any more.

@@ -1640,6 +1640,99 @@ export function workspaceLiveStatusFrom(snapshot: unknown, workspaceId: string):
 }
 
 /**
+ * ONE agent pane's idle-segment continuity evidence, exactly as Herdr's
+ * protocol-22 `agents[]` reports it. `agent_session` stays `null` when Herdr
+ * does not name a session file for the pane.
+ */
+export interface WorkspaceIdleSegmentPane {
+  readonly pane_id: string;
+  readonly state_change_seq: number;
+  readonly agent_session: string | null;
+}
+
+function compareSegmentPanes(left: WorkspaceIdleSegmentPane, right: WorkspaceIdleSegmentPane): number {
+  if (left.pane_id < right.pane_id) return -1;
+  if (left.pane_id > right.pane_id) return 1;
+  return 0;
+}
+
+/**
+ * THIS workspace's idle-segment evidence out of ONE `session.snapshot`,
+ * byte-sorted by `pane_id` so a comparison never depends on Herdr's array
+ * order. `undefined` = the snapshot carries no readable `agents[]` evidence —
+ * then no stored marker can prove continuity and the caller treats the current
+ * rest as a NEW idle segment (fail open to the reminder).
+ */
+export function workspaceIdleSegmentFrom(
+  snapshot: unknown,
+  workspaceId: string,
+): readonly WorkspaceIdleSegmentPane[] | undefined {
+  if (!isRecord(snapshot) || !Array.isArray(snapshot.agents)) return undefined;
+  const panes: WorkspaceIdleSegmentPane[] = [];
+  for (const agent of snapshot.agents) {
+    if (!isRecord(agent) || agent.workspace_id !== workspaceId) continue;
+    const paneId = agent.pane_id;
+    const sequence = agent.state_change_seq;
+    if (!isNonEmptyString(paneId)) return undefined;
+    if (typeof sequence !== 'number' || !Number.isInteger(sequence)) return undefined;
+    const session = agent.agent_session;
+    panes.push({
+      pane_id: paneId,
+      state_change_seq: sequence,
+      agent_session: isNonEmptyString(session) ? session : null,
+    });
+  }
+  return panes.sort(compareSegmentPanes);
+}
+
+/** A stored marker's `data.segment`, or `undefined` when it is not readable evidence. */
+function parseStoredSegment(value: unknown): readonly WorkspaceIdleSegmentPane[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const panes: WorkspaceIdleSegmentPane[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) return undefined;
+    const paneId = item.pane_id;
+    const sequence = item.state_change_seq;
+    const session = item.agent_session;
+    if (!isNonEmptyString(paneId)) return undefined;
+    if (typeof sequence !== 'number' || !Number.isInteger(sequence)) return undefined;
+    if (session !== null && !isNonEmptyString(session)) return undefined;
+    panes.push({
+      pane_id: paneId,
+      state_change_seq: sequence,
+      agent_session: session === null ? null : (session as string),
+    });
+  }
+  return panes.sort(compareSegmentPanes);
+}
+
+/**
+ * §3.5「跨观察复用已提醒证据」: same idle segment ⇔ every agent pane's
+ * `pane_id` + `state_change_seq` + `agent_session` matches pairwise. THIS
+ * observer's own pane is exempt on BOTH sides: its own turn never ends the
+ * idle segment, so its presentation changes must not break the continuity.
+ * An empty remaining set is still the same segment (a single-agent workspace
+ * never left idle through another agent).
+ */
+export function sameWorkspaceIdleSegment(
+  stored: readonly WorkspaceIdleSegmentPane[],
+  current: readonly WorkspaceIdleSegmentPane[],
+  ownPaneId: string | undefined,
+): boolean {
+  const withoutOwn = (panes: readonly WorkspaceIdleSegmentPane[]): readonly WorkspaceIdleSegmentPane[] =>
+    ownPaneId === undefined ? panes : panes.filter((pane) => pane.pane_id !== ownPaneId);
+  const left = withoutOwn(stored);
+  const right = withoutOwn(current);
+  if (left.length !== right.length) return false;
+  return left.every(
+    (pane, index) =>
+      pane.pane_id === right[index].pane_id &&
+      pane.state_change_seq === right[index].state_change_seq &&
+      pane.agent_session === right[index].agent_session,
+  );
+}
+
+/**
  * Episode state. `armed` = a reminder is available, `spent` = this idle episode
  * already used it, `busy` = the workspace left idle through ANOTHER agent's work
  * and the next idle point is a NEW episode.
@@ -1916,6 +2009,14 @@ export interface WorkspaceIdleObserverSeams {
   /** Deliver the ONE reminder (`pi.sendMessage` + `triggerTurn`). */
   readonly sendReminder: (content: string) => void;
   /**
+   * (U59) Pi is running right now — Pi's own live control helper
+   * (`ctx.isIdle()`). A qualifying reminder never enters the Pi queue while
+   * this is true: it waits in Host memory for the final idle boundary.
+   * Absent ⇒ treat Pi as idle (the previous immediate-delivery behaviour;
+   * direct observer fixtures keep their shape).
+   */
+  readonly piBusy?: () => boolean;
+  /**
    * (user rule 2026-12-07) `true` ⇒ the FLOW carries nothing to advance: the
    * `status` observation is `idle`, or the project terminal is already
    * `project_ready`. The reminder is then suppressed — a conversation is not a
@@ -1930,10 +2031,20 @@ export interface WorkspaceIdleObserverSeams {
 export interface WorkspaceIdleObserver {
   start(): Promise<void>;
   stop(): void;
+  /**
+   * Pi's FINAL idle boundary (the `agent_settled` event). It only releases an
+   * already-eligible candidate through the observation's own recheck; with no
+   * candidate it performs no Herdr read and no delivery, so a Pi turn event is
+   * never a reminder trigger.
+   */
+  onIdle(): void;
 }
 
 const HERDR_RECONNECT_BASE_MS = 250;
 const HERDR_RECONNECT_MAX_MS = 30_000;
+
+/** Diagnostic identity of ONE observation: a fresh open gets a fresh number. */
+let workspaceIdleObservationSequence = 0;
 
 /**
  * The §3.5 observer: subscribe to the target workspace's pushes, read the
@@ -1948,10 +2059,70 @@ export function createWorkspaceIdleObserver(
   let episode: WorkspaceIdleEpisode = INITIAL_WORKSPACE_IDLE_EPISODE;
   let paneIds: readonly string[] = [];
   let stopped = false;
+  // (U59) This observation's own identity. Every async callback below is a
+  // closure of THIS call, so a later observation can never inherit an older
+  // read's result; the number only makes that identity readable in diagnostics.
+  const observation = (workspaceIdleObservationSequence += 1);
+  // The ONE cancellable in-flight reminder of THIS observation. Host memory
+  // only: no session entry, no file, no second controller.
+  let candidate:
+    | {
+        readonly observation: number;
+        readonly status: HerdrAgentStatus;
+        readonly segment: readonly WorkspaceIdleSegmentPane[] | undefined;
+      }
+    | undefined;
   let attempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshing = false;
   let refreshAgain = false;
+
+  /**
+   * Every PROVEN delivered idle segment visible in the current agents' session
+   * files. §3.5: the evidence source is `agents[].agent_session` pointing at a
+   * session FILE; only its `type:"custom"` `proofloop-workspace-idle-reminder`
+   * entry's `data.segment` is read. Message content is never consumed, no other
+   * session file is written, and every unreadable / non-file / non-absolute
+   * source simply contributes nothing (fail open to a new segment).
+   */
+  const deliveredSegmentsFrom = (
+    current: readonly WorkspaceIdleSegmentPane[],
+  ): readonly (readonly WorkspaceIdleSegmentPane[])[] => {
+    const delivered: (readonly WorkspaceIdleSegmentPane[])[] = [];
+    for (const pane of current) {
+      const session = pane.agent_session;
+      if (session === null || !path.isAbsolute(session)) continue;
+      let text: string;
+      try {
+        if (!fs.statSync(session).isFile()) continue;
+        text = fs.readFileSync(session, 'utf8');
+      } catch {
+        continue;
+      }
+      for (const line of text.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed === '') continue;
+        let entry: unknown;
+        try {
+          entry = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (!isRecord(entry) || entry.type !== 'custom' || entry.customType !== WORKSPACE_IDLE_ENTRY_TYPE) continue;
+        const data = isRecord(entry.data) ? entry.data : undefined;
+        if (data === undefined || data.workspace_id !== environment.workspaceId) continue;
+        const segment = parseStoredSegment(data.segment);
+        if (segment !== undefined) delivered.push(segment);
+      }
+    }
+    return delivered;
+  };
+
+  /** §3.5: can the CURRENT evidence prove this exact idle segment already delivered? */
+  const segmentAlreadyDelivered = (current: readonly WorkspaceIdleSegmentPane[]): boolean =>
+    deliveredSegmentsFrom(current).some((stored) =>
+      sameWorkspaceIdleSegment(stored, current, environment.paneId),
+    );
 
   const log = (message: string): void => {
     try {
@@ -1967,27 +2138,67 @@ export function createWorkspaceIdleObserver(
     { type: 'pane.closed' },
   ];
 
-  const readLive = async (): Promise<WorkspaceLiveStatus | undefined> => {
+  const readLive = async (): Promise<
+    { readonly live: WorkspaceLiveStatus; readonly segment: readonly WorkspaceIdleSegmentPane[] | undefined } | undefined
+  > => {
     const active = channel;
     if (active === undefined) return undefined;
     const result = await active.request('session.snapshot', {});
     if (result === undefined) return undefined;
-    return workspaceLiveStatusFrom(result.snapshot, environment.workspaceId);
+    const live = workspaceLiveStatusFrom(result.snapshot, environment.workspaceId);
+    if (live === undefined) return undefined;
+    return { live, segment: workspaceIdleSegmentFrom(result.snapshot, environment.workspaceId) };
   };
 
-  const deliver = (live: WorkspaceLiveStatus): void => {
+  const deliver = (pending: {
+    readonly status: HerdrAgentStatus;
+    readonly segment: readonly WorkspaceIdleSegmentPane[] | undefined;
+  }): void => {
     try {
       seams.sendReminder(WORKSPACE_IDLE_REMINDER_TEXT);
       seams.recordEpisode({
         workspace_id: environment.workspaceId,
-        agent_status: live.status,
+        agent_status: pending.status,
         ...(environment.paneId === undefined ? {} : { pane_id: environment.paneId }),
+        // §3.5「跨观察复用已提醒证据」: the SAME entry carries the idle-segment
+        // evidence future observations re-read. No evidence ⇒ no field (an old
+        // entry without it can never prove continuity).
+        ...(pending.segment === undefined ? {} : { segment: pending.segment }),
       });
       log('proofloop workspace idle reminder delivered: the whole workspace is idle (stop / finish self-check).');
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       log(`proofloop workspace idle reminder delivery failed: ${reason}`);
     }
+  };
+
+  /**
+   * (U59) Release the ONE candidate at the final Pi idle boundary. The two
+   * rechecks are deliberate: the async status read already returned once before
+   * the candidate existed, and the actual send happens only after this
+   * observation is still alive and this pane still reads back Brain mode.
+   * Any rejection leaves zero delivery and zero entry behind.
+   */
+  const releaseCandidate = (): void => {
+    const pending = candidate;
+    if (pending === undefined || stopped) return;
+    if (seams.piBusy?.() === true) {
+      log('proofloop workspace idle reminder candidate retained: Pi is running; waiting for the final idle boundary.');
+      return;
+    }
+    // The candidate is consumed exactly once; a failed recheck is not recorded
+    // as delivered.
+    candidate = undefined;
+    if (!seams.allowed()) {
+      log('proofloop workspace idle reminder candidate cancelled: this pane no longer reads back Brain mode.');
+      return;
+    }
+    if (pending.segment !== undefined && segmentAlreadyDelivered(pending.segment)) {
+      log('proofloop workspace idle reminder candidate cancelled: this idle segment was already delivered (Herdr continuity evidence).');
+      return;
+    }
+    log(`proofloop workspace idle reminder candidate released at the final idle boundary (observation ${pending.observation}).`);
+    deliver(pending);
   };
 
   /**
@@ -2009,8 +2220,11 @@ export function createWorkspaceIdleObserver(
       return false;
     }
   };
-  const apply = (live: WorkspaceLiveStatus): void => {
-    if (!seams.allowed()) return;
+  const apply = (
+    live: WorkspaceLiveStatus,
+    segment: readonly WorkspaceIdleSegmentPane[] | undefined,
+  ): void => {
+    if (stopped || !seams.allowed()) return;
     const outcome = workspaceIdleOutcome(episode, live, environment.paneId);
     episode = outcome.episode;
     if (outcome.kind !== 'remind') return;
@@ -2021,7 +2235,25 @@ export function createWorkspaceIdleObserver(
         log('proofloop workspace idle reminder suppressed: the flow is idle or project-ready (nothing to advance).');
         return;
       }
-      deliver(live);
+      // (U59) The async status read has returned: the observation must still be
+      // alive and this pane must still read back Brain mode, or the would-be
+      // reminder is withdrawn with zero delivery and zero entry.
+      if (stopped || !seams.allowed()) {
+        log('proofloop workspace idle reminder candidate cancelled: the observation stopped while the status read was in flight.');
+        return;
+      }
+      if (segment !== undefined && segmentAlreadyDelivered(segment)) {
+        log('proofloop workspace idle reminder suppressed: this idle segment was already delivered (Herdr continuity evidence).');
+        return;
+      }
+      if (candidate !== undefined) {
+        log('proofloop workspace idle reminder candidate already pending: waiting for the final idle boundary.');
+        return;
+      }
+      candidate = { observation, status: live.status, segment };
+      // Pi running ⇒ the candidate stays here until the final idle boundary;
+      // idle ⇒ this first release is the actual delivery.
+      releaseCandidate();
     })();
   };
 
@@ -2039,8 +2271,9 @@ export function createWorkspaceIdleObserver(
     }
     refreshing = true;
     try {
-      const live = await readLive();
-      if (live === undefined || stopped) return;
+      const read = await readLive();
+      if (read === undefined || stopped) return;
+      const live = read.live;
       const changed = live.paneIds.length !== paneIds.length || live.paneIds.some((paneId, index) => paneId !== paneIds[index]);
       if (changed) {
         paneIds = live.paneIds;
@@ -2050,7 +2283,7 @@ export function createWorkspaceIdleObserver(
           return;
         }
       }
-      apply(live);
+      apply(live, read.segment);
     } finally {
       refreshing = false;
       if (refreshAgain) {
@@ -2116,6 +2349,11 @@ export function createWorkspaceIdleObserver(
 
   const stop = (): void => {
     stopped = true;
+    if (candidate !== undefined) {
+      const pending = candidate;
+      candidate = undefined;
+      log(`proofloop workspace idle reminder candidate cancelled: the observation ${pending.observation} stopped before the final Pi idle boundary.`);
+    }
     if (reconnectTimer !== undefined) {
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
@@ -2124,7 +2362,17 @@ export function createWorkspaceIdleObserver(
     channel = undefined;
   };
 
-  return { start, stop };
+  /**
+   * Pi's final idle boundary. No candidate ⇒ no Herdr read, no delivery: a Pi
+   * turn event never becomes a reminder trigger. With one ⇒ the ONE recheck +
+   * release of this observation.
+   */
+  const onIdle = (): void => {
+    if (stopped || candidate === undefined) return;
+    releaseCandidate();
+  };
+
+  return { start, stop, onIdle };
 }
 
 // ---------------------------------------------------------------------------
@@ -2291,6 +2539,25 @@ export default function registerFlowControl(pi: ExtensionAPI, flowIdleSeams?: Fl
   let latestContext: ExtensionContext | undefined;
   let observer: WorkspaceIdleObserver | undefined;
   let modeCache: { readonly key: string; readonly enabled: boolean } | undefined;
+  let unsubscribeModeChange: (() => void) | undefined;
+
+  // The mode switch lives in the OTHER extension module (`proofloop-mode.ts`),
+  // which holds its own module scope. The ONE shared surface carries the FACT
+  // that the mode entry just changed — never the state: every signal re-reads
+  // THIS session's own `proofloop:brain_mode` entry, so the mode entry stays the
+  // single state authority and another session's switch never decides here.
+  const MODE_CHANGE_SIGNAL = Symbol.for('proofloop:brain-mode-signal');
+
+  const subscribeModeChange = (listener: () => void): (() => void) => {
+    const host = globalThis as unknown as { [key: symbol]: unknown };
+    const existing = host[MODE_CHANGE_SIGNAL];
+    const listeners = existing instanceof Set ? (existing as Set<() => void>) : new Set<() => void>();
+    host[MODE_CHANGE_SIGNAL] = listeners;
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
 
   const branchOf = (): readonly unknown[] | undefined => {
     const ctx = latestContext;
@@ -2328,10 +2595,16 @@ export default function registerFlowControl(pi: ExtensionAPI, flowIdleSeams?: Fl
     observer = createWorkspaceIdleObserver(environment, {
       openChannel: openHerdrSocketChannel,
       allowed: brainPane,
-      // The ONE delivery: an extension-authored custom message that wakes an
-      // idle Brain (a streaming Brain queues it under Pi's own deliverAs rule).
+      // The ONE delivery: an extension-authored custom message that wakes the
+      // idle Brain. It is only called after the final idle boundary recheck, so
+      // a running Pi never receives it into its unrecoverable queue.
       sendReminder: (content) =>
         pi.sendMessage({ customType: WORKSPACE_IDLE_ENTRY_TYPE, content, display: false }, { triggerTurn: true }),
+      // (U59) Pi's own live control helper is the busy/idle boundary: while a
+      // run (or its retry / queued continuation) is in progress the candidate
+      // never enters the Pi queue. An absent helper falls back to idle, which
+      // preserves the previous immediate-delivery behaviour for direct fixtures.
+      piBusy: () => latestContext?.isIdle?.() === false,
       recordEpisode: (data) => pi.appendEntry(WORKSPACE_IDLE_ENTRY_TYPE, data),
       // (user rule 2026-12-07) The FLOW judge is the EXISTING status observer from
       // the SAME Runtime build — never a second reading of MES — run OFF the Host's
@@ -2353,16 +2626,46 @@ export default function registerFlowControl(pi: ExtensionAPI, flowIdleSeams?: Fl
     void observer.start();
   };
 
+  const stopObserver = (): void => {
+    observer?.stop();
+    observer = undefined;
+  };
+
+  /**
+   * A mode change is only a NOTIFICATION: this pane re-reads its OWN latest
+   * `proofloop:brain_mode` entry and decides. A repeated `/brain` therefore
+   * finds the live observer and leaves its idle episode untouched, while
+   * `/standard` stops it immediately (subscription, reconnect timer and any
+   * in-flight candidate all end with the observation).
+   */
+  const applyModeChange = (): void => {
+    const ctx = latestContext;
+    if (ctx === undefined) return;
+    if (brainPane()) startObserver(ctx);
+    else stopObserver();
+  };
+
+  // (U59) Pi's FINAL idle boundary only releases an already-eligible candidate
+  // through the observation's own recheck. It is NEVER a trigger: with no
+  // candidate nothing is read from Herdr and nothing is delivered.
+  pi.on('agent_settled', async () => {
+    observer?.onIdle();
+  });
+
   // The session is the first point at which this pane's own mode entry and the
   // Herdr environment are both readable. Starting here is NOT a trigger: only a
-  // Herdr workspace-status push can produce a reminder.
+  // Herdr workspace-status push can produce a reminder. The process-level
+  // subscription is session-scoped too, so a reloaded extension instance never
+  // leaves a stale listener behind.
   pi.on('session_start', async (_event, ctx) => {
+    unsubscribeModeChange ??= subscribeModeChange(applyModeChange);
     startObserver(ctx);
   });
 
   // Session-scoped resource: the subscription socket never outlives its session.
   pi.on('session_shutdown', async () => {
-    observer?.stop();
-    observer = undefined;
+    unsubscribeModeChange?.();
+    unsubscribeModeChange = undefined;
+    stopObserver();
   });
 }

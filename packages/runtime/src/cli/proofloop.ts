@@ -2915,6 +2915,30 @@ export function proofloopCli(
     return CLI_EXIT.BLOCKED;
   }
 
+  // (S115-A-T01 / PO-S115-A-03; `tech-spec/contracts.md#/entities/mes-init-cli-contract`)
+  // `mes init` is a request-free infrastructure operation. The OTHER operations'
+  // options (a stage selector, the L2 detail projection, a caller evidence basis
+  // and the construct-only wire output) are refused typed BEFORE the initializer
+  // runs — never silently ignored, never a second input channel for init. The
+  // `--wire` flag is already part of the global rule above; the remaining three
+  // are scoped to this operation only.
+  if (domain === 'mes' && operation === 'init') {
+    const refusedOptions: string[] = [];
+    if (parsed.stage !== undefined) refusedOptions.push('--stage');
+    if (parsed.detail === true) refusedOptions.push('--detail');
+    if (parsed.evidenceBasis !== undefined) refusedOptions.push('--evidence-basis');
+    if (refusedOptions.length > 0) {
+      emitEnvelope(
+        errorEnvelope(
+          command,
+          'RUNTIME.INPUT_INVALID',
+          `mes init accepts no operation options (received: ${refusedOptions.join(', ')}) — initialization takes the project root only, never a selector, a detail projection or a caller evidence basis`,
+        ),
+      );
+      return CLI_EXIT.BLOCKED;
+    }
+  }
+
   // Closed request input: root-bound/no-follow `--request` file or inline
   // `--json`; unknown fields / conflicts fail closed BEFORE any handler runs
   // (dispatcher maps every failure to exit 2, no write).
@@ -3011,12 +3035,16 @@ export function proofloopCli(
     return cliExitForEnvelope(envelope);
   }
 
-  // mes: the mechanical MES persistence adapter. It owns only the
-  // deterministic high-level-semantic-event → durable-fact materialization and
-  // the atomic transaction. The former table-driven Stage-transition entry is
+  // mes: the mechanical MES persistence adapter. It owns the deterministic
+  // high-level-semantic-event → durable-fact materialization + atomic
+  // transaction (`materialize`) and the request-free infrastructure
+  // initialization (`init`, S115-A-T01: the closed-registry gate + the EMPTY
+  // request root already ran above, and the adapter only calls the existing
+  // `initializeMes`). The former table-driven Stage-transition entry is
   // RETIRED: it is not a closed operation any more, so its kinds are refused as
   // unknown operations before any request input / state read. Brain still owns
-  // accept/arbitrate/transition and all routing / recovery decisions.
+  // accept/arbitrate/transition, the Planning-entry predicate and all routing /
+  // recovery decisions.
   if (domain === 'mes') {
     // (S88-C-T01 / PO-S88-08, PO-S88-10; contracts §1.8) W1: the materializer
     // has ALREADY produced its own typed no-write (for Planning / terminal /
