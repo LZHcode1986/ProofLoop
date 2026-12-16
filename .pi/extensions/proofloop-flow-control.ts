@@ -3164,6 +3164,43 @@ function registerFrontendHandoffTool(
       return result;
     }
     if (action === 'read') {
+      // An independent frontend session has no copied record on its own branch:
+      // when it presents the accepted binding from PROPOSE_READY (exact 40-hex
+      // acceptance commit, optionally the presented blob sha256), verify it
+      // directly from read-only Git facts. Nothing is frozen or written.
+      if (params.acceptance_commit !== undefined || params.blob_sha256 !== undefined) {
+        const verify = module.verifyFrontendHandoffBinding as
+          | ((input: {
+              projectRoot: string;
+              deliveryCycleId: string;
+              acceptanceCommit?: string;
+              blobSha256?: string;
+            }) => Record<string, unknown>)
+          | undefined;
+        if (typeof verify !== 'function') {
+          return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime frontend-handoff binding verification entry is unavailable' };
+        }
+        if (params.acceptance_commit !== undefined && typeof params.acceptance_commit !== 'string') {
+          return {
+            status: 'refused',
+            code: 'FRONTEND_HANDOFF.INVALID_INPUT',
+            reason: 'acceptance_commit must be the exact 40-hex acceptance commit presented at PROPOSE_READY',
+          };
+        }
+        if (params.blob_sha256 !== undefined && typeof params.blob_sha256 !== 'string') {
+          return {
+            status: 'refused',
+            code: 'FRONTEND_HANDOFF.INVALID_INPUT',
+            reason: 'blob_sha256 must be the exact 64-hex blob sha256 presented at PROPOSE_READY',
+          };
+        }
+        return verify({
+          projectRoot: ctx.cwd,
+          deliveryCycleId,
+          ...(typeof params.acceptance_commit === 'string' ? { acceptanceCommit: params.acceptance_commit } : {}),
+          ...(typeof params.blob_sha256 === 'string' ? { blobSha256: params.blob_sha256 } : {}),
+        });
+      }
       const fromBranch = module.frontendHandoffRecordsFromBranch as
         | ((entries: readonly unknown[]) => readonly unknown[])
         | undefined;
@@ -3196,13 +3233,14 @@ function registerFrontendHandoffTool(
     name: 'proofloop_frontend_handoff',
     label: 'ProofLoop Frontend Handoff',
     description:
-      'Record or read the accepted frontend handoff for the current delivery cycle. Read-only Git facts; the frontend track is never dispatched, reminded or reviewed automatically.',
+      'Record or read the accepted frontend handoff for the current delivery cycle. Read-only Git facts; an independent session can verify the presented acceptance commit (and blob sha256) without copying the Brain session record; the frontend track is never dispatched, reminded or reviewed automatically.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['record', 'read'] },
         delivery_cycle_id: { type: 'string' },
         acceptance_commit: { type: 'string' },
+        blob_sha256: { type: 'string' },
       },
       required: ['action', 'delivery_cycle_id'],
       additionalProperties: false,

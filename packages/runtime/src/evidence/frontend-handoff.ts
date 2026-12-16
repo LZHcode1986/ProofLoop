@@ -127,6 +127,17 @@ export type FrontendHandoffResolution =
   | { readonly status: 'none'; readonly staleRecords: readonly FrontendHandoffRecord[] }
   | { readonly status: 'refused'; readonly code: FrontendHandoffRefusalCode; readonly reason: string };
 
+/** Read-only result of verifying an explicitly presented handoff binding. */
+export type FrontendHandoffBindingResolution =
+  | {
+      readonly status: 'accepted';
+      readonly scope: FrontendHandoffScope;
+      readonly presentation: string;
+      readonly independentEntry: FrontendIndependentEntry;
+    }
+  | { readonly status: 'unaccepted'; readonly path: string; readonly reason: string }
+  | { readonly status: 'refused'; readonly code: FrontendHandoffRefusalCode; readonly reason: string };
+
 interface FrontendHandoffRefused {
   readonly status: 'refused';
   readonly code: FrontendHandoffRefusalCode;
@@ -386,7 +397,7 @@ export function resolveFrontendHandoff(input: {
       return {
         status: 'unaccepted',
         path: FRONTEND_HANDOFF_PATH,
-        reason: `${FRONTEND_HANDOFF_PATH} exists in the worktree but no accepted handoff record exists for delivery_cycle_id ${JSON.stringify(input.deliveryCycleId)}`,
+        reason: `${FRONTEND_HANDOFF_PATH} exists in the worktree, but this session's active branch carries no accepted handoff record for delivery_cycle_id ${JSON.stringify(input.deliveryCycleId)}; a worktree file alone is not acceptance, and this does not mean the Brain session has no accepted record — an independent frontend session can verify the presented binding by passing acceptance_commit (and blob_sha256) to read`,
       };
     }
     return { status: 'none', staleRecords };
@@ -417,6 +428,82 @@ export function resolveFrontendHandoff(input: {
       reason: `the worktree ${FRONTEND_HANDOFF_PATH} differs from the accepted blob at ${JSON.stringify(record.acceptance_head)}; an unaccepted draft is never presented as the current scope`,
     };
   }
+  const presentation = presentationFor(record);
+  return {
+    status: 'accepted',
+    scope: presentation.scope,
+    presentation: presentation.presentation,
+    independentEntry: presentation.independentEntry,
+  };
+}
+
+/**
+ * Verify an explicitly presented accepted handoff binding from Git facts.
+ *
+ * An independent frontend session does not share the Brain session's branch
+ * record; the binding presented at PROPOSE_READY is `(delivery_cycle_id,
+ * acceptance commit, blob sha256)`. This read-only verification re-reads the
+ * exact commit's blob (never the worktree as acceptance), checks the presented
+ * digest when supplied, and requires the worktree copy to equal the accepted
+ * bytes. Nothing is written or frozen: no copied record, durable pointer or
+ * second ledger is created.
+ */
+export function verifyFrontendHandoffBinding(input: {
+  readonly projectRoot: string;
+  readonly deliveryCycleId: string;
+  readonly acceptanceCommit?: string;
+  readonly blobSha256?: string;
+}): FrontendHandoffBindingResolution {
+  if (!isNonEmptyString(input.deliveryCycleId)) {
+    return { status: 'refused', code: 'FRONTEND_HANDOFF.INVALID_INPUT', reason: 'delivery_cycle_id must be a non-empty string' };
+  }
+  if (!isNonEmptyString(input.acceptanceCommit) || !FULL_GIT_OBJECT_ID.test(input.acceptanceCommit)) {
+    return {
+      status: 'refused',
+      code: 'FRONTEND_HANDOFF.INVALID_INPUT',
+      reason: 'acceptanceCommit must be the exact 40-hex acceptance commit presented at PROPOSE_READY',
+    };
+  }
+  if (input.blobSha256 !== undefined && (!isNonEmptyString(input.blobSha256) || !SHA256_RE.test(input.blobSha256))) {
+    return {
+      status: 'refused',
+      code: 'FRONTEND_HANDOFF.INVALID_INPUT',
+      reason: 'blobSha256 must be the exact 64-hex blob sha256 presented at PROPOSE_READY',
+    };
+  }
+  let read: ReturnType<typeof readHandoffBlob>;
+  try {
+    read = readHandoffBlob(input.projectRoot, input.acceptanceCommit);
+  } catch (error) {
+    return refusedFromGit(error, 'cannot read the presented frontend handoff acceptance commit');
+  }
+  if (read === undefined) {
+    return refusal(
+      'FRONTEND_HANDOFF.UNREADABLE',
+      `the presented frontend handoff ${FRONTEND_HANDOFF_PATH} is absent from acceptance commit ${JSON.stringify(input.acceptanceCommit)}`,
+    );
+  }
+  if (input.blobSha256 !== undefined && read.sha256 !== input.blobSha256) {
+    return refusal(
+      'FRONTEND_HANDOFF.DIGEST_MISMATCH',
+      `the presented frontend handoff digest does not match: presented=${input.blobSha256}, commit=${read.sha256}`,
+    );
+  }
+  if (compareWorktreeHandoff(input.projectRoot, read.bytes) === 'different') {
+    return {
+      status: 'unaccepted',
+      path: FRONTEND_HANDOFF_PATH,
+      reason: `the worktree ${FRONTEND_HANDOFF_PATH} differs from the accepted blob at ${JSON.stringify(read.head)}; an unaccepted draft is never presented as the current scope`,
+    };
+  }
+  const record: FrontendHandoffRecord = {
+    kind: FRONTEND_HANDOFF_ENTRY_KIND,
+    native_key: `frontend_handoff:${input.deliveryCycleId}:${read.sha256}`,
+    delivery_cycle_id: input.deliveryCycleId,
+    acceptance_head: read.head,
+    path: FRONTEND_HANDOFF_PATH,
+    blob_sha256: read.sha256,
+  };
   const presentation = presentationFor(record);
   return {
     status: 'accepted',
