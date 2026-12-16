@@ -20,10 +20,21 @@ The only entry fact is the handoff binding presented at `PROPOSE_READY`:
 
 - `delivery_cycle_id` and `tech-spec/frontend.md` at its exact acceptance commit with the blob sha256 the Brain displayed.
 - If there is no such binding, the binding belongs to another cycle, or its digest / commit cannot be verified, stop and report the gap. A worktree-only `tech-spec/frontend.md` is not an authorized handoff.
-- Work one independently reviewable outcome per batch branch `fe/<batch-id>`, beginning from the authorized baseline.
+- Work one independently reviewable outcome per batch branch `fe/<batch-id>` in its dedicated worktree (see below).
 - Before delivery, bind the batch HEAD, the review baseline (the configured main branch commit), and the actual file set computed by `git diff <main>...fe/<batch-id>`. Never substitute a hand-written file list.
 
 Use current code reality to decide HOW. Do not let implementation convenience change WHAT the handoff requires.
+
+## Dedicated worktree before editing
+
+Start every frontend batch in its own git worktree on branch `fe/<batch-id>`, created from the current main HEAD before the first edit:
+
+- Put the worktree in a sibling directory named `<main-repo-dir>-fe-<batch-id>`, outside the main checkout and outside `.proofloop/worktrees/`.
+- Run all edits, dependency installs, builds, and checks from that directory. Keep the main checkout on main and clean; treat it and the framework lane worktrees under `.proofloop/worktrees/` as read-only.
+- If the main checkout is dirty, the target directory already exists for another batch, or the branch is already checked out in another worktree, stop and report the gap.
+- Verify the handoff binding against the exact `acceptance_commit` + `blob_sha256`. Because the worktree sits outside the repository, its path needs no `.gitignore` entry; the repository's existing ignore rules apply to files inside it.
+
+**Completion criterion:** before any edit, `git rev-parse --show-toplevel` resolves to the dedicated worktree on `fe/<batch-id>`, the main checkout is clean on main, and the handoff binding is verified.
 
 ## Authority and freedom
 
