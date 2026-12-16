@@ -1,11 +1,12 @@
-# ProofLoop v2 — 流程模板仓库
+# ProofLoop v2 — 流程框架仓库
 
 本仓库是 **ProofLoop v2 新流程模型**（Propose → Planning → Execute → Review →
-PROJECT_READY）的干净模板：包含迁移到新项目所需的流程文件、四类 canonical Authority
-模板、Role Skill / Contract / Brain host 入口，以及 `packages/runtime/test/` 中的
-Runtime 测试与 fixtures；不含任何历史 Stage 数据或机器事实（`.proofloop/`）。
+PROJECT_READY）的可复用干净框架：包含迁移到新项目所需的流程文件、Role Skill / Contract /
+Brain host 入口、Runtime 源码与 7 个框架脚本。**不含**权威文档模板（`PRD.md`、`tech-spec/`）、
+测试组件/用例、历史 Stage 数据、`.proofloop/` 机器事实，以及由项目自备的
+`verification-commands.json` 与 `scripts/test-channels.mjs`。
 
-**用途**：把本仓库复制到新项目，按 `MIGRATION.md` 改写需求文档并初始化。
+**用途**：把本仓库复制到新项目，按 `MIGRATION.md` 创建自己的权威文档、验证声明并初始化。
 
 ## 主流程
 
@@ -28,15 +29,15 @@ Propose / 规划 (HITL)   → PROPOSE_READY
 
 | 路径 | 内容 | 迁移方式 |
 |---|---|---|
-| `packages/kernel` / `packages/runtime` | 校验核心 + public CLI（机械 domain：`boundary close`、`integration apply`；只读 `status` observation entry） | 直接复制 |
+| `packages/kernel` / `packages/runtime` | 校验核心 + public CLI 源码（机械 domain：`boundary close`、`integration apply`；只读 `status` observation entry） | 直接复制 |
 | `.agents/skills/` | Pi/AGY 共用的 Role、Capability Skills（`planner` / `worker` / `stage-reviewer` 等）；Execute Flow orchestration 由 `.agents/contracts/brain/automation/execute.md` 持有 | 直接复制 |
 | `.agents/contracts/` | Brain/Role Contracts（字段、边界和状态语义；含 `brain/automation/mes.md` MES Contract） | 直接复制 |
-| `.agents/agent_config.json` | Herdr Link configured-start config；dispatch identity 与 config key 一一对应，`.agents/contracts/brain/automation/workflow.md` 拥有机械 dispatch 顺序，`.agents/contracts/brain/automation/agent-lifecycle.md` 拥有 ProofLoop lifecycle | 直接复制后按项目调整 |
-| `.opencode/agents/brain.md` | OpenCode 唯一 Brain host primary（thin host）；只保留 Brain identity、必要权限与 canonical workflow pointer（按事件选侧：`.agents/contracts/brain/hitl/workflow.md` 或 `.agents/contracts/brain/automation/workflow.md`） | 按 host 复制并核对 |
-| `.pi/extensions/proofloop-mode.ts` | Pi Brain host entry（thin host）；只保留 mode 切换、持久化与同一 canonical workflow pointer（按事件选侧：`.agents/contracts/brain/hitl/workflow.md` 或 `.agents/contracts/brain/automation/workflow.md`） | 按 host 复制并核对 |
-| `PRD.md` / `tech-spec/` | canonical Product / Technical Authority templates（需改写） | 复制后改写 |
-| `AGENTS.md` | 项目规则 | 直接复制 |
-| `package.json` 等 | 构建配置 | 直接复制 |
+| `.opencode/agents/brain.md`、`.opencode/agent-permissions.md` | OpenCode 唯一 Brain host primary（thin host）；只保留 Brain identity、必要权限与 canonical workflow pointer（按事件选侧：`.agents/contracts/brain/hitl/workflow.md` 或 `.agents/contracts/brain/automation/workflow.md`） | 按 host 复制并核对 |
+| `.pi/extensions/proofloop-mode.ts`、`.pi/extensions/proofloop-flow-control.ts` | Pi Brain host entry（thin host）；只保留 mode 切换、持久化与同一 canonical workflow pointer（按事件选侧：`.agents/contracts/brain/hitl/workflow.md` 或 `.agents/contracts/brain/automation/workflow.md`） | 按 host 复制并核对 |
+| `scripts/`（7 个框架工具） | 框架流程直接调用的机械工具 | 直接复制 |
+| `AGENTS.md`、`MIGRATION.md`、`README.md` | 项目规则、迁移指南与框架说明 | 直接复制（项目可补充自身条目） |
+| `package.json`、`package-lock.json`、`tsconfig.json`、`opencode.json`、`.gitattributes`、`.gitignore` | 工程骨架 | 直接复制 |
+| `.agents/agent_config.json`、`verification-commands.json`、`scripts/test-channels.mjs` | 项目自备：Herdr Link 本地配置、根验证命令声明、通道 owner（`--full` 需要） | 不复制，按 `MIGRATION.md` 自行创建 |
 
 ## 快速开始
 
@@ -48,9 +49,10 @@ node packages/runtime/dist/cli/proofloop.js integration apply --json # 机械 In
 node packages/runtime/dist/cli/proofloop.js status --json            # 只读 MES observation
 ```
 
-> S01 Runtime 已交付 root-bound MES snapshot/seed、fact/binding validation 与只读 `proofloop status`
-> observation seam；Brain operational write-back / rich aggregation / 完整 cross-runtime E2E 仍为 follow-up。
-> MES/status 语义见 `.agents/contracts/brain/automation/mes.md`。
+> Runtime 已交付 root-bound MES snapshot/seed、fact/binding validation、MES operational transaction layer
+> （`packages/runtime/src/mes/transaction.ts`，唯一 normal durable mutator）与只读 `proofloop status`
+> observation seam；Brain host 接线（经 transaction layer 的 operational write-back）、rich aggregation /
+> 完整 cross-runtime E2E 仍为 follow-up。MES/status 语义见 `.agents/contracts/brain/automation/mes.md`。
 
 详细迁移步骤见 **[MIGRATION.md](MIGRATION.md)**。
 

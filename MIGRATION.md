@@ -13,10 +13,15 @@
 | `.agents/skills/` | Pi/AGY 共用的 Role、Capability 和 Phase/Orchestration Skills（按当前目录复制） |
 | `.opencode/agents/brain.md`、`.opencode/agent-permissions.md` | OpenCode 唯一 Brain host primary（thin host）；只保留 Brain identity、必要权限与 canonical workflow pointer（`.agents/contracts/brain/automation/workflow.md`） |
 | `.pi/extensions/proofloop-mode.ts`、`.pi/extensions/proofloop-flow-control.ts` | Pi Brain host entry（thin host）：`proofloop-mode.ts` 只保留 mode 切换、持久化与同一 canonical workflow pointer（`.agents/contracts/brain/automation/workflow.md`）；`proofloop-flow-control.ts` 是 Host 侧收信/信封校验/门禁扩展（`envelope validate` 与结果信封的 same-source 校验在此） |
-| `scripts/`（7 个框架工具） | 框架流程直接调用的机械工具：`verification-artifact.mjs`（回归面工件的生成与 `--verify` 校验）、`stage-review-publish.mjs`（Stage Review PASS 单元的唯一发布入口）、`stage-archive.mjs`（Stage 归档）、`read-planning-binding.mjs`（只读规划绑定三元组）、`derive-request.mjs`（从既有闭集派生请求）、`static-active-surface.mjs`（静态活跃面扫描）、`executed-files-reporter.mjs`（执行文件报告）。**除这 7 个外的脚本属设计仓库测试工具，不复制** |
+| `scripts/`（7 个框架工具） | 框架流程直接调用的机械工具：`verification-artifact.mjs`（回归面工件的生成与 `--verify` 校验；v2 树身份枚举本仓实际 Git 文件集，仅排除 `delivery/`）、`stage-review-publish.mjs`（Stage Review PASS 单元的唯一发布入口）、`stage-archive.mjs`（Stage 归档）、`read-planning-binding.mjs`（只读规划绑定三元组）、`derive-request.mjs`（从既有闭集派生请求）、`static-active-surface.mjs`（静态活跃面扫描）、`executed-files-reporter.mjs`（执行文件报告）。**除这 7 个外的脚本属设计仓库测试工具，不复制**；根 `verification-commands.json` 与 `scripts/test-channels.mjs` 由项目自备（见下），也不从框架同步 |
 | `.proofloop/runtime.lock` | 框架运行时锁；直接复制即可（内容见第三步「runtime.lock 初始化」） |
 | `.github/` | **不要复制**：CI 只属于框架仓库（Windows 侧上传 GitHub 时使用），业务仓库不使用、也不带这套 workflow |
 | `.gitattributes`、`.gitignore`、`README.md`、`AGENTS.md`、`opencode.json` | 工程骨架与项目规则：`README.md` 说明框架用法，`AGENTS.md` 是流程纪律与职责边界，`opencode.json` 是 harness 配置（按需；`tui.json` 保持停用，不得恢复旧 plugin dispatch） |
+
+### 项目自备的验证声明与通道 owner（不由框架携带）
+
+- **根 `verification-commands.json`**（Git-tracked）：`scripts/verification-artifact.mjs` 的唯一命令来源，没有默认命令，也不接受调用方传命令。采用 `proofloop/verification-commands/v2` 闭集 `{schema, commands, full_commands}`，每项 `{command, count_profile}`（`count_profile` 仅 `node-test-summary`）。每个命令项必须只产生**一份** `node:test` 摘要（多份会被 `RUN_COUNTS_AMBIGUOUS` 拒绝）。新项目按自己的实际测试入口创建；不复制设计仓库的声明，也不在根 `package.json` 引入设计仓库的 `test:inner` / `test:full`。
+- **`scripts/test-channels.mjs`**（Git-tracked，交付边界 `--full` 需要）：项目自备的通道 owner，导出 `repoRoot`、`allTestFiles()`（仓库相对测试源文件）与 `executableFor(source)`（仓库相对可执行文件）。`--full` 还要求运行输出带 `scripts/executed-files-reporter.mjs` 产生的唯一 `# EXECUTED-FILES` / `# FAILED-TESTS` 集合，并与该 owner 的全集逐文件相等；普通集成工件（Stage Review 所需）不需要它。
 
 ## 第二步：创建自己的权威文档（从零创建，不复制）
 
