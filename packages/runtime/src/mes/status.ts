@@ -1352,6 +1352,15 @@ function buildCurrentOperationalBasis(typed: readonly MesFactEnvelope[]): Curren
     if (fact.scope?.task_id !== undefined) taskById.set(fact.scope.task_id, fact);
   }
   const effectiveBlocked = new Map<string, string | undefined>();
+  // (S04 blocked fix) A blocker is RESOLVED when the CURRENT Task fact
+  // `taskById` converged for it has `task_status === TASK_COMPLETE`. The
+  // durable `blocked_by_task_id` edge (and the Plan's own blocked_by
+  // declaration) stays an untouched, read-only historical observation — only
+  // the projection outcome changes. The check sits where a blocker id is
+  // produced, so the direct edge and the `depends_on_task_ids` recursion share
+  // the SAME rule (and the L1 counter / work-item exclusion consume it).
+  const blockerResolved = (blockerTaskId: string): boolean =>
+    taskById.get(blockerTaskId)?.task_status === 'TASK_COMPLETE';
   const computeBlocked = (taskId: string, visiting: Set<string>): string | undefined => {
     if (effectiveBlocked.has(taskId)) return effectiveBlocked.get(taskId);
     if (visiting.has(taskId)) return undefined;
@@ -1360,7 +1369,7 @@ function buildCurrentOperationalBasis(typed: readonly MesFactEnvelope[]): Curren
     let result: string | undefined;
     if (fact !== undefined) {
       if (fact.blocked_by_task_id !== undefined) {
-        result = fact.blocked_by_task_id;
+        if (!blockerResolved(fact.blocked_by_task_id)) result = fact.blocked_by_task_id;
       } else {
         for (const dep of fact.depends_on_task_ids ?? []) {
           const depBlocked = computeBlocked(dep, visiting);
