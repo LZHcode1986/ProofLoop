@@ -10,7 +10,7 @@
 | `worker` | `continuation` | 同一 Slice lane 内执行被投影的 current Task，必要时 bounded repair；`MES_MAINTENANCE` 下只交付 Git/Link evidence，不写 MES |
 | `prototype` | `continuation` | 同一 Prototype/Hard Part 绑定下继续，必要时调用 Researcher |
 | `code-verifier` | `review-loop` | Slice 独立初审、finding、repair 后有界复查；`MES_MAINTENANCE` 下 evidence-only CV |
-| `stage-plan-verifier` | `review-loop` | candidate Plan 与 referenced Map entry 独立验证；Plan 或 Map material revision 时 fresh full initial |
+| `stage-plan-verifier` | `review-loop` | candidate Plan 与 referenced Map entry 独立验证；Plan 或 Map 修订默认由同一 SPV 做 bounded recheck，仅 reset 三条才 fresh full initial |
 | `stage-reviewer` | `review-loop` | normal Stage 三轴初审、repair 后复查或 reset；`MES_MAINTENANCE` 下 evidence-only maintenance Review |
 <!-- /dup:lc-s1-table -->
 
@@ -52,7 +52,7 @@ Only a Brain-confirmed real `USER_DECISION_REQUIRED` creates a local human pause
 | Execute Flow Contract（`MES_MAINTENANCE`） | maintenance branch：全部 evidence-only Slice lifecycle 到 maintenance Review | dependency-ready Slice lane；Worker/CV/Integration/cleanup 均按 maintenance binding 继续 | Brain 接纳全部 maintenance Review evidence，且无 pending Slice/repair/recovery；随后进入 controlled-recovery decision，不写 MES | recovery tuple、Plan/Authority/Git basis、quarantine 或 Brain authorization 失效 |
 | `prototype` | Prototype continuation 或 Researcher detour 期间 | technical result 后 Prototype basis 仍 current | legal terminal technical Result 被接纳 | binding、identity 或 snapshot 失效 |
 | `code-verifier` | finding → repair/recheck 全程 | bounded repair 后，在同一 review basis 下继续；`MES_MAINTENANCE` 保持 frozen/forensic/audit + live Git basis | Brain 接纳 CV PASS 且 candidate ref durable，达到对应 mode 的 `READY_TO_INTEGRATE`，且无 pending repair/recheck；maintenance PASS 只形成 evidence，不写 MES；或显式 cancel/reset/binding invalidation | binding、identity、review basis 或 maintenance tuple 失效 |
-| `stage-plan-verifier` | 当前 candidate verification cycle | Plan 或 Map material revision 仅复用 transport identity，必须对新 tuple（candidate Plan + referenced Map entry + Authority + exact candidate Git basis）fresh full initial | Brain 接纳 `PLAN_READY` 并建立 accepted Plan | binding、identity、referenced Map entry 或 candidate tuple 失效 |
+| `stage-plan-verifier` | 当前 candidate verification cycle | Plan 或 Map 修订后由同一 SPV 在新 tuple（candidate Plan + referenced Map entry + Authority + exact candidate Git basis）上做 bounded recheck；仅 reset 三条才 fresh full initial | Brain 接纳 `PLAN_READY` 并建立 accepted Plan | binding、identity、referenced Map entry 或 candidate tuple 失效 |
 | `stage-reviewer` | normal Stage 或 maintenance evidence review 的 finding → repair → recheck 全程 | repair 后的 bounded recheck；maintenance 绑定 Git evidence + frozen/forensic/audit | normal `STAGE_ACCEPTED` 被 Brain 接纳，或 maintenance Review evidence 被 Brain 接纳且不写 MES | binding、identity、review basis 或 maintenance tuple 失效 |
 <!-- /dup:lc-s3-matrix -->
 

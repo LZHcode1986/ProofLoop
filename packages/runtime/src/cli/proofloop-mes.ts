@@ -40,7 +40,15 @@ import type { MesInitRecord } from '../mes/bootstrap';
 import type { MesMaterializationResult } from '../mes/materialize';
 import { TASK_START_EVENT_KIND } from '../mes/semantic-event-task-start';
 import type { MesSemanticEvent, MesSemanticEventBinding } from '../mes/semantic-event';
-import { deriveResultTimeGuidance, withResultTimeGuidance } from '../mes/work-item-result-guidance';
+import { CV_RESULT_EVENT_KIND } from '../mes/semantic-event-cv';
+import {
+  deriveResultTimeGuidance,
+  deriveVerifiedResultTimeGuidance,
+  withResultTimeGuidance,
+  withResultTimeGuidanceDiagnostic,
+  type ResultTimeGuidance,
+  type ResultTimeGuidanceDiagnostic,
+} from '../mes/work-item-result-guidance';
 import {
   collectMesBindingShapeFindings,
   collectMesPayloadShapeFindings,
@@ -112,12 +120,53 @@ export function runMesDomain(root: string, command: CliCommand, request: CliRequ
       binding: (request.binding ?? {}) as unknown as MesSemanticEventBinding,
     };
     const result = createMesSemanticEventMaterializer(root).materialize(event);
-    // (S88-B-T01 / PO-S88-06 / E2E-93) The EXISTING acceptance validation has
-    // already run (binding / schema / Git basis, no-write on any failure). The
-    // result-time guidance is added AFTER it as a read-only, non-durable
-    // pointer — it never gates the write, never routes and never dispatches.
-    // A replay (nothing materialized) is an EXPIRED result: it adds none.
-    const guidance = result.materialized.length === 0 ? undefined : deriveResultTimeGuidance(event.payload);
+    // (S88-B-T01 / PO-S88-06 / E2E-93; S131-A-T01) The EXISTING acceptance
+    // validation has already run (binding / schema / Git basis, no-write on any
+    // failure). The result-time guidance is added AFTER it as a read-only,
+    // non-durable pointer — it never gates the write, never routes and never
+    // dispatches. A replay (nothing materialized) is an EXPIRED result: it adds
+    // none. CV receipts project through the verified identity (kind + validated
+    // payload.result.verdict + scope), never through a bare payload guess.
+    let guidance: ResultTimeGuidance | undefined;
+    let guidanceDiagnostic: ResultTimeGuidanceDiagnostic | undefined;
+    if (result.materialized.length > 0) {
+      if (event.event_kind === CV_RESULT_EVENT_KIND) {
+        const cv = event.payload.result as Record<string, unknown> | undefined;
+        const verdict = typeof cv?.verdict === 'string' ? cv.verdict : undefined;
+        const stageId = typeof cv?.stage_id === 'string' ? cv.stage_id : undefined;
+        const sliceId = typeof cv?.slice_id === 'string' ? cv.slice_id : undefined;
+        const planRef = typeof cv?.planRef === 'string' ? cv.planRef : undefined;
+        if (verdict !== undefined && stageId !== undefined && sliceId !== undefined) {
+          const projected = deriveVerifiedResultTimeGuidance({
+            kind: 'cv_result',
+            result: verdict,
+            scope: {
+              stage_id: stageId,
+              slice_id: sliceId,
+              ...(planRef === undefined ? {} : { plan_ref: planRef }),
+            },
+          });
+          if (projected.ok) guidance = projected.guidance;
+          else guidanceDiagnostic = projected.diagnostic;
+        } else {
+          guidanceDiagnostic = {
+            code: 'RUNTIME.INPUT_INVALID',
+            message: 'the accepted CV result carries no readable payload.result verdict / stage_id / slice_id',
+            identity: {
+              result_kind: 'cv_result',
+              result: verdict ?? '',
+              scope: {
+                ...(stageId === undefined ? {} : { stage_id: stageId }),
+                ...(sliceId === undefined ? {} : { slice_id: sliceId }),
+              },
+            },
+            missing: ['result:verdict'],
+          };
+        }
+      } else {
+        guidance = deriveResultTimeGuidance(event.payload);
+      }
+    }
     // (S93-B-T02 / PO-S93-B-03) The re-delivered JIT of a still-valid replay is
     // marked as a CURRENT derivation on the same narrow result; every other
     // materialization result stays byte-identical to what the family returned.
@@ -126,7 +175,10 @@ export function runMesDomain(root: string, command: CliCommand, request: CliRequ
       projection === undefined
         ? result
         : { ...result, jit_read_set_projection: projection };
-    return withResultTimeGuidance(okEnvelope(command, delivered), guidance);
+    return withResultTimeGuidanceDiagnostic(
+      withResultTimeGuidance(okEnvelope(command, delivered), guidance),
+      guidanceDiagnostic,
+    );
   } catch (error) {
     if (error instanceof MesMaterializationError) {
       return errorEnvelope(command, failureCode(error.code), error.message);

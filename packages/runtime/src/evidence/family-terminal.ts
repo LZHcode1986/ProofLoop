@@ -56,6 +56,8 @@ import {
   type EvidenceUnit,
 } from './flow-evidence';
 import type { MesFactEnvelope } from '../mes/types';
+import { FRONTEND_OBSERVATION_FACT_KIND, parseFrontendObservationReference } from './frontend-handoff';
+import { FULL_REGRESSION_FACT_KIND, parseFullRegressionReference } from './full-regression';
 
 /** The one Project terminal family key (closed). */
 const TERMINAL_FAMILY_KEY = 'terminal';
@@ -69,7 +71,11 @@ const SUPPORTED_TERMINAL_RELATION_KINDS = new Set([
 ]);
 
 /** Closed supported durable fact-kind set of the terminal family. */
-const SUPPORTED_TERMINAL_FACT_KINDS = new Set(['project_ready']);
+const SUPPORTED_TERMINAL_FACT_KINDS = new Set([
+  'project_ready',
+  FRONTEND_OBSERVATION_FACT_KIND,
+  FULL_REGRESSION_FACT_KIND,
+]);
 
 const CANONICAL_STAGE_ID_RE = /^S\d+$/;
 
@@ -111,6 +117,29 @@ export function validate(input: unknown): EvidenceUnit {
     fail('EVIDENCE.INVALID_FACT', `terminal unit must declare exactly ONE project_ready terminal fact (found ${terminalFacts.length})`);
   }
   const terminalRef = terminalFacts[0].ref;
+  // (S125-C) At most ONE source-traceable frontend observation may accompany
+  // the terminal output. It is an observation only: `rebuild` ignores it, so
+  // MES / support closure / currentness are never affected. A malformed
+  // observation locator is typed no-write.
+  const frontendFacts = unit.facts.filter((fact) => fact.fact_kind === FRONTEND_OBSERVATION_FACT_KIND);
+  if (frontendFacts.length > 1) {
+    fail('EVIDENCE.INVALID_FACT', `terminal unit may declare at most ONE ${FRONTEND_OBSERVATION_FACT_KIND} fact (found ${frontendFacts.length})`);
+  }
+  if (frontendFacts.length === 1 && parseFrontendObservationReference(frontendFacts[0].ref) === undefined) {
+    fail('EVIDENCE.INVALID_FACT', `terminal unit ${FRONTEND_OBSERVATION_FACT_KIND} fact carries no canonical observation locator`);
+  }
+  // (S132-B-T01) At most ONE derived `full_regression` evidence reference may
+  // accompany the terminal output. It binds the delivery-boundary record's
+  // `commit + path + sha256` plus the per-item disposition register (empty when
+  // the run had no failure). A malformed reference is typed no-write, and
+  // `rebuild` ignores it: MES / support closure / currentness are unchanged.
+  const fullRegressionFacts = unit.facts.filter((fact) => fact.fact_kind === FULL_REGRESSION_FACT_KIND);
+  if (fullRegressionFacts.length > 1) {
+    fail('EVIDENCE.INVALID_FACT', `terminal unit may declare at most ONE ${FULL_REGRESSION_FACT_KIND} fact (found ${fullRegressionFacts.length})`);
+  }
+  if (fullRegressionFacts.length === 1 && parseFullRegressionReference(fullRegressionFacts[0].ref) === undefined) {
+    fail('EVIDENCE.INVALID_FACT', `terminal unit ${FULL_REGRESSION_FACT_KIND} fact carries no canonical record reference (commit + path + sha256 + per-item disposition)`);
+  }
   // (S30-A-T02 / PO-S30-A-03) The planned set is the EXACT Stage-ID key set of
   // the two per-Stage relation kinds: every Stage carries exactly one result
   // edge AND one verification edge, the two key sets are equal and non-empty.

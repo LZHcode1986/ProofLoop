@@ -80,7 +80,7 @@ Runtime admission。缺任一输入、ref 无法解析或 scope 不闭合时返�
 - 不使用旧 cv_level 或遗留验证分级机制；runtime launch configuration belongs to Herdr Link `.agents/agent_config.json`; this Skill does not define it.
 - `verification_type: initial`：独立初审必须 fresh CV，完整执行独立反驳。
 - `verification_type: recheck`：默认用同一 CV continuation 做 bounded incremental 复查（只覆盖前次 failed
-  criterion、concrete counterexample、repair diff 与 `required_recheck_scope`）；仅 target/basis 重大变化、
+  criterion、concrete counterexample、repair diff，以及回执提供时的 `required_recheck_scope`）；仅 target/basis 重大变化、
   session/identity 丢失、CV 写 artifact 或 binding/Result 无法重读时返回 `REVIEW_RESET_REQUIRED` 并
   fresh full initial。
 - 独立反驳完成前不读 Worker Evidence；先读 Slice Goal、Technical Authority/Acceptance（Architecture / Contracts / Acceptance；PRD 不作判定 basis——绑定验证命令内部对受版本控制文件含 PRD.md 的机械读取不属 basis，见 SKILL「变更边界」/ STATIC-27）、Plan、code/tests/diff/snapshot；CV 不消费 Brain-projected Slice semantics，自读 Plan 与 tech-spec。
@@ -122,10 +122,10 @@ scope_violations: []
 forbidden_substitutions: []
 regression_failures: []
 claimed_route_code: IMPLEMENTATION_DEFECT | PLAN_GAP | TECHNICAL_UNKNOWN | RUNTIME_BLOCKER | USER_DECISION_REQUIRED | EVIDENCE_GAP | null
-# FINDINGS only（required 当且仅当 verdict=FINDINGS）：
+# FINDINGS only（仅 verdict=FINDINGS 可携带；其它 verdict 禁带）：
 failed_criterion: <required>
-failure_signature: <required>
-required_recheck_scope: [<bounded recheck refs>]   # required，且 non-empty
+failure_signature: <optional>   # 可独立省略；提供时 non-empty、无控制字符
+required_recheck_scope: [<bounded recheck refs>]   # 可独立省略；提供时 non-empty ref 列表
 # 已移除的旧 recheck 字段（previous_failure_signature / repair_diff_basis）不属于现行闭集：
 # 现行 shape / construct / validate 一律按闭集拒绝；它们只由接收侧对已接纳旧回执的冻结重放规则处理，
 # 任何新回执都不得携带（携带即构造/校验失败，不得发送）。
@@ -137,7 +137,7 @@ resume_target: producer | planner | authority-owner | research | recovery | veri
 ```
 
 - `PASS`：无 concrete counterexample 且反驳完成；`NORMAL` 返回 Brain/MES transaction flow，`MES_MAINTENANCE` 返回 evidence-only freeze-and-boundary flow。各 mode 下只有 PASS 且 durable canonical candidate ref 已建立才允许进入对应 Integration；`MES_MAINTENANCE` 的 Integration 只形成 Git evidence，不形成 MES `INTEGRATED`。
-- `FINDINGS`：带 failed criterion、failure signature 与 bounded recheck scope；由 Brain 决定 owner/route
+- `FINDINGS`：必须带 failed criterion；failure signature 与 bounded recheck scope 可独立省略（提供时按上方值规则校验）；由 Brain 决定 owner/route
   （典型为 bounded Worker repair 后同一 CV recheck）。
 - `BLOCKED`：无法验证或超出 CV 权限，带结构化 blocker 回 Brain。
 - `REVIEW_RESET_REQUIRED`：只用于要求 fresh full initial 的 lifecycle 信号，不是可替代 `PASS` 的结果。

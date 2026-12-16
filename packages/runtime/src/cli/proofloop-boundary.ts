@@ -75,6 +75,21 @@ function requestFromCli(request: CliRequestInput): BoundaryCloseRequest {
     ...(request.attempt_scope !== undefined
       ? { attempt_scope: request.attempt_scope }
       : {}),
+    // (S125-B-T01 / PO-S125-B-01) the `frontend-merge` form / binding face is
+    // forwarded verbatim; the ONE owner (`frontend-merge.ts`) judges it.
+    ...(request.frontend_form !== undefined ? { frontend_form: request.frontend_form } : {}),
+    ...(request.delivery_cycle_id !== undefined ? { delivery_cycle_id: request.delivery_cycle_id } : {}),
+    ...(request.handoff_commit !== undefined ? { handoff_commit: request.handoff_commit } : {}),
+    ...(request.handoff_blob_sha256 !== undefined
+      ? { handoff_blob_sha256: request.handoff_blob_sha256 }
+      : {}),
+    ...(request.batch_id !== undefined ? { batch_id: request.batch_id } : {}),
+    ...(request.batch_head !== undefined ? { batch_head: request.batch_head } : {}),
+    ...(request.review_ref !== undefined ? { review_ref: request.review_ref } : {}),
+    ...(request.finish_commit !== undefined ? { finish_commit: request.finish_commit } : {}),
+    ...(request.confirmation_entry_id !== undefined
+      ? { confirmation_entry_id: request.confirmation_entry_id }
+      : {}),
   };
 }
 
@@ -292,6 +307,15 @@ export function runBoundaryDomain(
               stage: String(boundaryRequest.stage),
               slice: String(boundaryRequest.slice),
               lane_worktree: request.expected_worktree ?? '.',
+              // (保留义务) The SAME resolved committable face the engine will
+              // commit: the caller-declared `paths` verbatim, or the accepted
+              // Plan's module scope of this Slice when `paths` is omitted. A
+              // working-tree deletion OUTSIDE this face is never part of the
+              // tree about to be committed.
+              retention_face: {
+                declared_paths: boundaryRequest.paths ?? [],
+                slice_roots: derivation.plan_scope?.slice_roots ?? [],
+              },
               expected_head: String(boundaryRequest.expected_head),
               // An unreadable read set is a typed no-write of THIS precondition —
               // never a raw failure surfacing as a commit error.

@@ -351,11 +351,11 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
         { resultId: validated.resultId, actionToken: laneActionToken },
         process.env,
       )
-    : { state: 'no_link_context', reason: 'this write pass carries no canonical project root to address a parent session' };
+    : { state: 'no_link_context', cause: 'no_parent_session', reason: 'this write pass carries no canonical project root to address a parent session' };
   if (provenance.state === 'unresolved') {
     materializeFail(
       'binding-mismatch',
-      `semantic event ${eventKind} cannot resolve the frozen Worker Result original for resultId ${JSON.stringify(validated.resultId)} (${provenance.code}): ${provenance.reason} — no-write`,
+      `semantic event ${eventKind} cannot resolve the frozen Worker Result original for resultId ${JSON.stringify(validated.resultId)} (${provenance.code}): ${provenance.reason} — no-write; retrieve the delivered original with \`proofloop evidence read\` using the closed \`worker_result_original\` form ({result_id, action_token}) from the SAME Brain session`,
       eventKind,
     );
   }
@@ -364,7 +364,7 @@ export const taskResultAcceptHandler: MesSemanticEventHandler = (
     if (divergence !== undefined) {
       materializeFail(
         'binding-mismatch',
-        `semantic event ${eventKind} submitted Worker Result is not the delivered original (${divergence.member}): ${divergence.detail} (frozen Link delivery ${JSON.stringify(provenance.original.native_key)}) — durable write refused, no-write`,
+        `semantic event ${eventKind} submitted Worker Result is not the delivered original (${divergence.member}${divergence.path === undefined ? '' : `; first differing member ${divergence.path}`}): ${divergence.detail} (frozen Link delivery ${JSON.stringify(provenance.original.native_key)}) — durable write refused, no-write; retrieve the delivered original with \`proofloop evidence read\` using the closed \`worker_result_original\` form ({result_id, action_token}) and submit that object unchanged — the refusal locates the first difference only and never echoes the delivered text`,
         eventKind,
       );
     }

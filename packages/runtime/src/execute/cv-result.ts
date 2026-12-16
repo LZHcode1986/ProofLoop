@@ -30,9 +30,10 @@
  *     non-identity claimant (omitted on the first legal NORMAL submission;
  *     format-checked when present and forbidden under non-NORMAL modes),
  *     non-empty summary, the closed
- *     acceptance list fields, claimed_route_code closed (or null), and the
- *     FINDINGS-only fields (failed_criterion / failure_signature /
- *     required_recheck_scope). The two retired recheck fields
+ *     acceptance list fields, claimed_route_code closed (or null), the
+ *     FINDINGS criterion `failed_criterion` (required exactly on FINDINGS) and
+ *     the independently optional FINDINGS fields (`failure_signature` /
+ *     `required_recheck_scope` — each may be omitted, checked when present).
  *     (previous_failure_signature / repair_diff_basis) are NOT part of the
  *     current closed set: the public shape/construct/validate reject them.
  *     They survive only as a FROZEN historical-replay rule for an already
@@ -131,9 +132,19 @@ const CV_MAINTENANCE_BINDING_DECLARATION: readonly EnvelopeFieldDeclaration[] = 
 const CV_NON_SUCCESS_PRESENCE: EnvelopePresenceCondition = (received) =>
   received.verdict === 'FINDINGS' || received.verdict === 'BLOCKED' ? 'required' : 'forbidden';
 
-/** FINDINGS-only fields: required exactly on a FINDINGS verdict, forbidden otherwise. */
+/** `failed_criterion`: REQUIRED exactly on a FINDINGS verdict, forbidden otherwise. */
 const CV_FINDINGS_PRESENCE: EnvelopePresenceCondition = (received) =>
   received.verdict === 'FINDINGS' ? 'required' : 'forbidden';
+
+/**
+ * INDEPENDENTLY OPTIONAL FINDINGS fields (`failure_signature` /
+ * `required_recheck_scope`; contracts §4.4「CV 回执字段」): each may be omitted
+ * on a FINDINGS verdict — absence is legal — while any presence under another
+ * verdict stays forbidden. A present value is still checked by the same value
+ * rules in `validateCvResultAgainst`.
+ */
+const CV_FINDINGS_OPTIONAL_PRESENCE: EnvelopePresenceCondition = (received) =>
+  received.verdict === 'FINDINGS' ? 'optional' : 'forbidden';
 
 /**
  * FROZEN historical-replay rule (tech-spec/contracts.md §4.4「已接纳 CV 回执的
@@ -200,8 +211,8 @@ export const CV_RESULT_DECLARATIONS: readonly EnvelopeFieldDeclaration[] = [
   // `null` is the legal PASS value; a non-success verdict requires a closed code.
   { name: 'claimed_route_code', presence: 'required', kind: { kind: 'enum', values: CV_CLAIMED_ROUTE_CODES } },
   { name: 'failed_criterion', presence: CV_FINDINGS_PRESENCE, kind: { kind: 'string' } },
-  { name: 'failure_signature', presence: CV_FINDINGS_PRESENCE, kind: { kind: 'string' } },
-  { name: 'required_recheck_scope', presence: CV_FINDINGS_PRESENCE, kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'failure_signature', presence: CV_FINDINGS_OPTIONAL_PRESENCE, kind: { kind: 'string' } },
+  { name: 'required_recheck_scope', presence: CV_FINDINGS_OPTIONAL_PRESENCE, kind: { kind: 'list', element: { kind: 'string' } } },
   { name: 'subtype', presence: CV_NON_SUCCESS_PRESENCE, kind: { kind: 'string' } },
   { name: 'reason', presence: CV_NON_SUCCESS_PRESENCE, kind: { kind: 'string' } },
   { name: 'invalidation_scope', presence: CV_NON_SUCCESS_PRESENCE, kind: { kind: 'list', element: { kind: 'string' } } },
@@ -281,8 +292,9 @@ export interface CvResultEnvelope {
   readonly forbidden_substitutions: string[];
   readonly regression_failures: string[];
   readonly claimed_route_code: CvClaimedRouteCode | null;
-  /** FINDINGS-only (required exactly when verdict === FINDINGS). */
+  /** FINDINGS-only: REQUIRED exactly when verdict === FINDINGS. */
   readonly failed_criterion?: string;
+  /** FINDINGS-only, independently OPTIONAL: value-checked only when present. */
   readonly failure_signature?: string;
   readonly required_recheck_scope?: string[];
   /**
@@ -769,26 +781,38 @@ function validateCvResultAgainst(value: unknown, frozenLegacy: boolean): CvResul
       }
     }
 
-    // FINDINGS-only fields: required exactly when verdict === FINDINGS; any
-    // presence under another verdict fails closed (closed-set, no smuggling).
+    // FINDINGS fields: `failed_criterion` is REQUIRED exactly when
+    // verdict === FINDINGS; `failure_signature` / `required_recheck_scope` may
+    // be omitted INDEPENDENTLY on FINDINGS (contracts §4.4「CV 回执字段」) and
+    // are value-checked only when present. Any presence under another verdict
+    // fails closed (closed set, no smuggling).
     const isFindings = verdict === 'FINDINGS';
-    const findingsOnly = ['failed_criterion', 'failure_signature', 'required_recheck_scope'] as const;
-    for (const field of findingsOnly) {
+    const findingsFields: ReadonlyArray<readonly [string, EnvelopePresenceCondition]> = [
+      ['failed_criterion', CV_FINDINGS_PRESENCE],
+      ['failure_signature', CV_FINDINGS_OPTIONAL_PRESENCE],
+      ['required_recheck_scope', CV_FINDINGS_OPTIONAL_PRESENCE],
+    ];
+    for (const [field, presenceOf] of findingsFields) {
       const present = obj[field] !== undefined;
-      if (CV_FINDINGS_PRESENCE(obj) === 'required' && !present) {
-        errors.push({ path: `cv_result.${field}`, message: `${field} is REQUIRED on a FINDINGS verdict (failed criterion, failure signature and bounded recheck scope)` });
-      } else if (CV_FINDINGS_PRESENCE(obj) === 'forbidden' && present) {
+      const presence = presenceOf(obj);
+      if (presence === 'required' && !present) {
+        errors.push({ path: `cv_result.${field}`, message: `${field} is REQUIRED on a FINDINGS verdict (the failed criterion names the refuted obligation)` });
+      } else if (presence === 'forbidden' && present) {
         errors.push({ path: `cv_result.${field}`, message: `${field} is only valid on a FINDINGS verdict` });
       }
     }
     if (isFindings) {
       observeStringNoControl(obj.failed_criterion, 'cv_result.failed_criterion', errors, 'failed_criterion');
-      observeStringNoControl(obj.failure_signature, 'cv_result.failure_signature', errors, 'failure_signature');
+      if (obj.failure_signature !== undefined) {
+        observeStringNoControl(obj.failure_signature, 'cv_result.failure_signature', errors, 'failure_signature');
+      }
       const recheckScope = obj.required_recheck_scope;
-      if (!Array.isArray(recheckScope) || recheckScope.length === 0) {
-        errors.push({ path: 'cv_result.required_recheck_scope', message: 'required_recheck_scope must be a non-empty array of bounded recheck refs' });
-      } else {
-        validateRefListInto(recheckScope, 'cv_result.required_recheck_scope', errors);
+      if (recheckScope !== undefined) {
+        if (!Array.isArray(recheckScope) || recheckScope.length === 0) {
+          errors.push({ path: 'cv_result.required_recheck_scope', message: 'required_recheck_scope must be a non-empty array of bounded recheck refs' });
+        } else {
+          validateRefListInto(recheckScope, 'cv_result.required_recheck_scope', errors);
+        }
       }
     }
 
@@ -1114,4 +1138,41 @@ export function readCvBasis(
     trustworthy: true,
     reason: `single CV record ${JSON.stringify(only.result_fact_id)} answers the live basis`,
   };
+}
+
+/**
+ * (S112-C-T01 / PO-S112-C-01; `tech-spec/acceptance.md#/entities/E2E-20`,
+ * `tech-spec/acceptance.md#/entities/E2E-106`) Whether ONE durable NON-PASS CV
+ * round of a Slice lane is DURABLY ADJUDICATED.
+ *
+ * The relation is exact and never inferred: a durable `finding` is bound to the
+ * round through `finding.finding_evidence_refs → round.result_ref`, and at least
+ * ONE such bound finding carries a durable `finding_disposition` whose
+ * `finding_disposition` is `ACCEPTED` and whose `finding_ref` IS that finding's
+ * `fact_id`. A disposition of another round / Slice / cycle never answers this
+ * one, and a Git `carrying_target_ref` is never matched against an MES ref.
+ *
+ * This is the SAME relation the `slice-output` freeze precheck enforces over the
+ * whole round history; the accepted+integrated Slice index consumes it too
+ * instead of demanding that every round be `PASS` (a FINDINGS round answered by
+ * a bounded repair and a fresh CV PASS is the legal normal lifecycle).
+ */
+export function cvRoundIsDurablyAdjudicated(
+  facts: readonly MesFactEnvelope[],
+  round: CvBasisItem,
+): boolean {
+  const findings = facts.filter((fact) => fact.fact_kind === 'finding');
+  const bound = boundFindings(round.result_ref, findings);
+  if (bound.length === 0) return false;
+  const adjudicated = new Set(
+    facts
+      .filter(
+        (fact) =>
+          fact.fact_kind === 'finding_disposition' &&
+          fact.finding_disposition === 'ACCEPTED' &&
+          typeof fact.finding_ref === 'string',
+      )
+      .map((fact) => String(fact.finding_ref)),
+  );
+  return bound.some((finding) => adjudicated.has(String(finding.fact_id)));
 }

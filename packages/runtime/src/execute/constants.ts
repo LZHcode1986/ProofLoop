@@ -17,3 +17,23 @@
  * binding validation).
  */
 export const MES_LANE_WORK_ID_RE = /^mes:work:(S\d+):(S\d+-[A-Z]+)(?::.+)?$/;
+
+/**
+ * (bounded runtime repair) The ONE lane Work-identity ALIAS rule, in one place.
+ *
+ * A durable lane Work is named `mes:work:<stage>:<slice>:<tag>`; the SAME Work
+ * is also readable under the fact-id spelling
+ * `mes:fact:work:<stage>:<slice>:<tag>` (`execute/lane.ts` derives a Work
+ * `fact_id` exactly this way), and legacy durable facts carry that spelling as
+ * their `work_id` (`mes/frozen-history-gaps.ts`). Both spellings name ONE Work,
+ * so any caller that compares a durable Work identity against a
+ * `<stage>:<slice>` scope prefix MUST normalize through THIS function instead of
+ * re-typing the alias regex — comparing one spelling against the other spelling's
+ * prefix is the defect this function exists to prevent.
+ *
+ * It is deliberately a pure SPELLING normalization: it never rewrites a bare tag,
+ * never invents a scope and never decides an identity by itself.
+ */
+export function laneWorkIdFactForm(workId: string): string {
+  return workId.startsWith('mes:work:') ? workId.replace(/^mes:work:/, 'mes:fact:work:') : workId;
+}

@@ -176,6 +176,8 @@ Planning/SPV `AUTHORITY_GAP` 的 owner 与 route 不变。
 - Propose 的内容生产由两个 HITL Role 串行承担：`prd` 产出 `PRD.md` 与 PRD Context，`tech-spec` 产出 Architecture / Contracts / Acceptance（frontend scope 存在时条件性地产出 `tech-spec/frontend.md`）。Brain 不撰写或改写这些 Authority 内容，只做派发、路由、fresh-read 验收与 `PROPOSE_READY` 宣布。
 - Formal `AUTHORITY_GAP` remains a Planning/SPV route: it covers PRD→tech-spec omission/contradiction or unchanged Product intent whose bounded current code/runtime reality invalidates or proves insufficient the current Technical Authority. Brain routes it to the current Propose owner; implementation choice, feasibility uncertainty, and Runtime defect remain `PLAN_GAP`, `TECHNICAL_UNKNOWN`, or normal repair routes.
 - After an authorized Authority owner completes a bounded update, Brain fresh-reads the canonical package, accepts the exact update, and uses `authority-update` as the mechanical Git boundary. This is not a new phase or approval Gate.
+- 宣布 `PROPOSE_READY` 前，Brain 从已验收的 `tech-spec/frontend.md` 在**验收提交**中的精确 blob 建立本轮前端范围绑定：`delivery_cycle_id` + `tech-spec/frontend.md` 路径 + 验收提交 + blob sha256。只有该绑定构成当前前端范围；仅工作树存在文件、旧轮次、错摘要或不可读提交均不呈现为当前范围。没有 `tech-spec/frontend.md` 时记「无前端范围」，原 Propose 正常完成。记录/读回经既有 Host 工具 `proofloop_frontend_handoff` 的 `record` / `read`，不新增 MES fact、Evidence unit、角色、信封 kind 或 CLI operation。
+- 有已验收前端范围时，Brain 向用户呈现精确范围与原件定位，并给出用户自行启动的独立执行/评审入口（`.agents/skills/frontend-execute/SKILL.md` / `.agents/skills/frontend-review/SKILL.md`）。Brain 不自动派发、提醒或代评；前端活动不进入 Thin Plan、JIT、Work Packet、lane、CV、`integration apply`、Stage Review 或 MES。
 
 <!-- dup:wf-dispatch-L240 -->
 ## 5. Global Dispatch Rule

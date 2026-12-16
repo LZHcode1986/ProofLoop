@@ -8,7 +8,7 @@
 
 - **进入**：Routing Boundary 选择 Planning Flow（`PLANNING_ENTRY`）。前置 predicate = `MES initialized + current PROPOSE_READY`（该判定只属于 Brain，Planner 不重复检查；MES 可提前初始化，只建立 infrastructure metadata）。
 - **退出**：`PLAN_ACCEPTANCE` 完成后 Planning 完成，accepted Plan 成为 execution instruction，Brain 按 workflow 进入 Execute Flow（`.agents/contracts/brain/automation/execute.md`）。
-- Planning 只有在 fresh SPV 返回 `PLAN_READY` 且 Brain 完成 Plan acceptance 后才允许进入 Execute；candidate Plan 不自动成为 accepted Plan。
+- Planning 只有在针对**当前 candidate tuple 新出具**的 SPV `PLAN_READY` 且 Brain 完成 Plan acceptance 后才允许进入 Execute；candidate Plan 不自动成为 accepted Plan。
 
 ## L2 — Planning 阶段工作项（入口里程碑 → 工作项 → 结果去向）
 
@@ -40,7 +40,7 @@
 
 - Brain 确认 entry predicate（`MES initialized + current PROPOSE_READY`）与四个 canonical Authority path presence observation（present / missing / unreadable，read-only，不判断内容）。
 - **C4/U17 首次规划两步**：每轮**首次** Stage 计划前，Planner 先产出完整 Stage Map 并报 Brain；Brain 派 SPV 做 **Map 完整性审查**（evidence-only：只回 verdict 与 findings，不改 Map、不产 durable finding，也不替代候选 Plan 的 SPV 验证）；遗漏补齐后重新审查；通过才进入 §2.2 的 candidate Plan 编写。Brain 的覆盖性检查门（U11）与此审查**并存**，不互替、不互证。判据 `tech-spec/acceptance.md#/entities/E2E-83`。
-- dispatch Planner：`start(name, config_agent="planner")`；只传 current target / binding / fact refs / mutation boundary（`project_root`、active Map target/path、canonical Authority refs、current MES/Git facts / Git basis、Planner write paths、actionToken），**不携带 Planning method**。
+- dispatch Planner：`start(name, config_agent="planner")`；只传 current target / binding / fact refs / mutation boundary（`project_root`、active Map target/path、canonical Authority refs、current MES/Git facts / Git basis、Planner write paths、actionToken），**不携带 Planning method**。Brain 重启后用新名重建 Planner，先独立取回完整 receipt（`agent-lifecycle.md` §7.1），旧名不作锚。
 - **派发通行码可推导**：NORMAL `planner_dispatch` 的 `actionToken` 按 `tech-spec/contracts.md#/entities/derivable-action-token-contract` §2.1.7 由本次授权的 Git commit、canonical Map 路径、该 commit 中的 Map blob OID 派生（首次 Map 尚不存在、尚无 cycle / 目标 Stage 锚时对应成员为空串，为合法空锚）；Brain 构造前用 `packages/runtime/src/envelope/dispatch-token.ts` 的只读 `derivePlannerDispatchActionToken` 取得：同一授权绑定重送复用原值，新的已接纳前序 Result / disposition 令新派发可区分；Agent 不自造、不裁剪、不从 transport id 派生。
 - 机械接口：`planner_dispatch` packet 的字段闭集与 binding 由本 §2.1 的 machine-consumed 声明唯一 owner（逐条派生自上方 dispatch 内容条目，不合并、不拆分、不新增 §2.1 未列出的内容，也不引入 `target_agent` / `caller` / `expected_result`）；Brain 发送前经 `packages/runtime/src/envelope/planner-message.ts` 同源入口构造，Planner 接收端经同一入口校验（同一 schema 驱动 construct/validate）。Envelope 完整显式 schema：
 
@@ -80,7 +80,7 @@ binding：
 - `actionToken` 回显该次 `planner_dispatch` 的派发值（按 §2.1「派发通行码可推导」由 §2.1.7 派生）并匹配当前 packet；Agent 不生成、不裁剪、不从 transport id 派生；
 - Result 只出现一次、完整且关联当前 packet；接纳/校验按 `.agents/contracts/brain/automation/agent-lifecycle.md` §4。
 - Brain 负责建立 candidate Git boundary（mechanical `stage-plan` boundary，语义按 `.agents/contracts/brain/automation/commit-boundary.md`）。
-- Brain dispatch 独立 `stage-plan-verifier`（SPV）：`start(name, config_agent="stage-plan-verifier", with=plannerName)`；SPV 验证的 exact tuple、dispatch packet 与 Result schema 的唯一事实源是 `.agents/skills/stage-plan-verifier/references/stage-plan-verifier-template.md`，本 Contract 只保留 dispatch 入口，不复制其 packet/basis 字段。
+- Brain dispatch 独立 `stage-plan-verifier`（SPV）：`start(name, config_agent="stage-plan-verifier", with=plannerName)`；SPV 验证的 exact tuple、dispatch packet 与 Result schema 的唯一事实源是 `.agents/skills/stage-plan-verifier/references/stage-plan-verifier-template.md`，本 Contract 只保留 dispatch 入口，不复制其 packet/basis 字段。`with=plannerName` 只接受本会话已按其自身 receipt 核对的新 Planner；旧名按 `agent-lifecycle.md` §7.1 退役换名。
 - **派发通行码可推导**：NORMAL `spv_dispatch` 的 `actionToken` 按 `tech-spec/contracts.md#/entities/derivable-action-token-contract` §2.1.7 由「验证范围」与「验证所用 Git commit + 受审 Map/Plan exact 路径 + 其内容 digest」派生；Map 审查用 Map 的既有分支身份，受审对象已有 cycle 锚时直接从该对象读取；Brain 构造前用 `packages/runtime/src/envelope/dispatch-token.ts` 的只读 `deriveSpvDispatchActionToken` 取得。`spv_result` 回显其派发值。
 - 机械接口（发送侧）：`spv_dispatch` 的发送内容经 `packages/runtime/src/envelope/spv-result.ts` 同源入口产出并过同一 `validate`；Host 在发送边界对已登记 kind 重跑同一 `validate`，未过即 typed 拒绝、不发送（`.pi/extensions/proofloop-flow-control.ts`）；不承诺 provenance 证明（`tech-spec/contracts.md#/entities/dispatch-construction-receipt-contract` §3.2 A1）。字段闭集仍以本 §2.2 的 machine-consumed 声明为唯一 owner。
 - 期待结果：SPV 返回 `PLAN_READY | FINDINGS | BLOCKED`。
@@ -96,11 +96,11 @@ binding：
 - 有效 Finding：按 impact 路由 Replan（Plan-local → 只修订 current Thin Plan；Stage-Map impact → Planner 修订 Map + 受影响 Plan），随后 Planner continuation / fresh Planning as current basis requires。
 - `VERIFIER_OVERREACH`：`accepted_route_code` 为空，不触发 Replan。
 - `BLOCKED`：结构化 blocker 回 Brain；按 blocker 分类 route（`AUTHORITY_GAP` → 当前 Propose Authority owner；`TECHNICAL_UNKNOWN` → Researcher/Prototype；其它 → 对应 typed route）。
-- Plan 或 Map material revision 后，必须在新的 exact tuple 上建立 candidate boundary 并调度 **fresh full SPV initial verification**，不复用旧 verdict、不存在默认 bounded recheck。
+- Plan 或 Map 修订后，必须在**新的 exact tuple** 上建立 candidate boundary。验证**优先由同一 SPV 做 bounded recheck**：它可以重开任意检查面、不得只核差异、不得跳过既有 finding 的闭合；结论必须是**针对当前 tuple 新出具的**（不复用旧 verdict）。仅当出现下列之一时派 **fresh full SPV initial verification** —— ① Stage 目标或 Authority 依据实质变化（Replan / 新 generation）；② 修订超出既有 `FINDINGS` 的范围；③ 该 SPV 上下文丢失或信任失效（`REVIEW_RESET_REQUIRED`）。
 
 ### 2.4 SPV_PLAN_READY → PLAN_ACCEPTANCE
 
-- `NORMAL` 下 Brain 按 Tech Spec Contracts 9.1 接纳当前 candidate 的 fresh SPV `PLAN_READY` 后，授权一次 `proofloop evidence publish`（family `planning`）。Runtime 发布同一 unit 的 PVR、PA 与唯一 `plan-acceptance-support`，已发布并读回的 PA 按 `planning-acceptance-succession` 解析唯一 current tip。
+- `NORMAL` 下 Brain 按 Tech Spec Contracts 9.1 接纳针对**当前 candidate tuple 新出具**的 SPV `PLAN_READY` 后，授权一次 `proofloop evidence publish`（family `planning`）。Runtime 发布同一 unit 的 PVR、PA 与唯一 `plan-acceptance-support`，已发布并读回的 PA 按 `planning-acceptance-succession` 解析唯一 current tip。
 - MES 不再 materialize 这两类非 Execute 事实；unsafe shared MES writer incident 下禁止依赖该 writer 的 NORMAL acceptance；`MES_MAINTENANCE` 的 recovery candidate `PLAN_READY` 只是 maintenance/recovery evidence，closure 前不写 PVR/PA、不进入 NORMAL Execute。
 - 读回该 Stage 的 current `PLAN_ACCEPTANCE` 后，Planning 完成，进入 Execute Flow。
 

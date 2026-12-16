@@ -51,6 +51,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { canonicalPathWithinRoot } from './path-guard';
+import { isProtectedForWriter } from './vnext/protected-paths';
 import { readGitHead, resolveGitRoot } from './git-source';
 import { MaintenanceSeamError, readBranchIdentity, rootRelativeWorktreeIdentity, verifyMaintenanceBindingTuple, verifyMaintenanceQuarantine } from './mes/maintenance-seam';
 
@@ -343,22 +344,11 @@ function runGitOutcome(root: string, args: readonly string[]): GitOutcome {
 }
 
 function isProtectedPath(relative: string): boolean {
-  return (
-    relative === '.git' ||
-    relative.startsWith('.git/') ||
-    relative === '.proofloop' ||
-    relative.startsWith('.proofloop/') ||
-    // Read-only archive roots: only the controlled artifact-archive transaction
-    // may write delivery/archive (PO-S32-D-03) — the same root carries the
-    // current Map archive face, writable only by the controlled map-archive
-    // pure-rename transaction (commit-boundary.md) — and the legacy Map
-    // generation-directory root is read-only for every writer. Integration
-    // never can write either.
-    relative === 'delivery/archive' ||
-    relative.startsWith('delivery/archive/') ||
-    relative === 'delivery/stage-map-archive' ||
-    relative.startsWith('delivery/stage-map-archive/')
-  );
+  // (PO-S125-B-05/06) The protected surface is the EXISTING owner's
+  // (`vnext/protected-paths.ts#isProtectedForWriter`): Integration can never
+  // write a protected root, and `delivery/frontend/**` belongs to the
+  // controlled `frontend-merge` boundary alone.
+  return isProtectedForWriter(relative, 'integration');
 }
 
 function relativePath(root: string, value: string, label: string): string {

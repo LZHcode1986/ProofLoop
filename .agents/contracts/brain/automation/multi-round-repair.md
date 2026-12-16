@@ -45,7 +45,7 @@ Brain 按当前 binding 提供有序的历史引用，至少覆盖相关 CV Resu
 
 ## 6. CV recheck adapter
 
-- 当前 review target、Plan/Authority/Git basis、Slice scope、identity 和 clean-room 条件保持有效时，继续使用同一 CV continuation 做 bounded recheck；范围仅覆盖前次 failed criterion、concrete counterexample、repair diff 与 `required_recheck_scope`。
+- 当前 review target、Plan/Authority/Git basis、Slice scope、identity 和 clean-room 条件保持有效时，继续使用同一 CV continuation 做 bounded recheck；范围仅覆盖前次 failed criterion、concrete counterexample、repair diff，以及回执提供时的 `required_recheck_scope`。
 - target/basis 发生实质变化、session/identity 丢失、CV 写 artifact，或 binding/Result 无法完整重读时，使用现有 lifecycle 的 `REVIEW_RESET_REQUIRED` / recovery，重新进行 fresh initial CV。
 - 当前 Work 的同一受控 basis 上有多条尚无法唯一采信的 CV 记录时，保留记录并报告 multi-meaning 阻塞。Fresh initial 不会改变该 basis。同树同 basis 的 PASS 轮没有现行 disposition 出口。有独立授权的实质修复时，在新受控 basis 上重新验证。确有结构性改计划需要时，按现有 Replan 判据处理，并按 E2E-113 在适用时用新 Slice 承接。
 - recheck 返回同一 failure family 时，先回 `finding-convergence.md`，由 Brain 更新 synthesis；本 adapter 不追加最新 Finding 后机械重派 Worker。

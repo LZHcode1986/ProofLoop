@@ -115,7 +115,7 @@ import { MES_GIT_BASIS_FIELDS, MES_SLICE_ID_RE, MES_TASK_ID_RE } from '../mes/ty
 import type { MesFactEnvelope } from '../mes/types';
 import { validateMesFactEnvelope } from '../mes/validate';
 import { isCanonicalRootRelativeRef, workLineageKeyOf } from '../mes/binding';
-import { MES_LANE_WORK_ID_RE } from './constants';
+import { MES_LANE_WORK_ID_RE, laneWorkIdFactForm } from './constants';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
 import {
   DURABLE_ACCEPTED_TASK_STATUS,
@@ -129,6 +129,7 @@ import {
   toReplanAcceptedOutcomeInput,
 } from './effective-outcome';
 import type { EffectiveOutcome, PlanSuccession, TaskEffectiveStatus } from './effective-outcome';
+import { cvRoundIsDurablyAdjudicated, readCvBasis } from './cv-result';
 import {
   classifySliceProofImpact,
   type ClassifySliceProofImpactInput,
@@ -543,6 +544,58 @@ function isCommitContained(gitRoot: string, ancestor: string, descendant: string
   } catch {
     return false;
   }
+}
+
+/**
+ * (bounded runtime repair / `tech-spec/contracts.md#/entities/restart-published-output-availability`
+ * 「Git 与内容判据」) The REAL changed-path set of one published commit at the
+ * read basis, or `undefined` when Git cannot read it. It is ONLY ever used to
+ * cross-check a publication fact's own `changed_files`; it is never a grant and
+ * never a substitute for the acceptance+integration binding. `--no-renames`
+ * keeps the set deterministic (the same read the Integration owner performs).
+ */
+function readCommitChangedPaths(gitRoot: string, commitSha: string): string[] | undefined {
+  try {
+    const output = execFileSync('git', ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', '--no-renames', commitSha, '--'], {
+      cwd: gitRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return output.split('\u0000').filter((value) => value.length > 0);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * (bounded runtime repair / `tech-spec/contracts.md#/entities/restart-published-output-availability`
+ * 「Git 与内容判据」「已接纳且已集成的 Slice」) Whether one TRUSTED integration
+ * fact still DESCRIBES ITS OWN commit. The accepted+integrated branch no longer
+ * re-judges the produced output by per-file set containment of the publication,
+ * so the remaining fail-closed judgement is that the publication is real:
+ *
+ *   - no fabricated publication entry — a published `changed_files` path the
+ *     integration commit never changed is forged evidence, never a grant;
+ *   - no forged omission — a produced path the CURRENT acceptance records but
+ *     the publication omits must really be absent from the commit's own diff
+ *     (that is the legitimate pre-freeze deletion shape, registered as a named
+ *     observation); omitting a path the commit DID change is a forged
+ *     `changed_files` and stays a named evidence gap.
+ *
+ * An unreadable commit / diff is never a silent grant either.
+ */
+function isPublishedChangedFilesConsistentWithCommit(
+  gitRoot: string,
+  trusted: TrustedIntegratedSlice,
+  producedFiles: readonly string[],
+): boolean {
+  const realChangedPaths = readCommitChangedPaths(gitRoot, trusted.integrationCommit);
+  if (realChangedPaths === undefined) return false;
+  const realChanged = new Set(realChangedPaths);
+  if (!trusted.changedFiles.every((file) => realChanged.has(file))) return false;
+  const omittedRecorded = producedFiles.filter((file) => !trusted.changedFiles.includes(file));
+  return omittedRecorded.every((file) => !realChanged.has(file));
 }
 
 /**
@@ -999,6 +1052,24 @@ interface LaterAcceptedOutput {
 }
 
 
+/**
+ * (S126-A-T01 / `tech-spec/contracts.md#/entities/restart-published-output-availability`,
+ * `tech-spec/contracts.md#/entities/historical-output-availability-and-redo`)
+ * ONE Slice whose acceptance and integration are BOTH readable from durable
+ * facts: the integration Git fact is fully envelope-valid, binds an accepted
+ * Plan generation that belongs to the CURRENT accepted-Plan succession chain,
+ * and names ONE unambiguous integration commit. The Slice's OWN integration
+ * commit is its fixed consumer basis — downstream does NOT re-prove its output
+ * against a later HEAD / worktree.
+ */
+export interface TrustedIntegratedSlice {
+  readonly sliceId: string;
+  readonly integrationCommit: string;
+  readonly changedFiles: readonly string[];
+  readonly planRef: string;
+  readonly planDigest: string;
+}
+
 /** One Slice's durable PUBLISHED output (candidate / integration Git fact). */
 interface PublishedSliceOutput {
   readonly sliceId: string;
@@ -1009,8 +1080,9 @@ interface PublishedSliceOutput {
   readonly planDigest: string | undefined;
   /** The published Git fact's OWN Work identity (the producer's attempt Work). */
   readonly workId: string | undefined;
+  /** The published Git fact's subkind (candidate vs integration). */
+  readonly subkind: 'candidate' | 'integration';
 }
-
 
 /**
  * The ONE semantic-impact decision over an OLDER accepted-Plan generation
@@ -1288,12 +1360,125 @@ function buildPublishedOutputIndex(
     // attempt / candidate of the same Slice.
     const planGeneration = factPlanGeneration(validated);
     const list = bySlice.get(sliceId) ?? [];
-    list.push({ sliceId, commitSha, changedFiles, planRef: planGeneration.planRef, planDigest: planGeneration.planDigest, workId: typeof validated.work_id === 'string' ? validated.work_id : undefined });
+    list.push({ sliceId, commitSha, changedFiles, planRef: planGeneration.planRef, planDigest: planGeneration.planDigest, workId: typeof validated.work_id === 'string' ? validated.work_id : undefined, subkind: validated.git_subkind === 'integration' ? 'integration' : 'candidate' });
     bySlice.set(sliceId, list);
   }
   return bySlice;
 }
 
+
+/**
+ * (S126-A-T01 / `tech-spec/contracts.md#/entities/restart-published-output-availability`,
+ * `tech-spec/contracts.md#/entities/historical-output-availability-and-redo`)
+ * The Slice-level accepted+integrated index the ONE produced-output availability
+ * owner consumes.
+ *
+ * A Slice enters the index ONLY when:
+ *   - it carries a FULLY envelope-validated `git_integration` fact (the same
+ *     `buildPublishedOutputIndex` validation);
+ *   - that fact binds an `accepted` Plan generation that is the CURRENT accepted
+ *     generation or a strictly older member of its durable `plan_acceptance`
+ *     succession chain (a foreign / wrong-generation publication never counts);
+ *   - every such integration fact names the SAME integration commit (an
+ *     ambiguous integration binding is NOT a grant);
+ *   - its changed-path set is non-empty and canonical.
+ *
+ * The Slice's own integration commit is then the FIXED consumer basis for its
+ * accepted outputs. Downstream dependency / readiness / carry faces no longer
+ * re-read the later HEAD / worktree for it. An unavailable / ambiguous / foreign
+ * fact simply omits the Slice: the existing per-file path (or its typed gap)
+ * decides — never a fabricated grant.
+ */
+export function buildTrustedIntegratedSliceIndex(
+  facts: readonly MesFactEnvelope[],
+  published: ReadonlyMap<string, readonly PublishedSliceOutput[]>,
+  succession: PlanSuccession | undefined,
+  acceptedPlanRef: string,
+  planDigest: string,
+): ReadonlyMap<string, TrustedIntegratedSlice> {
+  const chain = new Set<string>([planGenerationKey(acceptedPlanRef, planDigest)]);
+  if (succession !== undefined && succession.currentResolved) {
+    for (const generation of succession.generations) {
+      chain.add(planGenerationKey(generation.planRef, generation.planDigest));
+    }
+  }
+  const result = new Map<string, TrustedIntegratedSlice>();
+  for (const [sliceId, outputs] of published) {
+    const stageId = sliceId.slice(0, sliceId.indexOf('-'));
+    if (!/^S\d+$/.test(stageId)) continue;
+    const integrations = outputs.filter(
+      (output) =>
+        output.subkind === 'integration' &&
+        output.planRef !== undefined &&
+        output.planDigest !== undefined &&
+        chain.has(planGenerationKey(output.planRef, output.planDigest)) &&
+        // 错血缘 / foreign Work identity never counts: the published integration
+        // must name a REAL durable Work of THIS Slice's own lane.
+        // (bounded runtime repair) The lane Work identity is compared through the
+        // ONE alias normalizer (`execute/constants.ts#laneWorkIdFactForm`): the
+        // durable spellings `mes:work:<stage>:<slice>:<tag>` and
+        // `mes:fact:work:<stage>:<slice>:<tag>` name the SAME lane Work, so the
+        // scope prefix is judged on the normalized FACT spelling — never by
+        // re-typing the alias regex here. The durable Work-fact identity check
+        // below stays EXACT (the anti-forgery half is unchanged).
+        output.workId !== undefined &&
+        laneWorkIdFactForm(output.workId).startsWith(`mes:fact:work:${stageId}:${sliceId}:`) &&
+        facts.some(
+          (fact) =>
+            fact.fact_kind === 'work' &&
+            fact.work_id === output.workId &&
+            fact.scope?.slice_id === sliceId &&
+            fact.scope?.stage_id === stageId,
+        ),
+    );
+    if (integrations.length === 0) continue;
+    const commits = [...new Set(integrations.map((output) => output.commitSha))];
+    if (commits.length !== 1) continue;
+    const changed = [...new Set(integrations.flatMap((output) => output.changedFiles))];
+    if (changed.length === 0) continue;
+    const producer = integrations[0];
+    if (producer.planRef === undefined || producer.planDigest === undefined) continue;
+    // (S126-A-T01 / restart-published-output-availability「Git 与内容判据」)
+    // ONLY a Slice that has REALLY obtained a durable CV PASS is "accepted and
+    // integrated": the CV round is the independent proof the Slice's Task
+    // Results were accepted and reviewed before integration. The round is read
+    // from the INTEGRATING Work attempt itself (the same work-scoped read the
+    // integration gate uses), so another attempt's PASS/FAIL never answers this
+    // integration. A bare integration fact without CV never upgrades itself.
+    //
+    // (bounded runtime repair) The REAL lifecycle shape is a FINDINGS round that
+    // a bounded repair answered with a FRESH CV PASS on the new basis — the
+    // delivered S125-A relation is exactly that. "Every round must be PASS" would
+    // therefore exclude a Slice that really holds a durable CV PASS, which
+    // contradicts this entity's own acceptance criterion. The judgement is the
+    // ONE the freeze precheck already owns: at least one PASS round AND every
+    // NON-PASS round durably adjudicated by an ACCEPTED `finding_disposition`
+    // (`cv-result.ts#cvRoundIsDurablyAdjudicated`; the S110 counterexample — a
+    // FINDINGS round with zero disposition — stays a named refusal).
+    const laneEvidenceFacts = facts.filter(
+      (fact) =>
+        !(
+          fact.fact_kind === 'result' &&
+          typeof fact.work_id === 'string' &&
+          fact.work_id !== producer.workId
+        ),
+    );
+    const cv = readCvBasis(laneEvidenceFacts, { stage_id: stageId, slice_id: sliceId });
+    const hasPassRound = cv.items.some((item) => item.verdict === 'PASS');
+    const undecidedNonPassRound = cv.items.some(
+      (item) => item.verdict !== 'PASS' && !cvRoundIsDurablyAdjudicated(laneEvidenceFacts, item),
+    );
+    if (!hasPassRound || undecidedNonPassRound) continue;
+    result.set(sliceId, {
+      sliceId,
+      integrationCommit: commits[0],
+      changedFiles: changed,
+      planRef: producer.planRef,
+      planDigest: producer.planDigest,
+    });
+  }
+  return result;
+}
 
 /**
  * (S94-G-T01 / PO-S94-G-01, PO-S94-G-02) Index every DURABLE accepted Result's
@@ -1397,7 +1582,9 @@ function buildLaterAcceptedOutputIndex(
     const sliceId = outcome.sliceId;
     if (!/^S\d+$/.test(stageId)) continue;
     if (typeof sliceId !== 'string' || sliceId.length === 0) continue;
-    if (!outcome.workId.startsWith(`mes:work:${stageId}:${sliceId}:`)) continue;
+    // The SAME alias normalizer the accepted+integrated index uses: both durable
+    // lane Work spellings name ONE Work (`execute/constants.ts#laneWorkIdFactForm`).
+    if (!laneWorkIdFactForm(outcome.workId).startsWith(`mes:fact:work:${stageId}:${sliceId}:`)) continue;
     if (!/^[0-9a-f]{40}$/.test(outcome.gitHead)) continue;
     const digests = outcome.producedFileDigests;
     if (digests === undefined || digests.length !== outcome.producedFiles.length) continue;
@@ -2080,6 +2267,13 @@ export interface ProducedOutputAvailabilityContext {
   readonly laterAccepted: Map<string, LaterAcceptedOutput[]>;
   /** The durable Work lineage the published-output equivalence proof reads. */
   readonly workLineage: WorkLineageIndex;
+  /**
+   * (S126-A-T01) The Slice-level accepted+integrated index built from the SAME
+   * durable facts. A Slice in this index presents its OWN integration commit as
+   * its fixed consumer basis; downstream does NOT re-read a later HEAD / worktree
+   * for it. Absent ⇒ every Slice keeps the pre-existing per-file condition.
+   */
+  readonly trustedIntegrated?: ReadonlyMap<string, TrustedIntegratedSlice>;
 }
 
 export function observeProducedOutputAvailability(
@@ -2092,6 +2286,46 @@ export function observeProducedOutputAvailability(
   // judged (neither proven nor disproven), so the observation is `unproven` and
   // no caller boolean / Git-basis string identity stands in for the read.
   if (gitRoot === undefined) return 'unproven';
+  // (S126-A-T01 / restart-published-output-availability「Git 与内容判据」;
+  // historical-output-availability-and-redo「已接纳且已集成的 Slice」)
+  // An ACCEPTED AND INTEGRATED Slice's consumer basis is FIXED to its own trusted
+  // integration commit: downstream confirms the prerequisite from that fact and
+  // does NOT re-judge the produced bytes against a later HEAD / worktree. The
+  // index only admits a fully validated, accepted-generation-bound integration
+  // fact — a candidate-only / foreign-generation / ambiguous / non-publishing
+  // fact is NOT a grant and keeps the existing per-file path below.
+  // (bounded runtime repair / restart-published-output-availability「Git 与内容
+  // 判据」「已接纳且已集成的 Slice」) A Slice's own recorded produced paths are
+  // NOT re-judged by the publication's per-file set containment: a path the
+  // CURRENT effective acceptance records but the publication omits is a NAMED
+  // Stage-Review observation (`observeAcceptedIntegratedOutputGaps`), never a
+  // dependency block, never a redo. What still fails closed is a publication
+  // fact that does not describe its OWN commit (a fabricated `changed_files`).
+  const trusted = context.trustedIntegrated?.get(record.sliceId);
+  // (S126-A-T01 bounded repair / PO-S126-A-03) A ZERO-FILE accepted outcome
+  // (`producedFiles.length === 0 && explicitZeroFileOutput`) MUST first pass the
+  // zero-file branch's own consumer proof below (`resolveActualWorktreeRoot` +
+  // `actualWorktreeHead === consumerBasis.head`). `Array.prototype.every` is
+  // vacuously true on an empty array, so the trusted-integration branch may only
+  // serve REAL file outputs; otherwise a forged / missing consumer lane would
+  // be granted `available` — a fail-open. The non-zero trusted branch keeps its
+  // own fact-integrity checks below.
+  if (record.producedFiles.length > 0 && trusted !== undefined) {
+    // The integration commit must still be a REAL readable Git object at the
+    // read basis; an unreadable publication is a named evidence gap, never a
+    // silent grant.
+    if (!isCommitContained(gitRoot, trusted.integrationCommit, trusted.integrationCommit)) return 'unproven';
+    // (bounded runtime repair / restart-published-output-availability「Git 与内容
+    // 判据」「已接纳且已集成的 Slice」) The accepted+integrated Slice's produced
+    // output is confirmed from its OWN trusted acceptance and integration facts,
+    // NOT by re-judging the publication's per-file set containment. The
+    // publication must still describe its OWN integration commit: a fabricated
+    // `changed_files` (a published path the commit never changed, or a produced
+    // path the publication omits although the commit DID change it) stays a
+    // named evidence gap and never becomes a grant.
+    if (!isPublishedChangedFilesConsistentWithCommit(gitRoot, trusted, record.producedFiles)) return 'unproven';
+    return 'available';
+  }
   // (unified zero-file rule) An EXPLICITLY recorded (empty) output set on a
   // durable accepted producer Result is available the SAME way whether the
   // producer shares the consumer lane or not: there is no produced path to move,
@@ -2141,23 +2375,33 @@ export function observeProducedOutputAvailability(
         isProducedFileContentPresent(worktreeRoot, file, digests[index]) ||
         (isWorktreeCarryingBasisBytes(gitRoot, worktreeRoot, consumerBasis.head, file) &&
           outputs.some(
-            (output) =>
+            (output) => {
               // (S94-G bounded repair) 同 lane 与 cross-lane 用同一套等值证明，也必须
               // 用同一个「后续有效接纳承接」owner：共享文件一旦被同 Stage 的后续可靠
               // 接纳承接并自己发布，就不再要求前序 Task 重做。上面的 worktree 物理守卫
               // 仍然成立，所以本 lane 里未提交的改动 / 已删除路径绝不会通过。
-              isPublishedOutputEquivalenceProven(gitRoot, output, record, consumerBasis.head, file, digests[index], workLineage) ||
-              isSupersededByLaterAcceptedResult(
-                gitRoot,
-                output,
-                record,
-                consumerBasis.head,
-                file,
-                digests[index],
-                laterAccepted,
-                published,
-                workLineage,
-              ),
+              // (S121-A-T01 / PO-S121-A-01, PO-S121-A-02;
+              // `tech-spec/contracts.md#/entities/historical-output-availability-and-redo`
+              // 「同源判定」) 凡使用发布事实作证明，同 lane 与 cross-lane 都先经同一个
+              // `sameProducerProvenance`：发布事实的 planRef / planDigest 必须逐项等于
+              // 生产者 Result 的绑定。另一 Plan 代次的发布不得充当原生产者的发布，其
+              // 提交本身也不证明原生产者发布；随后才可使用等值或后续可靠接纳的承接判据。
+              if (!sameProducerProvenance(record, output)) return false;
+              return (
+                isPublishedOutputEquivalenceProven(gitRoot, output, record, consumerBasis.head, file, digests[index], workLineage) ||
+                isSupersededByLaterAcceptedResult(
+                  gitRoot,
+                  output,
+                  record,
+                  consumerBasis.head,
+                  file,
+                  digests[index],
+                  laterAccepted,
+                  published,
+                  workLineage,
+                )
+              );
+            },
           )),
     );
     return proven ? 'available' : 'unavailable';
@@ -2308,6 +2552,50 @@ export function observeProducedOutputAvailability(
  *     证据不足 ⇒ the narrow carry leg is not applicable and the existing typed
  *     path decides (fail closed, never a silent carry).
  */
+/**
+ * (S121-A-T02 / PO-S121-A-03..05;
+ * `tech-spec/contracts.md#/entities/historical-output-availability-and-redo`
+ * 「三态和诊断」) ONE historical implementation Task's produced-output
+ * observation: the tri-state is PRESERVED (never collapsed into the Slice-level
+ * boolean), together with the Task id, the produced paths it stands on, the
+ * EXACT consumer Git basis the observation read, and the real reason.
+ */
+export interface HistoricalProducedOutputTaskObservation {
+  readonly task_id: string;
+  readonly availability: ProducedOutputAvailability;
+  readonly produced_files: readonly string[];
+  readonly consumer_basis: { readonly head: string; readonly worktree: string };
+  readonly detail: string;
+}
+
+/** The historical Slice observation: the boolean + the preserved per-Task tri-state. */
+export interface HistoricalSliceOutputAvailability {
+  readonly proven: boolean;
+  readonly detail: string;
+  readonly tasks: readonly HistoricalProducedOutputTaskObservation[];
+}
+
+/** The real reason of ONE non-available Task outcome (Task + paths + digests + exact basis). */
+function producedOutputTaskReason(
+  taskId: string,
+  availability: ProducedOutputAvailability,
+  record: EffectiveOutcome,
+  consumerBasis: { readonly head: string; readonly worktree: string },
+): string {
+  const files =
+    record.producedFiles.length === 0
+      ? 'its recorded produced-output set is empty'
+      : `its produced path(s) ${record.producedFiles.map((file) => JSON.stringify(file)).join(', ')} with acceptance-time digest(s) ${(
+          record.producedFileDigests ?? []
+        )
+          .map((digest) => digest ?? 'deleted')
+          .join(', ')}`;
+  const basis = `${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)}`;
+  if (availability === 'unavailable') {
+    return `Task ${taskId}: ${files} is/are NOT the accepted bytes in the consumer execution basis ${basis}, and no same-source publication / later accepted-result supersession proves them usable there`;
+  }
+  return `Task ${taskId}: ${files} CANNOT be judged in the consumer execution basis ${basis} — the evidence needed to prove or disprove availability is missing (no readable published Slice output, no acceptance-time content anchors, or no canonical project root)`;
+}
 export function observeHistoricalSliceOutputAvailability(input: {
   readonly facts: readonly MesFactEnvelope[];
   readonly gitRoot: string | undefined;
@@ -2324,7 +2612,7 @@ export function observeHistoricalSliceOutputAvailability(input: {
    * does (fail closed). Absent ⇒ the pre-existing same-generation-only rule.
    */
   readonly establishedCarriedSlices?: readonly string[];
-}): { readonly proven: boolean; readonly detail: string } {
+}): HistoricalSliceOutputAvailability {
   const {
     facts,
     gitRoot,
@@ -2338,6 +2626,7 @@ export function observeHistoricalSliceOutputAvailability(input: {
     return {
       proven: false,
       detail: 'no canonical project root / consumer execution basis was supplied, so no produced output can be observed',
+      tasks: [],
     };
   }
   let succession: PlanSuccession;
@@ -2351,6 +2640,7 @@ export function observeHistoricalSliceOutputAvailability(input: {
     return {
       proven: false,
       detail: `the accepted-Plan relation / effective outcome needed to observe the historical output failed closed: ${error instanceof Error ? error.message : String(error)}`,
+      tasks: [],
     };
   }
   const published = buildPublishedOutputIndex(facts);
@@ -2373,44 +2663,301 @@ export function observeHistoricalSliceOutputAvailability(input: {
     published,
     laterAccepted,
     workLineage,
+    trustedIntegrated: buildTrustedIntegratedSliceIndex(facts, published, succession, acceptedPlanRef, acceptedPlanDigest),
   };
+  // (S121-A-T02 / PO-S121-A-03..05) The tri-state is PRESERVED per Task: a Task
+  // whose produced output is `unavailable` is a DECIDED fact (the Task stays
+  // dispatchable), while `unproven` is a real evidence gap. The two must never be
+  // folded back into one Slice-level boolean — readiness / work-item / the ready
+  // selection route them differently (redo vs typed gap), and the per-Task entry
+  // names the Task, the produced paths, the exact consumer Git basis and the real
+  // reason.
+  const taskObservations: HistoricalProducedOutputTaskObservation[] = [];
   const provenTaskIds: string[] = [];
   const unacceptedTaskIds: string[] = [];
+  /**
+   * (S121-A-T02 repair / PO-S121-A-03) The observations that BLOCK the Slice-level
+   * boolean, collected over the WHOLE Task loop instead of returning early from it:
+   * a `DECIDED` `unavailable` Task is a real redo conclusion the consumers must see
+   * even when an EARLIER (or LATER) Task's evidence is merely `unproven`. The
+   * Slice-level answer is derived from this list AFTER the loop, so the per-Task
+   * tri-state is complete and order-independent — the exact facts / bytes, only a
+   * different Task declaration order, always yield the same Slice-level answer.
+   */
+  const blockingObservations: Array<{
+    readonly task_id: string;
+    readonly availability: ProducedOutputAvailability;
+    readonly detail: string;
+  }> = [];
+  const consumerizedBasis = { head: consumerBasis.head, worktree: consumerBasis.worktree };
   for (const taskId of taskIds) {
     const status = perTask.get(taskId);
     // A Task that has NEVER been accepted owns no historical produced output, so
     // there is nothing to prove for it (e.g. a Task of the current Plan that was
     // never executed). It is NOT a grant either: the count below requires the
-    // Slice to carry at least ONE accepted outcome that really proves its output
+    // Task to carry at least ONE accepted outcome that really proves its output
     // — an integration fact whose every implementation Task is unaccepted proves
     // nothing (S100-K-T01 bounded repair / CV d31b1753).
     if (status === undefined || status.kind === 'none') {
       unacceptedTaskIds.push(taskId);
+      taskObservations.push({
+        task_id: taskId,
+        availability: 'unproven',
+        produced_files: [],
+        consumer_basis: consumerizedBasis,
+        detail: `Task ${taskId} carries no durable accepted outcome, so it owns no historical produced output to observe (nothing is inferred in either direction)`,
+      });
       continue;
     }
     // A recorded but undecidable acceptance (unknown / ambiguous) is NOT a grant.
+    // (S121-A-T02 repair) It is recorded as THIS Task's own `unproven` tri-state
+    // and the traversal CONTINUES: an early return here would truncate the Task
+    // loop, so a LATER Task's DECIDED `unavailable` output would be lost behind an
+    // earlier evidence gap and the consumers would degrade the whole Slice into a
+    // `PLAN_GAP` (contracts「不得因遍历顺序、另一 Task 的证据缺口或上层分类而丢失该
+    // 结论」). The Slice-level boolean is derived AFTER the whole loop instead.
     if (status.kind !== 'effective') {
-      return {
-        proven: false,
+      taskObservations.push({
+        task_id: taskId,
+        availability: 'unproven',
+        produced_files: [],
+        consumer_basis: consumerizedBasis,
+        detail: `Task ${taskId} carries a durable acceptance whose effective outcome is ${status.kind}${status.kind === 'ambiguous' ? ` (${status.detail})` : ''}, so its historical produced output cannot be judged at all`,
+      });
+      blockingObservations.push({
+        task_id: taskId,
+        availability: 'unproven',
         detail: `Task ${taskId} carries a durable acceptance whose effective outcome is ${status.kind}, so its historical produced output cannot be proven usable`,
-      };
+      });
+      continue;
     }
     const availability = observeProducedOutputAvailability(status.outcome, context);
     if (availability !== 'available') {
-      return {
-        proven: false,
+      const detail = producedOutputTaskReason(taskId, availability, status.outcome, consumerBasis);
+      taskObservations.push({
+        task_id: taskId,
+        availability,
+        produced_files: [...status.outcome.producedFiles],
+        consumer_basis: consumerizedBasis,
+        detail,
+      });
+      blockingObservations.push({
+        task_id: taskId,
+        availability,
         detail: `the produced output of Task ${taskId} is ${availability} in the consumer execution basis (${consumerBasis.head} @ ${consumerBasis.worktree})`,
-      };
+      });
+      continue;
     }
+    taskObservations.push({
+      task_id: taskId,
+      availability: 'available',
+      produced_files: [...status.outcome.producedFiles],
+      consumer_basis: consumerizedBasis,
+      detail: '',
+    });
     provenTaskIds.push(taskId);
+  }
+  // (S121-A-T02 repair / PO-S121-A-03, PO-S121-A-04) The Slice-level answer is
+  // derived from the COMPLETE per-Task tri-state, so no decided conclusion can be
+  // lost to the Task declaration order:
+  //   - a DECIDED `unavailable` Task is the strongest conclusion and is named
+  //     first (the still-required Task is redoable — never folded into a gap);
+  //   - otherwise an `unproven` Task keeps the exact evidence gap it names;
+  //   - the boolean stays fail-closed (`proven` requires EVERY Task available).
+  const byTaskId = (
+    left: { readonly task_id: string },
+    right: { readonly task_id: string },
+  ): number => (left.task_id < right.task_id ? -1 : left.task_id > right.task_id ? 1 : 0);
+  const unavailableBlockers = blockingObservations
+    .filter((entry) => entry.availability === 'unavailable')
+    .slice()
+    .sort(byTaskId);
+  const unprovenBlockers = blockingObservations
+    .filter((entry) => entry.availability !== 'unavailable')
+    .slice()
+    .sort(byTaskId);
+  if (unavailableBlockers.length > 0) {
+    return {
+      proven: false,
+      detail: `the produced output of ${unavailableBlockers.length === 1 ? 'Task' : 'Tasks'} ${unavailableBlockers
+        .map((entry) => entry.task_id)
+        .join(', ')} is DETERMINED UNAVAILABLE in the consumer execution basis (${consumerBasis.head} @ ${consumerBasis.worktree}); the still-required Task(s) are redoable through the existing start entry (OUTPUT_UNAVAILABLE_REDO)${
+        unprovenBlockers.length === 0
+          ? ''
+          : `; independently unproven (the existing typed evidence gap, NOT a redo conclusion): ${unprovenBlockers
+              .map((entry) => entry.detail)
+              .join('; ')}`
+      }`,
+      tasks: taskObservations,
+    };
+  }
+  if (unprovenBlockers.length > 0) {
+    return {
+      proven: false,
+      detail: unprovenBlockers.map((entry) => entry.detail).join('; '),
+      tasks: taskObservations,
+    };
   }
   if (provenTaskIds.length === 0) {
     return {
       proven: false,
       detail: `none of the Slice's implementation Tasks carries a durable accepted outcome${unacceptedTaskIds.length === 0 ? '' : ` (unaccepted: ${unacceptedTaskIds.join(', ')})`}, so the historical integration evidence has no proven produced output to stand on`,
+      tasks: taskObservations,
     };
   }
-  return { proven: true, detail: '' };
+  return { proven: true, detail: '', tasks: taskObservations };
+}
+
+/**
+ * (S126-A-T01 / `tech-spec/contracts.md#/entities/historical-output-availability-and-redo`
+ * 「已接纳且已集成的 Slice」) The READ-side Stage-Review observation of ONE
+ * accepted+integrated Slice.
+ *
+ * The Slice's prerequisite stands on its OWN trusted acceptance/integration
+ * facts (never re-proven against a later HEAD). Separately, TWO shapes are named
+ * observations for the Stage Reviewer — NOT a redo, NOT a reopened Slice, NOT a
+ * new Plan generation and NOT a Task-Result resubmission:
+ *
+ *   1. a Task-recorded produced path REALLY ABSENT from the current integrated
+ *      tree with no later effective Task acceptance covering it;
+ *   2. (bounded runtime repair / 「Git 与内容判据」) a path recorded by the
+ *      CURRENT effective acceptance that is NOT part of the Slice's published
+ *      integration fact `changed_files` — the acceptance record and the
+ *      publication disagree about the produced set, so the Stage Reviewer reads
+ *      it instead of the dependency face re-judging it.
+ *
+ * A merely changed shared file is NOT a gap (only absence is observed there).
+ */
+export interface AcceptedIntegratedOutputObservation {
+  readonly slice_id: string;
+  readonly task_id: string;
+  readonly produced_file: string;
+  readonly integration_commit: string;
+  readonly integrated_head: string;
+  readonly detail: string;
+}
+
+export function observeAcceptedIntegratedOutputGaps(input: {
+  readonly facts: readonly MesFactEnvelope[];
+  readonly gitRoot: string;
+  /** The CURRENT integrated HEAD the observation reads (never a producer worktree). */
+  readonly integratedHead: string;
+  readonly acceptedPlanRef: string;
+  readonly acceptedPlanDigest: string;
+  /** Per Slice, the accepted Plan's implementation Task ids. */
+  readonly taskIdsBySlice: ReadonlyMap<string, readonly string[]>;
+}): readonly AcceptedIntegratedOutputObservation[] {
+  let succession: PlanSuccession;
+  let perTask: ReadonlyMap<string, TaskEffectiveStatus>;
+  try {
+    succession = resolvePlanSuccession(input.facts, {
+      planRef: input.acceptedPlanRef,
+      planDigest: input.acceptedPlanDigest,
+    });
+    perTask = resolveEffectiveOutcomes(
+      input.facts,
+      { planRef: input.acceptedPlanRef, planDigest: input.acceptedPlanDigest },
+      succession,
+    ).perTask;
+  } catch {
+    // An unresolvable relation is the existing typed gap's business, never a
+    // fabricated Stage-Review observation.
+    return [];
+  }
+  const published = buildPublishedOutputIndex(input.facts);
+  const trusted = buildTrustedIntegratedSliceIndex(
+    input.facts,
+    published,
+    succession,
+    input.acceptedPlanRef,
+    input.acceptedPlanDigest,
+  );
+  // Every path ANY effective acceptance covers: a later Task acceptance that
+  // rewrites OR records the deletion of the path is the "后续有对应任务" case
+  // and never produces this diagnostic.
+  const coveredByAnyOutcome = new Set<string>();
+  for (const [, status] of perTask) {
+    if (status.kind !== 'effective') continue;
+    for (const file of status.outcome.producedFiles) coveredByAnyOutcome.add(file);
+  }
+  const observed: AcceptedIntegratedOutputObservation[] = [];
+  for (const [sliceId, tasks] of input.taskIdsBySlice) {
+    const slice = trusted.get(sliceId);
+    if (slice === undefined) continue;
+    for (const taskId of tasks) {
+      const status = perTask.get(taskId);
+      if (status === undefined || status.kind !== 'effective') continue;
+      const digests = status.outcome.producedFileDigests;
+      if (digests === undefined || digests.length !== status.outcome.producedFiles.length) continue;
+      for (const [index, file] of status.outcome.producedFiles.entries()) {
+        // A recorded deletion (null) is the Task's own accepted fact, not a gap.
+        if (digests[index] === null) continue;
+        // (bounded runtime repair / `tech-spec/contracts.md#/entities/restart-published-output-availability`
+        // 「Git 与内容判据」「已接纳且已集成的 Slice」) A path the CURRENT
+        // effective acceptance records but the Slice's published integration
+        // fact `changed_files` does not carry is the SAME named Stage-Review
+        // observation, independent of the integrated tree: the accepted Result
+        // and the publication disagree about the produced set. It is NEVER a
+        // dependency block, never a redo and never a new generation.
+        if (!slice.changedFiles.includes(file)) {
+          observed.push({
+            slice_id: sliceId,
+            task_id: taskId,
+            produced_file: file,
+            integration_commit: slice.integrationCommit,
+            integrated_head: input.integratedHead,
+            detail: `accepted+integrated Slice ${sliceId} Task ${taskId} recorded produced output ${JSON.stringify(
+              file,
+            )} (acceptance digest ${JSON.stringify(
+              digests[index],
+            )}) in its CURRENT effective acceptance, but the path is NOT part of the Slice's published integration fact changed_files; the Slice's own trusted integration baseline is ${slice.integrationCommit}. This observation is NOT a dependency block and NOT a redo: do not reopen the Slice, do not resubmit a Task Result and do not create a new Plan generation. Record the observation and hand it to the Stage Reviewer through the existing Stage Review entry; a Reviewer FINDINGS plus Brain bounded-recheck authorization lets General repair it through direct-fix, then the Reviewer re-verifies.`,
+          });
+          continue;
+        }
+        // A path that still exists (even with different bytes — a legitimate
+        // later shared-file edit) is not "actually missing".
+        if (readBlobBufferAtBasis(input.gitRoot, input.integratedHead, file) !== undefined) continue;
+        // Covered by ANOTHER Task's effective acceptance (rewrite / deletion):
+        // the later corresponding Task exists, so this is not the no-corresponding-
+        // task case.
+        const coveredElsewhere = [...perTask.entries()].some(
+          ([otherTaskId, other]) =>
+            otherTaskId !== taskId &&
+            other.kind === 'effective' &&
+            other.outcome.producedFiles.includes(file),
+        );
+        if (coveredElsewhere) continue;
+        if (!coveredByAnyOutcome.has(file)) continue;
+        observed.push({
+          slice_id: sliceId,
+          task_id: taskId,
+          produced_file: file,
+          integration_commit: slice.integrationCommit,
+          integrated_head: input.integratedHead,
+          detail: `accepted+integrated Slice ${sliceId} Task ${taskId} recorded produced output ${JSON.stringify(
+            file,
+          )} (acceptance digest ${JSON.stringify(
+            digests[index],
+          )}), but the path is ABSENT from the current integrated tree ${input.integratedHead}; the Slice's own trusted integration baseline is ${slice.integrationCommit}. This observation is NOT a redo: do not reopen the Slice, do not resubmit a Task Result and do not create a new Plan generation. Record the observation and hand it to the Stage Reviewer through the existing Stage Review entry; a Reviewer FINDINGS plus Brain bounded-recheck authorization lets General repair it through direct-fix, then the Reviewer re-verifies.`,
+        });
+      }
+    }
+  }
+  return observed.sort((left, right) =>
+    left.slice_id !== right.slice_id
+      ? left.slice_id < right.slice_id
+        ? -1
+        : 1
+      : left.task_id !== right.task_id
+        ? left.task_id < right.task_id
+          ? -1
+          : 1
+        : left.produced_file < right.produced_file
+          ? -1
+          : left.produced_file > right.produced_file
+            ? 1
+            : 0,
+  );
 }
 /**
  * The ONE dependency-satisfaction rule (.agents/contracts/brain/automation/execution.md#/entities/outcome-recording-and-reuse / .agents/contracts/brain/automation/execution.md#/entities/task-acceptance-barrier / .agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read):
@@ -2475,6 +3022,7 @@ perTask: ReadonlyMap<string, TaskEffectiveStatus>,
   published: Map<string, PublishedSliceOutput[]>,
   laterAccepted: Map<string, LaterAcceptedOutput[]>,
   workLineage: WorkLineageIndex,
+  trustedIntegrated: ReadonlyMap<string, TrustedIntegratedSlice>,
   acceptedPlanRef: string,
   planDigest: string,
   impact: ImpactCarryIndex | undefined,
@@ -2543,6 +3091,7 @@ perTask: ReadonlyMap<string, TaskEffectiveStatus>,
     published,
     laterAccepted,
     workLineage,
+    trustedIntegrated,
   });
   return availability === 'available'
     ? { satisfied: true, evidence_refs: [evidenceRef] }
@@ -2741,6 +3290,7 @@ export function resolveDependencyEvidenceInConsumerBasis(
   // nothing to derive) and cross-checks the derived accepted outcomes through
   // the SAME identity chain. A submitted input always wins (byte-identical).
   const published = buildPublishedOutputIndex(durableFacts);
+  const trustedIntegrated = buildTrustedIntegratedSliceIndex(durableFacts, published, succession, acceptedPlanRef, planDigest);
   // (S94-F-T01 / restart-published-output-availability) The durable Work lineage
   // the same availability owner reads to prove a successor Work's publication.
   const workLineage = buildWorkLineageIndex(durableFacts);
@@ -2774,6 +3324,7 @@ export function resolveDependencyEvidenceInConsumerBasis(
       published,
       laterAccepted,
       workLineage,
+      trustedIntegrated,
     }),
   });
   const impactDecision: ImpactCarryIndex | undefined = resolvedImpact.decision;
@@ -2794,6 +3345,7 @@ perTask,
     published,
     resolvedImpact.laterAccepted,
     workLineage,
+    trustedIntegrated,
     acceptedPlanRef,
     planDigest,
     impactDecision,
@@ -3138,6 +3690,7 @@ export function describeReadySelection(input: SuccessorBarrierInput): ReadySelec
   // produced-output availability owner below, and the carry decision consumes
   // that same owner (台账 D1).
   const published = buildPublishedOutputIndex(durableFacts);
+  const trustedIntegrated = buildTrustedIntegratedSliceIndex(durableFacts, published, succession, acceptedPlanRef, planDigest);
   const consumerBasis = { head: bindingGitBasis.head, worktree: bindingGitBasis.worktree };
   // (S94-F-T01 / restart-published-output-availability) The durable Work lineage
   // the same availability owner reads to prove a successor Work's publication.
@@ -3176,6 +3729,7 @@ export function describeReadySelection(input: SuccessorBarrierInput): ReadySelec
       published,
       laterAccepted,
       workLineage,
+      trustedIntegrated,
     }),
   });
   const impactDecision: ImpactCarryIndex | undefined = resolvedImpact.decision;
@@ -3194,6 +3748,7 @@ export function describeReadySelection(input: SuccessorBarrierInput): ReadySelec
     published,
     laterAccepted,
     workLineage,
+    trustedIntegrated,
   };
   // The ONE dependency-satisfaction implementation (the same one the exported
   // evidence oracle wraps) — the boolean is its decision, never a parallel rule.
@@ -3207,6 +3762,7 @@ perTask,
       published,
       laterAccepted,
       workLineage,
+      trustedIntegrated,
       acceptedPlanRef,
       planDigest,
       impactDecision,

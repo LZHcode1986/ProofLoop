@@ -22,6 +22,7 @@
  * throw `GitSourceError`.
  */
 
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -244,4 +245,178 @@ function gitCommonRepositoryDir(candidate: string): string | null {
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Exact Git blob facts (S125-A-T01)
+//
+// These are read-only facts used by the frontend handoff: an accepted handoff
+// must be rebuilt from the exact commit's blob bytes, never from the mutable
+// worktree. Every function fails closed with the existing GitSourceError on an
+// unreadable commit / malformed path; a path that simply does not exist at a
+// readable commit returns `undefined` (the caller decides whether absence means
+// "no scope" or a broken record).
+// ---------------------------------------------------------------------------
+
+/** One exact Git blob read at a commit. */
+export interface GitBlobFact {
+  readonly commit: string;
+  /** Root-relative POSIX path exactly as requested. */
+  readonly path: string;
+  readonly bytes: Buffer;
+  readonly sha256: string;
+}
+
+const FULL_GIT_OBJECT_ID = /^[0-9a-f]{40}$/;
+
+/** Resolve one ref to its exact commit object id, or fail closed. */
+export function resolveGitCommit(gitRoot: string, ref: string): string {
+  if (typeof ref !== 'string' || ref.length === 0) {
+    throw new GitSourceError('cannot resolve an empty Git ref');
+  }
+  let resolved: string;
+  try {
+    resolved = execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], {
+      cwd: gitRoot,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch {
+    throw new GitSourceError(`cannot resolve the Git commit ${JSON.stringify(ref)}`);
+  }
+  if (!FULL_GIT_OBJECT_ID.test(resolved)) {
+    throw new GitSourceError(`Git ref ${JSON.stringify(ref)} did not resolve to a 40-hex commit`);
+  }
+  return resolved;
+}
+
+/** Validate one root-relative repository path for a Git read. */
+function assertRepoRelativeGitPath(relativePath: string): string {
+  if (typeof relativePath !== 'string' || relativePath.length === 0) {
+    throw new GitSourceError('a Git blob read requires a non-empty root-relative path');
+  }
+  if (path.isAbsolute(relativePath)) {
+    throw new GitSourceError(`a Git blob read path must be root-relative, got ${JSON.stringify(relativePath)}`);
+  }
+  const normalized = path.posix.normalize(relativePath.split(path.sep).join('/'));
+  if (normalized === '.' || normalized.startsWith('../') || normalized === '..' || normalized.includes('/../')) {
+    throw new GitSourceError(`a Git blob read path must not escape the repository root: ${JSON.stringify(relativePath)}`);
+  }
+  return normalized;
+}
+
+/** SHA-256 of raw bytes (the exact blob identity, no canonicalization). */
+export function sha256Bytes(bytes: Buffer): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * Read one exact blob at `commit:path`. An unreadable commit fails closed; a
+ * path absent from that readable commit returns `undefined`.
+ */
+export function readGitBlobAtCommit(
+  gitRoot: string,
+  commit: string,
+  relativePath: string,
+): GitBlobFact | undefined {
+  const resolvedCommit = resolveGitCommit(gitRoot, commit);
+  const normalizedPath = assertRepoRelativeGitPath(relativePath);
+  try {
+    execFileSync('git', ['cat-file', '-e', `${resolvedCommit}:${normalizedPath}`], {
+      cwd: gitRoot,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return undefined;
+  }
+  let bytes: Buffer;
+  try {
+    bytes = execFileSync('git', ['cat-file', 'blob', `${resolvedCommit}:${normalizedPath}`], {
+      cwd: gitRoot,
+      encoding: 'buffer',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 64 * 1024 * 1024,
+    }) as Buffer;
+  } catch {
+    throw new GitSourceError(`cannot read the Git blob ${JSON.stringify(`${resolvedCommit}:${normalizedPath}`)}`);
+  }
+  return { commit: resolvedCommit, path: normalizedPath, bytes, sha256: sha256Bytes(bytes) };
+}
+
+/**
+ * The exact changed-path set of `from...to` in the repository's own Git, with
+ * rename detection disabled so a rename contributes both the deleted and the
+ * added path. Paths are sorted and de-duplicated; an escaping path fails closed.
+ */
+export function listGitDiffPaths(gitRoot: string, fromRef: string, toRef: string): readonly string[] {
+  const from = resolveGitCommit(gitRoot, fromRef);
+  const to = resolveGitCommit(gitRoot, toRef);
+  let output: string;
+  try {
+    output = execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', `${from}...${to}`], {
+      cwd: gitRoot,
+      encoding: 'buffer',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).toString('utf8');
+  } catch {
+    throw new GitSourceError(`cannot compute the Git diff ${from}...${to}`);
+  }
+  const paths = new Set<string>();
+  for (const rawPath of output.split('\0')) {
+    // `-z` is the only quoting-free format: a path may legitimately contain
+    // leading/trailing whitespace, so it must reach the validator verbatim.
+    if (rawPath.length === 0) continue;
+    paths.add(assertRepoRelativeGitPath(rawPath));
+  }
+  return [...paths].sort();
+}
+
+/** Resolve the repository's configured main branch (explicit Git config only, then the conventional main). */
+export function readConfiguredMainBranch(gitRoot: string): string {
+  // The remote's recorded default branch is the strongest repository-configured
+  // statement; fall back to the local init default, then the conventional main.
+  try {
+    const remoteHead = execFileSync('git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], {
+      cwd: gitRoot,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (remoteHead.startsWith('origin/') && remoteHead.length > 'origin/'.length) {
+      return remoteHead.slice('origin/'.length);
+    }
+  } catch {
+    // no recorded remote default branch
+  }
+  try {
+    const value = execFileSync('git', ['config', '--get', 'init.defaultBranch'], {
+      cwd: gitRoot,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (value.length > 0) return value;
+  } catch {
+    // fall through to the conventional branch name
+  }
+  return 'main';
+}
+
+/** `git merge-base` of two readable commits, or fail closed. */
+export function readGitMergeBase(gitRoot: string, leftRef: string, rightRef: string): string {
+  const left = resolveGitCommit(gitRoot, leftRef);
+  const right = resolveGitCommit(gitRoot, rightRef);
+  let base: string;
+  try {
+    base = execFileSync('git', ['merge-base', left, right], {
+      cwd: gitRoot,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch {
+    throw new GitSourceError(`cannot resolve a merge base between ${left} and ${right}`);
+  }
+  if (!FULL_GIT_OBJECT_ID.test(base)) {
+    throw new GitSourceError('git merge-base did not return a 40-hex commit');
+  }
+  return base;
 }

@@ -80,7 +80,7 @@ WORKER_EXECUTABLE
 
 Planner lifecycle currentness 绑定 Planning lane 的 relevant **semantic input basis**：当前 Stage/dependency-ready 选择、Project Stage Map/candidate binding（`project_stage_map_ref`）、canonical Authority refs/digests、current code reality、branch/trust root 与合法 planning write scope。在 map-absent 分支下，Planner 首次创建公共 Map 属于本 action 的正向 output，不因自身写入 Map 输出而自动判定为 basis 变化使 Planner 失效。机械 `stage-plan` Git boundary 若只是为 Planner 已返回的同一 candidate blob（包含 candidate Plan 与 candidate Map entry）建立 durable tracked boundary（Authority/code reality/branch/scope 无额外变化），不单独使 Planner binding invalid：同一候选内容的机械 `stage-plan` Git boundary 不改变 Planner 的语义绑定；Brain 基于新 candidate Git ref 调度 fresh SPV。Git HEAD 变化只有在改变上述 relevant semantic input basis 时才使 Planner binding invalid；不把 repository HEAD 当作 semantic currentness 的唯一代理。
 
-SPV lifecycle 继续严格绑定 candidate revision 的 **exact candidate Plan/Git tuple**：candidate Thin Plan + 引用的 Project Stage Map entry（同一 Git basis 下）+ canonical Authority verification basis + exact candidate Git basis；任何 Plan 或 Map material revision 都必须重新建立 fresh full initial 验证（不复用旧 verdict、不存在默认 bounded recheck），Planner 的 semantic currentness 不放宽 SPV 的 exact tuple 绑定。
+SPV lifecycle 继续严格绑定 candidate revision 的 **exact candidate Plan/Git tuple**：candidate Thin Plan + 引用的 Project Stage Map entry（同一 Git basis 下）+ canonical Authority verification basis + exact candidate Git basis；Plan 或 Map 修订后默认由同一 SPV 在新 tuple 上做 bounded recheck 并针对当前 tuple 新出具结论，仅 reset 三条（`.agents/contracts/brain/automation/planning.md` §2.3）才要求 fresh full initial；Planner 的 semantic currentness 不放宽 SPV 的 exact tuple 绑定。
 
 ## 有序规划循环
 
@@ -256,7 +256,7 @@ new / changed
    - `new / changed`：新增或调整的 Slice/Task 与 Map 条目。
 3. **完成与重新验证**：
    - 受影响 Plan/Map 修订后，用 Brain 已接纳 Finding 的**原反例**，针对性核对受影响的 Task/Slice goal、done condition、ownership、真实依赖和 verification seam，及其与 `carry_forward` 部分的接口，确认原 Plan 缺口已闭合（完成含义：原反例对应的规划缺口，在新 Plan 与当前事实下已不再成立；直接相关接口未因局部修改被破坏；不必为单个 Task finding 重审无关 Stage）；存在真实 binding crossing 时按本 Skill 原有条件进入 `CLOSE`，其他情形仅使用相关现有 closure 判断。此项只判断修订后 Plan 的规划闭合，不声称未来代码已实现，也不代替独立 SPV。闭合后按既有 `RETURN CANDIDATE_PLAN_READY` 交接；证据不足、授权范围不足或无法闭合时走现有 typed blocker/Brain route。
-   - material revision 的验证/接纳（fresh full initial SPV、generation 追加、`PLAN_ACCEPTANCE` 与 predecessor chain）由 Brain 按 `.agents/contracts/brain/automation/planning.md` §2.3/§3 处理；Planner 不 dispatch SPV，也不展开 acceptance sequence。
+   - material revision 的验证/接纳（新 tuple 上的 bounded recheck 或 reset 三条下的 fresh full initial SPV、generation 追加、`PLAN_ACCEPTANCE` 与 predecessor chain）由 Brain 按 `.agents/contracts/brain/automation/planning.md` §2.3/§3 处理；Planner 不 dispatch SPV，也不展开 acceptance sequence。
    - 同 cycle 的 revision 约束保持：追加新一代 accepted generation，顶层 predecessor 指向链 tip；不新建 `delivery_cycle_id`、不改写前代（`.agents/contracts/brain/automation/planning-owner.md#/entities/planning-acceptance-succession`）。
 
 ## 重启验证

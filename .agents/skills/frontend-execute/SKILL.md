@@ -12,6 +12,17 @@ Implement the frontend behavior authorized by the current handoff and scope, the
 
 For ProofLoop frontend delivery, treat `tech-spec/frontend.md` as the primary frontend handoff. Follow its pointers to canonical Technical Authority when the implementation needs exact contract semantics.
 
+## Independent user entry (ProofLoop frontend delivery)
+
+This Skill is started by the USER as an independent track. Brain never dispatches, reminds, or reviews it, and frontend work never becomes a Plan / JIT / Work Packet / lane / CV / Stage Review / MES fact.
+
+The only entry fact is the handoff binding presented at `PROPOSE_READY`:
+
+- `delivery_cycle_id` and `tech-spec/frontend.md` at its exact acceptance commit with the blob sha256 the Brain displayed.
+- If there is no such binding, the binding belongs to another cycle, or its digest / commit cannot be verified, stop and report the gap. A worktree-only `tech-spec/frontend.md` is not an authorized handoff.
+- Work one independently reviewable outcome per batch branch `fe/<batch-id>`, beginning from the authorized baseline.
+- Before delivery, bind the batch HEAD, the review baseline (the configured main branch commit), and the actual file set computed by `git diff <main>...fe/<batch-id>`. Never substitute a hand-written file list.
+
 Use current code reality to decide HOW. Do not let implementation convenience change WHAT the handoff requires.
 
 ## Authority and freedom

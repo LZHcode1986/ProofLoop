@@ -34,7 +34,10 @@
  *     `status:"ok"` send record with readable arguments attributes its recipient
  *     (so that agent's later ACK-only message is NOT a "first packet"), while a
  *     record whose arguments the Host dropped (only `argumentsBytes` remains)
- *     is named in the refusal, never silently assumed sent or unsent.
+ *     is named in the refusal, never silently assumed sent or unsent — and, since
+ *     ruling #52, only when that record cannot be shown to have ended before this
+ *     start began (an earlier branch entry proves it; one script's in-script order
+ *     proves nothing).
  *   - §3.5 Host workspace-idle self-check reminder (U50 / ADR-088): when Herdr
  *     reports THIS workspace as idle or `done`, wake Brain ONCE with a custom
  *     message that asks it to self-check `stop` (workflow §7) and the user's own
@@ -127,6 +130,10 @@ const WORK_ITEM_QUERY_MODULE = path.join(DIST_ROOT, 'cli', 'proofloop.js');
 const WORK_ITEM_REFUSAL_MODULE = path.join(DIST_ROOT, 'mes', 'work-item-refusal.js');
 // (S98-D-T02 merge) The ONE capture seam module of the SAME build.
 const SOURCE_INTAKE_SESSION_MODULE = path.join(DIST_ROOT, 'evidence', 'source-intake-session.js');
+// (S125-A-T01) The frontend handoff record/presentation module of the SAME build.
+const FRONTEND_HANDOFF_MODULE = path.join(DIST_ROOT, 'evidence', 'frontend-handoff.js');
+// (S130-A-T01) Stage Review review_materials semantic verification owner.
+const STAGE_REVIEW_MATERIALS_MODULE = path.join(DIST_ROOT, 'evidence', 'stage-review-materials.js');
 
 // (user rule 2026-12-07) The workspace-idle reminder's FLOW judge: the SAME
 // `runStatusDomain` observer the `status` CLI prints, from the ONE Runtime build
@@ -287,6 +294,16 @@ export interface SendBoundarySeams {
    * never a second list in the Host. Absent build ⇒ absent mapping.
    */
   readonly envelopeKindOfDeclaredDiscriminant?: (value: unknown) => string | undefined;
+  /**
+   * (S130-A-T01) Stage Review 组包材料的只读语义核验 owner：在闭合形状校验之后，
+   * 对实际发送的 stage_reviewer_dispatch 从当前真实 Git/MES 状态重派生并逐项比对。
+   * 缺项目根时 fail closed；其他 kind 不参与。
+   */
+  readonly stageReviewMaterialsViolation?: (
+    kind: string,
+    payload: Record<string, unknown>,
+    context?: SendBoundaryContext,
+  ) => string | undefined;
 }
 
 /** The trust root of one send: the host project context (never the packet). */
@@ -307,13 +324,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Import a CommonJS Runtime build module without assuming the Host loader
  * flavour. ONE cache: every consumer in this file resolves the SAME build once
  * (the "Runtime build 加载（一次）" half of the merge, mechanically).
+ *
+ * The cache key is the module path, so a build that failed to load ONCE (a
+ * rebuild that had not finished, a half-written dist, an export the current
+ * call site needs but that older build lacks) must not stay unusable for the
+ * life of the process: the caller gets exactly ONE retry against the current
+ * dist and the cache entry is replaced with that attempt. A cached module that
+ * IS usable is reused as before — no call site re-imports a successful load.
  */
 const runtimeModuleCache = new Map<string, Promise<Record<string, unknown> | undefined>>();
 
-function importRuntimeModule(file: string): Promise<Record<string, unknown> | undefined> {
-  let pending = runtimeModuleCache.get(file);
-  if (pending === undefined) {
-    pending = (async () => {
+function importRuntimeModule(
+  file: string,
+  requiredExports: readonly string[] = [],
+): Promise<Record<string, unknown> | undefined> {
+  const load = (): Promise<Record<string, unknown> | undefined> =>
+    (async () => {
       try {
         const namespace = (await import(pathToFileURL(file).href)) as Record<string, unknown>;
         const fallback = namespace.default;
@@ -322,9 +348,24 @@ function importRuntimeModule(file: string): Promise<Record<string, unknown> | un
         return undefined;
       }
     })();
+  const usable = (module: Record<string, unknown> | undefined): module is Record<string, unknown> =>
+    module !== undefined && requiredExports.every((name) => typeof module[name] === 'function');
+
+  let pending = runtimeModuleCache.get(file);
+  if (pending === undefined) {
+    pending = load();
     runtimeModuleCache.set(file, pending);
+    return pending;
   }
-  return pending;
+  return (async () => {
+    const cached = await pending;
+    if (usable(cached)) return cached;
+    // This cached resolution is unusable at THIS call site: re-import once from
+    // the current dist and let that attempt replace the cache.
+    const retried = load();
+    runtimeModuleCache.set(file, retried);
+    return retried;
+  })();
 }
 
 /** Resolve the seams from the SAME Runtime build the CLI uses (never re-declared). */
@@ -372,6 +413,8 @@ export async function resolveSendBoundarySeams(): Promise<SendBoundarySeams | un
   const supply = query?.readWorkItemRefusalSupply;
   const isProgression = refusal?.isProgressionDispatchKind;
   const kindOfRole = refusal?.progressionDispatchKindOfRole;
+  const materialsModule = await importRuntimeModule(STAGE_REVIEW_MATERIALS_MODULE);
+  const materialsViolation = materialsModule?.stageReviewMaterialsViolation;
   return {
     isEnvelopeKind: isKind as (value: unknown) => boolean,
     envelopeKinds: kinds as readonly string[],
@@ -388,6 +431,11 @@ export async function resolveSendBoundarySeams(): Promise<SendBoundarySeams | un
     ...(typeof supply === 'function'
       ? { workItemRefusalSupply: supply as (root: string) => string | undefined }
       : {}),
+    ...(typeof materialsViolation === 'function'
+      ? {
+          stageReviewMaterialsViolation: materialsViolation as SendBoundarySeams['stageReviewMaterialsViolation'],
+        }
+      : {}),
   };
 }
 
@@ -396,8 +444,22 @@ export async function resolveSendBoundarySeams(): Promise<SendBoundarySeams | un
  * pointer line and prose around them are ignored. Nested braces (objects in
  * arrays) are tracked so a candidate is never cut in half.
  */
-export function jsonObjectSpans(message: string): string[] {
-  const spans: string[] = [];
+export interface JsonObjectSpan {
+  readonly text: string;
+  /** 0-based character offset of the span's opening brace in the message. */
+  readonly start: number;
+}
+
+/**
+ * Extract the balanced `{...}` spans of a message WITH their offset, in order. A
+ * Role Skill pointer line and prose around them are ignored. Nested braces
+ * (objects in arrays) are tracked so a candidate is never cut in half.
+ *
+ * The offset is what makes a multi-object refusal NAME the ambiguity instead of
+ * only counting it (`tech-spec/contracts.md#/entities/first-dispatch-attribution-diagnostics`).
+ */
+export function jsonObjectSpanRecords(message: string): JsonObjectSpan[] {
+  const spans: JsonObjectSpan[] = [];
   let depth = 0;
   let start = -1;
   let inString = false;
@@ -423,12 +485,52 @@ export function jsonObjectSpans(message: string): string[] {
       if (depth === 0) continue;
       depth -= 1;
       if (depth === 0 && start !== -1) {
-        spans.push(message.slice(start, i + 1));
+        spans.push({ text: message.slice(start, i + 1), start });
         start = -1;
       }
     }
   }
   return spans;
+}
+
+/** The span texts only — the shape every earlier consumer reads. */
+export function jsonObjectSpans(message: string): string[] {
+  return jsonObjectSpanRecords(message).map((span) => span.text);
+}
+
+/**
+ * Every settable JSON object of a message, with the offset its brace starts at.
+ * A span that does not parse (or is not an object) is prose, not a packet, and
+ * is skipped — the same rule every earlier consumer applied.
+ */
+interface ParsedObjectSpan {
+  readonly payload: Record<string, unknown>;
+  readonly start: number;
+}
+
+function parsedObjectSpans(message: string): ParsedObjectSpan[] {
+  const found: ParsedObjectSpan[] = [];
+  for (const span of jsonObjectSpanRecords(message)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(span.text);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    found.push({ payload: parsed, start: span.start });
+  }
+  return found;
+}
+
+/**
+ * Does this payload name a constrained envelope? A registered `kind` OR the
+ * kind's OWN declared wire discriminant (one registered kind declares its
+ * discriminant as a payload field — `task_result_ack`). Both come from the SAME
+ * Runtime registry declaration; the Host keeps no second rule.
+ */
+function isJudgedEnvelope(payload: Record<string, unknown>, seams: SendBoundarySeams): boolean {
+  return seams.isEnvelopeKind(payload.kind) || seams.envelopeKindOfDeclaredDiscriminant?.(payload.kind) !== undefined;
 }
 
 /**
@@ -439,25 +541,30 @@ export function jsonObjectSpans(message: string): string[] {
  * second one was sent because only the FIRST candidate was judged).
  */
 export function envelopeCandidates(message: string, seams: SendBoundarySeams): Record<string, unknown>[] {
-  const found: Record<string, unknown>[] = [];
-  for (const span of jsonObjectSpans(message)) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(span);
-    } catch {
-      continue;
-    }
-    if (!isRecord(parsed)) continue;
-    // A kind is judged when the payload names a registered kind OR when it
-    // carries the kind's OWN declared wire discriminant (one registered kind
-    // declares its discriminant as a payload field — `task_result_ack`). Both
-    // come from the SAME Runtime registry declaration.
-    const judged =
-      seams.isEnvelopeKind(parsed.kind) || seams.envelopeKindOfDeclaredDiscriminant?.(parsed.kind) !== undefined;
-    if (!judged) continue;
-    found.push(parsed);
-  }
-  return found;
+  return parsedObjectSpans(message)
+    .filter((span) => isJudgedEnvelope(span.payload, seams))
+    .map((span) => span.payload);
+}
+
+/**
+ * The machine-readable half of a dispatch-form refusal (`tech-spec/contracts.md#/entities/first-dispatch-attribution-diagnostics`):
+ * the target kind, the JSON-object count and the character offset of every
+ * object, so the ambiguity is NAMED and locatable, not only counted.
+ *
+ * `first_extra` is the offset of the first object beyond the one allowed packet
+ * (`none` when the form carries zero or one object); `positions=none` is the
+ * pointer-without-packet form.
+ */
+function dispatchFormClause(kind: string, positions: readonly number[]): string {
+  const list = positions.length === 0 ? 'none' : positions.join(',');
+  const firstExtra = positions.length > 1 ? String(positions[1]) : 'none';
+  return `[dispatch_form kind=${kind} objects=${positions.length} positions=${list} first_extra=${firstExtra}]`;
+}
+
+/** What follows the Role Skill pointer line: the body of a first-dispatch form. */
+function pointerLineBody(message: string): string {
+  const newline = message.indexOf('\n');
+  return newline === -1 ? '' : message.slice(newline + 1).trim();
 }
 
 /** The owner-declared Role Skill pointer shape (`workflow.md` §5.1 step 7), verbatim. */
@@ -550,15 +657,75 @@ export function sendBoundaryViolation(
   const message = sendBoundaryMessage(input);
   if (message === undefined) return undefined;
 
-  const candidates = envelopeCandidates(message, seams);
+  const objects = parsedObjectSpans(message);
+  const candidates = objects.filter((entry) => isJudgedEnvelope(entry.payload, seams));
+  const role = roleSkillRole(message);
+  const roleKind = role === undefined ? undefined : seams.progressionDispatchKindOfRole?.(role);
+
+  // (§5.1 step 7 / PO-S122-A-01, PO-S122-A-02) The FIRST DISPATCH form is the
+  // pointer line and exactly ONE packet. Its two shape failures use the SAME
+  // family and NAME the target kind, the object count and where the ambiguity
+  // is: a briefing that carries the pointer but no packet (the order is pointer
+  // line FIRST, then the packet), and a message that smuggles a second JSON
+  // object next to the packet.
+  if (roleKind !== undefined && objects.length > 1) {
+    return {
+      block: true,
+      reason: withWorkItemSupply(
+        `DISPATCH_INVALID: the ${roleKind} dispatch message carries ${objects.length} JSON objects — ` +
+          `a canonical dispatch send carries exactly ONE packet after the Role Skill pointer of ${String(role)}; not sent. ` +
+          `${dispatchFormClause(roleKind, objects.map((entry) => entry.start))} ` +
+          `Turn the explanatory JSON example into plain text and resend the one dispatch packet that passes the same validate as its family entry.`,
+        roleKind,
+        seams,
+        context,
+      ),
+    };
+  }
+  if (roleKind !== undefined && objects.length === 0 && pointerLineBody(message).length > 0) {
+    return {
+      block: true,
+      reason: withWorkItemSupply(
+        `DISPATCH_INVALID: the ${roleKind} first dispatch carries the Role Skill pointer of ${String(role)} but NO packet, and a briefing cannot be the first packet — ` +
+          `the order is the pointer line FIRST, then exactly ONE ${roleKind} packet immediately after it; not sent. ` +
+          `${dispatchFormClause(roleKind, [])} ` +
+          `Send the pointer line followed by the construct output of the ${roleKind} packet; any further explanation may follow as its own later message.`,
+        roleKind,
+        seams,
+        context,
+      ),
+    };
+  }
+
   if (candidates.length > 1) {
-    const kinds = candidates.map((entry) => String(entry.kind));
+    const kinds = candidates.map((entry) => String(entry.payload.kind));
     return {
       block: true,
       reason:
         `DISPATCH_INVALID: the message carries ${candidates.length} registered envelopes (${kinds.join(', ')}) — ` +
         `a send carries exactly ONE packet, so the constrained envelope is not uniquely determined; not sent. ` +
-        `Send the one packet whose content you mean, after it passes the same validate as its family entry.`,
+        `${dispatchFormClause(kinds.join(','), candidates.map((entry) => entry.start))} ` +
+        `Send the one packet whose content you mean (turn any explanatory JSON example into plain text), ` +
+        `after it passes the same validate as its family entry.`,
+    };
+  }
+  if (candidates.length === 1 && objects.length > 1) {
+    const candidate = candidates[0];
+    const judgedKind = seams.isEnvelopeKind(candidate.payload.kind)
+      ? String(candidate.payload.kind)
+      : String(seams.envelopeKindOfDeclaredDiscriminant?.(candidate.payload.kind));
+    return {
+      block: true,
+      reason: withWorkItemSupply(
+        `DISPATCH_INVALID: the message carries ${objects.length} JSON objects and the ${judgedKind} packet is only one of them — ` +
+          `a send carries exactly ONE packet; not sent. ` +
+          `${dispatchFormClause(judgedKind, objects.map((entry) => entry.start))} ` +
+          `Send the one packet whose content you mean (turn any explanatory JSON example into plain text), ` +
+          `after it passes the same validate as its family entry.`,
+        judgedKind,
+        seams,
+        context,
+      ),
     };
   }
 
@@ -576,7 +743,7 @@ export function sendBoundaryViolation(
   let kind: string;
   let payload: Record<string, unknown>;
   if (candidates.length === 1) {
-    const candidate = candidates[0];
+    const candidate = candidates[0].payload;
     const registeredKind = seams.isEnvelopeKind(candidate.kind);
     if (registeredKind) {
       kind = String(candidate.kind);
@@ -595,37 +762,19 @@ export function sendBoundaryViolation(
       payload = { ...candidate };
     }
   } else {
-    const role = roleSkillRole(message);
-    const roleKind = role === undefined ? undefined : seams.progressionDispatchKindOfRole?.(role);
     if (roleKind === undefined) return undefined;
-    const packets = jsonObjectSpans(message)
-      .map((span) => {
-        try {
-          return JSON.parse(span) as unknown;
-        } catch {
-          return undefined;
-        }
-      })
-      .filter(isRecord);
-    if (packets.length === 0) return undefined;
-    if (packets.length > 1) {
-      return {
-        block: true,
-        reason: withWorkItemSupply(
-          `DISPATCH_INVALID: the ${roleKind} dispatch message carries ${packets.length} JSON objects — ` +
-            `a canonical dispatch send carries exactly ONE packet after the Role Skill pointer of ${String(role)}; not sent. ` +
-            `Send the one dispatch packet that passes the same validate as its family entry.`,
-          roleKind,
-          seams,
-          context,
-        ),
-      };
-    }
+    // A bare pointer line (no body, no packet) stays prose — the pointer's own
+    // absence-of-packet case is the BRIEFING refusal above, not an invented one.
+    if (objects.length === 0) return undefined;
     kind = roleKind;
-    payload = packets[0];
+    payload = objects[0].payload;
   }
   try {
     seams.envelopeEntry('validate', kind, payload);
+    const materialsReason = seams.stageReviewMaterialsViolation?.(kind, payload, context);
+    if (typeof materialsReason === 'string' && materialsReason.length > 0) {
+      return { block: true, reason: withWorkItemSupply(materialsReason, kind, seams, context) };
+    }
     return undefined;
   } catch (error) {
     const messageText = error instanceof Error ? error.message : String(error);
@@ -769,6 +918,19 @@ interface CaptureSeams {
    * never a second ledger.
    */
   readonly workerResultOriginalFrom: (text: string) => CapturedFacts | undefined;
+  /**
+   * (S131-A-T01 / contracts §1.7) The native SPV / Stage Reviewer receipt receive
+   * face: a pure Runtime projection over the active branch. Absent on an older
+   * build; the extension then stays dormant and invents no schema.
+   */
+  readonly nativeResultReceiveForMessage?: (
+    branch: readonly unknown[],
+    message: unknown,
+    projectRoot: string,
+  ) => { readonly status: string } & Record<string, unknown>;
+  readonly nativeResultReceivePayload?: (
+    outcome: { readonly status: string } & Record<string, unknown>,
+  ) => Record<string, unknown> | undefined;
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -785,11 +947,19 @@ async function resolveCaptureSeams(): Promise<CaptureSeams | undefined> {
   if (!isNonEmptyString(entryType)) return undefined;
   if (typeof sentResultRecipient !== 'function' || typeof dispatchFactsFrom !== 'function') return undefined;
   if (typeof workerResultOriginalFrom !== 'function') return undefined;
+  const nativeResultReceiveForMessage = runtime.nativeResultReceiveForMessage;
+  const nativeResultReceivePayload = runtime.nativeResultReceivePayload;
   return {
     entryType,
     sentResultRecipient: sentResultRecipient as CaptureSeams['sentResultRecipient'],
     dispatchFactsFrom: dispatchFactsFrom as CaptureSeams['dispatchFactsFrom'],
     workerResultOriginalFrom: workerResultOriginalFrom as CaptureSeams['workerResultOriginalFrom'],
+    ...(typeof nativeResultReceiveForMessage === 'function'
+      ? { nativeResultReceiveForMessage: nativeResultReceiveForMessage as CaptureSeams['nativeResultReceiveForMessage'] }
+      : {}),
+    ...(typeof nativeResultReceivePayload === 'function'
+      ? { nativeResultReceivePayload: nativeResultReceivePayload as CaptureSeams['nativeResultReceivePayload'] }
+      : {}),
   };
 }
 
@@ -798,6 +968,87 @@ let captureSeams: Promise<CaptureSeams | undefined> | undefined;
 function loadCaptureSeams(): Promise<CaptureSeams | undefined> {
   captureSeams ??= resolveCaptureSeams();
   return captureSeams;
+}
+
+/**
+ * Ephemeral receive history for this process only. Real Host branches already
+ * persist delivered user messages; this closes replay/conflict detection when a
+ * Host double fires `message_end` for the same delivery without appending it to
+ * the branch first. Nothing is written anywhere.
+ */
+const NATIVE_RECEIVE_HISTORY_LIMIT = 64;
+
+function nativeReceiveHistoryKey(ctx: ExtensionContext): string {
+  try {
+    const manager = ctx.sessionManager as unknown as {
+      getSessionFile?: () => string | undefined;
+      getSessionId?: () => string | undefined;
+    };
+    return `${manager.getSessionFile?.() ?? ''}\u0000${manager.getSessionId?.() ?? ''}\u0000${ctx.cwd ?? ''}`;
+  } catch {
+    return String(ctx.cwd ?? '');
+  }
+}
+
+/** A successful send observed by the Host but not frozen into a capture entry
+ * (for example a Map-only SPV dispatch), kept only in process memory. */
+interface EphemeralNativeSend {
+  readonly toolCallId: string;
+  readonly recipient: string;
+  readonly carried: string;
+}
+
+/** Continue the active branch's parent chain so synthetic observations (prior
+ * deliveries / successful sends) are really part of the branch a pure Runtime
+ * projection reads. Nothing is persisted. */
+function branchWithNativeObservations(
+  ctx: ExtensionContext,
+  prior: readonly unknown[],
+  sends: readonly EphemeralNativeSend[],
+): readonly unknown[] {
+  const base = ctx.sessionManager.getBranch();
+  if (prior.length === 0 && sends.length === 0) return base;
+  let parentId: string | null = null;
+  for (let index = base.length - 1; index >= 0; index -= 1) {
+    const entry = base[index];
+    if (isRecord(entry) && isNonEmptyString(entry.id)) {
+      parentId = entry.id;
+      break;
+    }
+  }
+  const synthetic: unknown[] = [];
+  const append = (id: string, message: unknown): void => {
+    const entry = { type: 'message', id, parentId, message };
+    parentId = id;
+    synthetic.push(entry);
+  };
+  const sendToolName =
+    LINK_SEND_ENTRIES.find((entry) => entry.shape === 'direct')?.toolNames[0] ??
+    LINK_SEND_ENTRIES[0]!.toolNames[0]!;
+  sends.forEach((send, index) => {
+    append(`__proofloop_native_send_${index}_call`, {
+      role: 'assistant',
+      content: [
+        {
+          type: 'toolCall',
+          id: send.toolCallId,
+          name: sendToolName,
+          arguments: { to: send.recipient, message: send.carried },
+        },
+      ],
+    });
+    append(`__proofloop_native_send_${index}_sent`, {
+      role: 'toolResult',
+      toolName: sendToolName,
+      toolCallId: send.toolCallId,
+      isError: false,
+      content: [{ type: 'text', text: JSON.stringify({ status: 'sent', to: send.recipient }) }],
+    });
+  });
+  prior.forEach((priorMessage, index) => {
+    append(`__proofloop_receive_prior_${index}`, priorMessage);
+  });
+  return [...base, ...synthetic];
 }
 
 /** Native ids already frozen in the receiver's OWN branch (the dedupe key). */
@@ -866,6 +1117,23 @@ export interface StartAttempt extends StartReceiptFacts {
    * never on the request's own `name` argument.
    */
   readonly receiptAgent: string | undefined;
+  /**
+   * (PO-S122-A-04) Why no receipt could be attributed — the observable sub-cause
+   * of the four unattributable classes (§A-04): the result carried no receipt at
+   * all (`missing`), a nested agent record (`nested`), a truncated print
+   * (`truncated`), a receipt merged into a script array (`merged`), or a parent
+   * result that errored after the start (`post_error`). `undefined` on a healthy
+   * attempt and on a plain failed start (the latter is `failed`).
+   */
+  readonly receiptCause: StartReceiptCause | undefined;
+  /**
+   * (Ruling #52) The branch index of the entry this attempt was read from — the
+   * start CALL's own entry for a direct start, the parenting CodeMode result for
+   * a nested one. The branch is an append-ordered chain, so this is the only
+   * re-readable "when did this start begin" fact there is; `undefined` means the
+   * reader has no position for it, which proves no order at all.
+   */
+  readonly entryIndex?: number;
 }
 
 export const DELETED_SUFFIX = '(deleted)';
@@ -976,43 +1244,142 @@ function receiptCandidates(content: unknown): readonly StartReceiptCandidate[] {
   return out;
 }
 
-/** The FIRST readable receipt of one DIRECT start result (the unchanged rule). */
-function receiptFacts(content: unknown): FlatStartReceipt | undefined {
-  const first = receiptCandidates(content)[0];
-  if (first === undefined) return undefined;
-  return { agentName: first.agentName, cwd: first.cwd, foregroundCwd: first.foregroundCwd };
+/** Why a start result carries no ATTRIBUTABLE receipt — the four observable classes of §A-04. */
+export type StartReceiptCause = 'missing' | 'nested' | 'truncated' | 'merged' | 'post_error';
+
+/** The one reception shape the gate reads: attributable facts, or the named cause there are none. */
+interface ReceiptScan {
+  readonly facts: FlatStartReceipt | undefined;
+  readonly cause: StartReceiptCause | undefined;
 }
 
 /**
- * The receipt that attributes THESE directory facts to one start request. A
- * CodeMode script may print several starts' receipts in one result
- * (`{good: {...}, wrong: {...}}` is the observed real shape), so the receipt's
- * own `agent` identity is the attribution; with no matching identity the first
- * receipt is still reported, so the existing identity-mismatch refusal can name
- * what it actually read.
+ * A receipt-shaped record that NESTS the agent record
+ * (`{status, kind, agent: {name, cwd, …}}`) — a shape Herdr Link never returns.
+ * Its directory facts are not read out of it (§A-04's `nested` class).
  */
-function receiptForRequest(content: unknown, agentName: string): FlatStartReceipt | undefined {
-  const candidates = receiptCandidates(content).filter((candidate) => candidate.flat);
-  if (candidates.length === 0) return undefined;
-  const named = candidates.filter((candidate) => candidate.agentName === agentName);
-  const chosen =
-    named.find((candidate) => candidate.cwd !== undefined && candidate.foregroundCwd !== undefined) ??
-    named[0] ??
-    candidates[0];
-  return { agentName: chosen.agentName, cwd: chosen.cwd, foregroundCwd: chosen.foregroundCwd };
+function hasNestedAgentRecord(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.agent)) return false;
+  if (!isNonEmptyString(value.agent.name)) return false;
+  return typeof value.status === 'string' || typeof value.kind === 'string';
 }
 
+/**
+ * Receipt-looking text that no span parses: the observable truncation signal
+ * (`可观察到的截断信号应据实点名`). It fires only when no attributable receipt was
+ * found at all, so a complete receipt printed next to other prose is untouched.
+ */
+function looksLikeTruncatedReceipt(text: string): boolean {
+  return /"agent"\s*:/.test(text) && /"(status|cwd|foreground_cwd)"\s*:/.test(text);
+}
+
+/**
+ * (PO-S122-A-03) The ONE provable "refused at parameter validation, no instance
+ * started" signal: the start guard's own typed code (`START_INPUT_INVALID`). An
+ * attempt carrying it does not occupy the agent name, so the corrected same-name
+ * start can be attributed uniquely (`tech-spec/contracts.md#/entities/first-dispatch-attribution-diagnostics`).
+ */
+function provableParameterRefusal(content: unknown): boolean {
+  for (const block of Array.isArray(content) ? content : []) {
+    if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue;
+    const text = block.text.trim();
+    if (text.startsWith('START_INPUT_INVALID')) return true;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    for (const key of ['code', 'error', 'outcome'] as const) {
+      const value = parsed[key];
+      if (typeof value === 'string' && value.startsWith('START_INPUT_INVALID')) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The ONE receipt reader: the attributable facts of a start result, or the NAMED
+ * reason none can be attributed. It replaces the earlier "first receipt wins"
+ * pair, so a refusal can name WHICH unattributable shape it read (§A-04): a start
+ * result that merged the receipt into a script array (`merged`, observed with
+ * close+start in one script), a nested agent record (`nested`), truncated output
+ * (`truncated`), or no receipt bytes at all (`missing`).
+ */
+function receiptScan(content: unknown, agentName: string): ReceiptScan {
+  const candidates: StartReceiptCandidate[] = [];
+  const roots: unknown[] = [];
+  const texts: string[] = [];
+  let merged = false;
+  for (const block of Array.isArray(content) ? content : []) {
+    if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue;
+    const text = block.text;
+    texts.push(text);
+    let parsed: unknown;
+    let parsedOk = true;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = undefined;
+      parsedOk = false;
+    }
+    if (parsedOk) {
+      const inside: StartReceiptCandidate[] = [];
+      if (Array.isArray(parsed)) {
+        collectReceipts(parsed, 0, inside);
+        // A receipt RETURNED inside a script array (close+start merged) is not an
+        // attributable receipt: the sender must print it alone (§A-04).
+        if (inside.some((candidate) => candidate.flat)) merged = true;
+      } else {
+        collectReceipts(parsed, 0, inside);
+      }
+      roots.push(parsed);
+      candidates.push(...inside);
+      continue;
+    }
+    for (const span of jsonObjectSpans(text)) {
+      try {
+        const value: unknown = JSON.parse(span);
+        roots.push(value);
+        collectReceipts(value, 0, candidates);
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  const flat = candidates.filter((candidate) => candidate.flat);
+  if (merged) return { facts: undefined, cause: 'merged' };
+  if (flat.length > 0) {
+    const named = flat.filter((candidate) => candidate.agentName === agentName);
+    const chosen =
+      named.find((candidate) => candidate.cwd !== undefined && candidate.foregroundCwd !== undefined) ??
+      named[0] ??
+      flat[0];
+    return {
+      facts: { agentName: chosen.agentName, cwd: chosen.cwd, foregroundCwd: chosen.foregroundCwd },
+      cause: undefined,
+    };
+  }
+  if (roots.some(hasNestedAgentRecord)) return { facts: undefined, cause: 'nested' };
+  if (texts.some(looksLikeTruncatedReceipt)) return { facts: undefined, cause: 'truncated' };
+  return { facts: undefined, cause: 'missing' };
+}
 /** The tool calls and tool results of one branch, in order. */
-function branchToolCalls(branch: readonly unknown[]): Map<string, { readonly name: string; readonly input: unknown }> {
-  const calls = new Map<string, { readonly name: string; readonly input: unknown }>();
-  for (const entry of branch) {
+function branchToolCalls(
+  branch: readonly unknown[],
+): Map<string, { readonly name: string; readonly input: unknown; readonly entryIndex: number }> {
+  const calls = new Map<string, { readonly name: string; readonly input: unknown; readonly entryIndex: number }>();
+  for (let index = 0; index < branch.length; index += 1) {
+    const entry = branch[index];
     if (!isRecord(entry) || entry.type !== 'message') continue;
     const message = entry.message;
     if (!isRecord(message) || message.role !== 'assistant' || !Array.isArray(message.content)) continue;
     for (const block of message.content) {
       if (!isRecord(block) || block.type !== 'toolCall') continue;
       if (!isNonEmptyString(block.id) || !isNonEmptyString(block.name)) continue;
-      calls.set(block.id, { name: block.name, input: block.arguments });
+      calls.set(block.id, { name: block.name, input: block.arguments, entryIndex: index });
     }
   }
   return calls;
@@ -1022,7 +1389,8 @@ function branchToolCalls(branch: readonly unknown[]): Map<string, { readonly nam
 function startAttempt(
   args: Record<string, unknown>,
   failed: boolean,
-  facts: FlatStartReceipt | undefined,
+  scan: ReceiptScan | undefined,
+  entryIndex: number | undefined,
 ): StartAttempt | undefined {
   const agentName = args.name;
   const role = args.config_agent;
@@ -1032,10 +1400,14 @@ function startAttempt(
     agentName,
     role,
     anchor: isNonEmptyString(anchor) ? anchor : undefined,
-    cwd: facts?.cwd,
-    foregroundCwd: facts?.foregroundCwd,
-    receiptAgent: facts?.agentName,
+    cwd: scan?.facts?.cwd,
+    foregroundCwd: scan?.facts?.foregroundCwd,
+    receiptAgent: scan?.facts?.agentName,
+    // A failed start is refused as `failed`; the receipt class only speaks for a
+    // start the session saw SUCCEED with nothing attributable behind it.
+    receiptCause: failed ? undefined : scan?.cause,
     failed,
+    entryIndex,
   };
 }
 
@@ -1047,9 +1419,14 @@ function startAttempt(
  * limit) attributes nothing — both are skipped, which leaves the gate holding no
  * receipt, and the gate refuses.
  */
-function nestedStartAttempts(message: Record<string, unknown>): StartAttempt[] {
+function nestedStartAttempts(message: Record<string, unknown>, entryIndex: number): StartAttempt[] {
   const nested = isRecord(message.nestedCalls) ? message.nestedCalls.calls : undefined;
   if (!Array.isArray(nested)) return [];
+  // (PO-S122-A-04) The parent result can ERROR AFTER the nested start (the
+  // observed "同脚本后半段抛错" shape): the nested record still says `ok`, but the
+  // printed receipt's completeness cannot be attributed — the named `post_error`
+  // class, never a silent acceptance.
+  const parentErrored = message.isError === true;
   const attempts: StartAttempt[] = [];
   for (const record of nested) {
     if (!isRecord(record) || !isNonEmptyString(record.id) || !isNonEmptyString(record.name)) continue;
@@ -1058,9 +1435,17 @@ function nestedStartAttempts(message: Record<string, unknown>): StartAttempt[] {
     const args = startCallArguments(String(record.name), record.arguments);
     if (args === undefined) continue;
     const failed = status === 'error';
+    // (PO-S122-A-03) A nested start refused at PARAMETER validation never created
+    // an instance either: the same provable typed code keeps the name unoccupied.
+    if (failed && provableParameterRefusal(message.content)) continue;
     const agentName = args.name;
-    const facts = failed || !isNonEmptyString(agentName) ? undefined : receiptForRequest(message.content, agentName);
-    const attempt = startAttempt(args, failed, facts);
+    const scan =
+      failed || !isNonEmptyString(agentName)
+        ? undefined
+        : parentErrored
+          ? { facts: undefined, cause: 'post_error' as const }
+          : receiptScan(message.content, agentName);
+    const attempt = startAttempt(args, failed, scan, entryIndex);
     if (attempt !== undefined) attempts.push(attempt);
   }
   return attempts;
@@ -1084,7 +1469,8 @@ export function startAttemptsFrom(branch: readonly unknown[]): ReadonlyMap<strin
     if (list === undefined) attempts.set(attempt.agentName, [attempt]);
     else list.push(attempt);
   };
-  for (const entry of branch) {
+  for (let index = 0; index < branch.length; index += 1) {
+    const entry = branch[index];
     if (!isRecord(entry) || entry.type !== 'message') continue;
     const message = entry.message;
     if (!isRecord(message) || message.role !== 'toolResult') continue;
@@ -1092,14 +1478,23 @@ export function startAttemptsFrom(branch: readonly unknown[]): ReadonlyMap<strin
     const call = calls.get(message.toolCallId);
     if (call !== undefined) {
       const args = startCallArguments(String(call.name), call.input);
-      const direct =
-        args === undefined ? undefined : startAttempt(args, message.isError === true, receiptFacts(message.content));
-      if (direct !== undefined) {
-        record(direct);
-        continue;
+      if (args !== undefined) {
+        // (PO-S122-A-03) A refusal PROVABLY at parameter validation never created
+        // an instance, so it does not occupy the agent name: the corrected
+        // same-name start is then attributed uniquely instead of reading
+        // "attempted N times". The typed code IS the proof (the guard refuses
+        // before the tool runs), so it is skipped whether or not the Host flagged
+        // the blocked call as an error. Any other error may have created an
+        // instance, so it still occupies the name and still fails closed.
+        if (provableParameterRefusal(message.content)) continue;
+        const direct = startAttempt(args, message.isError === true, receiptScan(message.content, String(args.name)), call.entryIndex);
+        if (direct !== undefined) {
+          record(direct);
+          continue;
+        }
       }
     }
-    for (const attempt of nestedStartAttempts(message)) record(attempt);
+    for (const attempt of nestedStartAttempts(message, index)) record(attempt);
   }
   return attempts;
 }
@@ -1117,6 +1512,13 @@ export interface NestedSendGap {
   readonly toolName: string;
   /** The record's own byte count — the only size fact the Host kept. */
   readonly argumentsBytes: number;
+  /**
+   * (Ruling #52) The branch index of the tool result that carries this record —
+   * i.e. where the record provably ENDED, since the branch is an append-ordered
+   * chain. `undefined` means the reader holds no position for it, which proves no
+   * order, so the record keeps blocking.
+   */
+  readonly entryIndex?: number;
 }
 
 /**
@@ -1194,19 +1596,45 @@ function sentAgentsFrom(branch: readonly unknown[]): ReadonlySet<string> {
 /**
  * Nested send records whose `arguments` the Host dropped: their recipient cannot
  * be attributed, so no "already sent" fact can be derived from them. They are
- * reported (never silently assumed sent or unsent) at the first-send gate.
+ * reported (never silently assumed sent or unsent) at the first-send gate, each
+ * with the branch index of the entry that carries it, so the gate can tell a
+ * record that provably ended before this start from one inside the window.
  */
 function nestedSendGapsFrom(branch: readonly unknown[]): readonly NestedSendGap[] {
   const gaps: NestedSendGap[] = [];
-  for (const entry of branch) {
+  for (let index = 0; index < branch.length; index += 1) {
+    const entry = branch[index];
     if (!isRecord(entry) || entry.type !== 'message') continue;
     const message = entry.message;
     if (!isRecord(message) || message.role !== 'toolResult') continue;
     for (const record of nestedSendRecords(message)) {
-      if (record.gap !== undefined) gaps.push(record.gap);
+      if (record.gap !== undefined) gaps.push({ ...record.gap, entryIndex: index });
     }
   }
   return gaps;
+}
+
+/**
+ * (Ruling #52) Has this unattributable record PROVABLY ended before this agent's
+ * start began? The session branch is an append-ordered chain, so a record in an
+ * EARLIER entry finished before the start's own entry was appended — and a send
+ * to a name that did not exist yet cannot have happened. That is the ONLY order
+ * fact used: the order of records INSIDE one CodeMode parent call proves nothing
+ * about actual time, so a record sharing the start's parent stays unattributable
+ * (`false`), as does any record or start with no position fact at all.
+ *
+ * Proving this says only "this record cannot be a send to the agent starting
+ * now"; it never reads a dropped record as sent or unsent, so the rest of the
+ * gate (receipt, identity, directory) still decides the first packet.
+ */
+function endedBeforeStart(gap: NestedSendGap, attempts: readonly StartAttempt[]): boolean {
+  if (gap.entryIndex === undefined) return false;
+  let earliest: number | undefined;
+  for (const attempt of attempts) {
+    if (attempt.entryIndex === undefined) return false;
+    if (earliest === undefined || attempt.entryIndex < earliest) earliest = attempt.entryIndex;
+  }
+  return earliest !== undefined && gap.entryIndex < earliest;
 }
 
 /** The (stage, slice) a send message names in its own JIT packet, or `undefined`. */
@@ -1267,10 +1695,17 @@ export interface PlacementQuery {
   readonly seams: PlacementSeams | undefined;
 }
 
-function placementRefusal(reason: string): PlacementDecision {
+/**
+ * The recovery path §A-04 requires every unattributable start receipt to name:
+ * retire what may exist, then ONE new name, ONE call, the complete flat receipt.
+ */
+const START_RECOVERY_PATH =
+  'Recovery: check the lifecycle of any instance that may exist and retire it per .agents/contracts/brain/automation/agent-lifecycle.md, then start ONE new agent name in a single call whose only output is the complete flat receipt (no array, no later throw, no truncation), re-read that receipt, and resend the first packet.';
+
+function placementRefusal(reason: string, cause: string): PlacementDecision {
   return {
     block: true,
-    reason: `START_PLACEMENT_INVALID: ${reason} Not sent: the first packet to a freshly started agent requires a verifiable placement.`,
+    reason: `START_PLACEMENT_INVALID: ${reason} [start_placement cause=${cause}] Not sent: the first packet to a freshly started agent requires a verifiable placement.`,
   };
 }
 
@@ -1314,6 +1749,27 @@ export function isLaneLaunch(message: string): boolean {
   return false;
 }
 
+const ANCHOR_RECOVERY_PATH =
+  'Recovery: retire the old instance per .agents/contracts/brain/automation/agent-lifecycle.md and start a NEW producer with a new name in ONE call whose only output is the complete flat receipt; verify that receipt, then send the verifier first packet with with=<the new producer>.';
+
+/** The per-cause sentence of an unattributable receipt (§A-04): each NAMES its observable shape. */
+function receiptCauseSentence(cause: StartReceiptCause, agent: string): string {
+  const named = JSON.stringify(agent);
+  if (cause === 'merged') {
+    return `the start result of ${named} carries no readable start receipt: the receipt came back inside a script array together with another result (merged) — close and start must run in separate calls, each returning its own complete receipt.`;
+  }
+  if (cause === 'post_error') {
+    return `the CodeMode result of ${named} errored AFTER the start (post_error), so the receipt it printed cannot be attributed.`;
+  }
+  if (cause === 'nested') {
+    return `the start result of ${named} carries no readable start receipt: the receipt-shaped record nests the agent record (nested), a shape Herdr Link never returns.`;
+  }
+  if (cause === 'truncated') {
+    return `the start result of ${named} carries no readable start receipt: the printed receipt is truncated (unparsable after the visible receipt fields), so no directory fact is attributed.`;
+  }
+  return `the start result of ${named} carries no readable start receipt (missing): the result text carries no start receipt at all.`;
+}
+
 /**
  * §3.6 first-send judgement. The gate covers every send to a LANE ROLE (the roles
  * Brain launches with a launch binding) that this session has not yet sent to:
@@ -1327,8 +1783,13 @@ export function isLaneLaunch(message: string): boolean {
  *     not a first launch and is not gated;
  *   - this session holds a nested Link send record whose `arguments` were dropped
  *     by the Host => whether this agent was already sent to is unknowable, so the
- *     named cause is refused (never silently read as sent or unsent).
+ *     named cause is refused (never silently read as sent or unsent). Ruling #52
+ *     scopes that refusal: a record that provably ENDED before this start began
+ *     (an earlier branch entry) cannot be a send to this agent, so it does not
+ *     block — its missing arguments are still never read as sent or unsent.
  *
+ * Every branch names a machine-readable `[start_placement cause=…]`, so the
+ * recoverable sub-cause of §A-04/A-05 is locatable instead of being prose.
  * Nothing here is ever "verified by declaration": a missing receipt refuses.
  */
 export function placementViolation(query: PlacementQuery): PlacementDecision | undefined {
@@ -1338,50 +1799,78 @@ export function placementViolation(query: PlacementQuery): PlacementDecision | u
     if (!isLaneLaunch(query.message)) return undefined;
     return placementRefusal(
       `this session holds no re-readable start receipt for ${JSON.stringify(query.agent)}, so its actual placement cannot be verified; re-read the start receipt of that agent (or start it again here) before the first packet.`,
+      'no_receipt',
     );
   }
   // A nested send record whose arguments were dropped by the Host is NOT "already
   // sent" (its recipient is unknown) and NOT "not sent" either: the first-send
   // question itself cannot be answered, so the gate names the real cause and
   // refuses instead of silently choosing one reading.
-  const gaps = query.unattributableSends ?? [];
+  //
+  // (Ruling #52) That refusal is scoped to the records that could still be a send
+  // to THIS agent: one that provably ended before this start began is excluded,
+  // because the name did not exist yet. Everything else — same-entry records whose
+  // in-script order proves nothing, later records, and any record or start with no
+  // position — keeps the original named refusal.
+  const gaps = (query.unattributableSends ?? []).filter((gap) => !endedBeforeStart(gap, attempts));
   if (gaps.length > 0) {
     const named = gaps
       .map((gap) => `${gap.toolName} with argumentsBytes=${gap.argumentsBytes}`)
       .join(', ');
     return placementRefusal(
       `the nested Link send record ${named} in this session carries no readable arguments — the Host omitted them because the record is too large, so its recipient cannot be attributed and the first packet to ${JSON.stringify(query.agent)} cannot be told apart from a send that already happened. Keep each nested Link send payload under the Host record limit so the record stays attributable.`,
+      'unattributable_send',
     );
   }
   if (query.alreadySent.has(query.agent)) return undefined;
   if (attempts.length > 1) {
     return placementRefusal(
-      `start(${JSON.stringify(query.agent)}) was attempted ${attempts.length} times in this session — the receipt-to-agent attribution is not unique.`,
+      `start(${JSON.stringify(query.agent)}) was attempted ${attempts.length} times in this session — the receipt-to-agent attribution is not unique. ${START_RECOVERY_PATH}`,
+      'not_unique',
     );
   }
   const attempt = attempts[0];
   if (attempt.failed) {
-    return placementRefusal(`the start of ${JSON.stringify(query.agent)} did not succeed in this session.`);
+    return placementRefusal(
+      `the start of ${JSON.stringify(query.agent)} did not succeed in this session. ${START_RECOVERY_PATH}`,
+      'failed',
+    );
+  }
+  // (PO-S122-A-03 / PO-S122-A-04) A start the session saw succeed whose result
+  // carries no ATTRIBUTABLE receipt is refused with the observable sub-cause
+  // (missing / nested / truncated / merged / post_error) and the recovery path.
+  // A parameter-validation refusal never reaches here: it does not occupy the name.
+  if (attempt.receiptCause !== undefined) {
+    return placementRefusal(
+      `${receiptCauseSentence(attempt.receiptCause, query.agent)} ${START_RECOVERY_PATH}`,
+      attempt.receiptCause,
+    );
   }
   // The receipt's OWN identity is what attributes these directory facts to this
   // start request; an unreadable receipt (missing / nested / unparsable) or a
   // receipt naming another agent is not an attribution, so both fail closed.
   if (attempt.receiptAgent === undefined) {
     return placementRefusal(
-      `the start result of ${JSON.stringify(query.agent)} carries no readable start receipt (missing, nested or unparsable), so its actual placement cannot be attributed.`,
+      `the start result of ${JSON.stringify(query.agent)} carries no readable start receipt (missing), so its actual placement cannot be attributed. ${START_RECOVERY_PATH}`,
+      'missing',
     );
   }
   if (attempt.receiptAgent !== query.agent) {
     return placementRefusal(
       `the start receipt of ${JSON.stringify(query.agent)} names ${JSON.stringify(attempt.receiptAgent)} — the receipt identity does not match this start request, so its placement cannot be attributed.`,
+      'receipt_identity_mismatch',
     );
   }
   if (attempt.cwd === undefined) {
-    return placementRefusal(`the start receipt of ${JSON.stringify(query.agent)} carries no cwd (Herdr reported none).`);
+    return placementRefusal(
+      `the start receipt of ${JSON.stringify(query.agent)} carries no cwd (Herdr reported none). ${START_RECOVERY_PATH}`,
+      'missing_cwd',
+    );
   }
   if (attempt.foregroundCwd === undefined) {
     return placementRefusal(
-      `the start receipt of ${JSON.stringify(query.agent)} carries no foreground_cwd — the process-level guarantee is required and missing.`,
+      `the start receipt of ${JSON.stringify(query.agent)} carries no foreground_cwd — the process-level guarantee is required and missing. ${START_RECOVERY_PATH}`,
+      'missing_foreground_cwd',
     );
   }
   const actual = realDirectory(attempt.cwd);
@@ -1389,38 +1878,48 @@ export function placementViolation(query: PlacementQuery): PlacementDecision | u
   if (actual === undefined || actualProcess === undefined) {
     return placementRefusal(
       `the start receipt of ${JSON.stringify(query.agent)} names ${JSON.stringify(attempt.cwd)} / ${JSON.stringify(attempt.foregroundCwd)}, which cannot be resolved (deleted worktree or unreadable path).`,
+      'unresolvable',
     );
   }
   if (actual !== actualProcess) {
     return placementRefusal(
       `placement and process directories disagree for ${JSON.stringify(query.agent)}: cwd=${JSON.stringify(actual)} foreground_cwd=${JSON.stringify(actualProcess)}.`,
+      'foreground_mismatch',
     );
   }
 
   const root = realDirectory(query.projectRoot);
   if (root === undefined) {
-    return placementRefusal(`the Host project root ${JSON.stringify(query.projectRoot)} cannot be resolved.`);
+    return placementRefusal(
+      `the Host project root ${JSON.stringify(query.projectRoot)} cannot be resolved.`,
+      'project_root_unresolvable',
+    );
   }
 
   // `with=anchor` roles inherit the producer's launch binding: the anchor's OWN
-  // verified actual directory is the trusted value.
+  // verified actual directory is the trusted value. After a Brain restart the old
+  // anchor receipt is unreachable, so a NEW producer (new name) must be started in
+  // THIS session and ITS receipt verified first (§A-05 recovery).
   if (attempt.anchor !== undefined) {
     const anchorAttempts = query.attempts.get(attempt.anchor);
     if (anchorAttempts === undefined || anchorAttempts.length !== 1) {
       return placementRefusal(
-        `start(config_agent=${JSON.stringify(attempt.role)}) inherits ${JSON.stringify(attempt.anchor)}, but this session holds no unique start receipt for that anchor.`,
+        `start(config_agent=${JSON.stringify(attempt.role)}) inherits ${JSON.stringify(attempt.anchor)}, but this session holds no unique start receipt for that anchor. ${ANCHOR_RECOVERY_PATH}`,
+        'anchor_unverified',
       );
     }
     const anchor = anchorAttempts[0];
     const anchorActual = anchor.cwd === undefined ? undefined : realDirectory(anchor.cwd);
     if (anchorActual === undefined || realDirectory(anchor.foregroundCwd ?? '') !== anchorActual) {
       return placementRefusal(
-        `the anchor ${JSON.stringify(attempt.anchor)} itself has no verified placement, so the inherited directory of ${JSON.stringify(query.agent)} cannot be trusted.`,
+        `the anchor ${JSON.stringify(attempt.anchor)} itself has no verified placement, so the inherited directory of ${JSON.stringify(query.agent)} cannot be trusted. ${ANCHOR_RECOVERY_PATH}`,
+        'anchor_misplaced',
       );
     }
     if (actual !== anchorActual) {
       return placementRefusal(
         `actual cwd ${JSON.stringify(actual)} does not equal the trusted inherited directory ${JSON.stringify(anchorActual)}.`,
+        'anchor_drift',
       );
     }
     return undefined;
@@ -1432,11 +1931,13 @@ export function placementViolation(query: PlacementQuery): PlacementDecision | u
   if (identity === undefined) {
     return placementRefusal(
       `the first send to worker ${JSON.stringify(query.agent)} names no stage_id/slice_id, so the trusted Slice worktree cannot be derived; send the JIT packet with the pointer so the Slice identity is re-readable.`,
+      'no_slice_identity',
     );
   }
   if (query.seams === undefined) {
     return placementRefusal(
       'the Runtime build that owns the canonical worktree path is unavailable, so the trusted Slice worktree cannot be derived.',
+      'no_worktree_rule',
     );
   }
   let trusted: string | undefined;
@@ -1448,11 +1949,13 @@ export function placementViolation(query: PlacementQuery): PlacementDecision | u
   if (trusted === undefined) {
     return placementRefusal(
       `the canonical worktree of ${identity.stageId}/${identity.sliceId} cannot be resolved under ${JSON.stringify(root)}.`,
+      'trusted_unresolvable',
     );
   }
   if (actual !== trusted) {
     return placementRefusal(
       `actual cwd ${JSON.stringify(actual)} does not equal the trusted Slice worktree ${JSON.stringify(trusted)}.`,
+      'wrong_worktree',
     );
   }
   return undefined;
@@ -1640,20 +2143,74 @@ export function workspaceLiveStatusFrom(snapshot: unknown, workspaceId: string):
 }
 
 /**
+ * ONE pane's session reference, exactly as Herdr's protocol-22 `agents[]` reports
+ * it (§3.5「Herdr 会话引用」): `{source, agent, kind, value}`. The real chain
+ * reports `kind:"path"` with the pane's own session FILE as `value`; the reference
+ * is BOTH the pane's session identity inside the idle segment and the ONE path
+ * this Host may read a delivered entry back from.
+ */
+export interface WorkspaceIdleSessionRef {
+  readonly source: string;
+  readonly agent: string;
+  readonly kind: string;
+  readonly value: string;
+}
+
+/**
  * ONE agent pane's idle-segment continuity evidence, exactly as Herdr's
- * protocol-22 `agents[]` reports it. `agent_session` stays `null` when Herdr
- * does not name a session file for the pane.
+ * protocol-22 `agents[]` reports it. `agent_session` is the OBJECT reference
+ * above, or `null` when Herdr names no session for the pane.
  */
 export interface WorkspaceIdleSegmentPane {
   readonly pane_id: string;
   readonly state_change_seq: number;
-  readonly agent_session: string | null;
+  readonly agent_session: WorkspaceIdleSessionRef | null;
 }
 
 function compareSegmentPanes(left: WorkspaceIdleSegmentPane, right: WorkspaceIdleSegmentPane): number {
   if (left.pane_id < right.pane_id) return -1;
   if (left.pane_id > right.pane_id) return 1;
   return 0;
+}
+
+/** Herdr's reference kind for "this pane's session is this file". */
+const HERDR_SESSION_FILE_KIND = 'path';
+
+/**
+ * ONE `agent_session` value read into evidence. `null` = Herdr names no session
+ * for the pane; `undefined` = the value is NOT the object shape this chain
+ * consumes, so it is unreadable evidence and the caller fails open to a NEW
+ * segment (§3.5: 缺失 / 未知引用不得被当作已投递证明).
+ */
+function sessionReferenceFrom(value: unknown): WorkspaceIdleSessionRef | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) return undefined;
+  const source = value.source;
+  const agent = value.agent;
+  const kind = value.kind;
+  const target = value.value;
+  if (!isNonEmptyString(source) || !isNonEmptyString(agent) || !isNonEmptyString(kind) || !isNonEmptyString(target)) {
+    return undefined;
+  }
+  return { source, agent, kind, value: target };
+}
+
+/** Same session identity: a `null` side matches only a `null` side. */
+function sameSessionReference(
+  left: WorkspaceIdleSessionRef | null,
+  right: WorkspaceIdleSessionRef | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.source === right.source && left.agent === right.agent && left.kind === right.kind && left.value === right.value;
+}
+
+/**
+ * The session FILE a reference names, or `undefined` when it names none this Host
+ * may read: an unknown reference kind and a missing session are never delivered
+ * proof (§3.5「Herdr 会话引用」).
+ */
+function sessionFileOf(reference: WorkspaceIdleSessionRef | null): string | undefined {
+  return reference !== null && reference.kind === HERDR_SESSION_FILE_KIND ? reference.value : undefined;
 }
 
 /**
@@ -1675,11 +2232,15 @@ export function workspaceIdleSegmentFrom(
     const sequence = agent.state_change_seq;
     if (!isNonEmptyString(paneId)) return undefined;
     if (typeof sequence !== 'number' || !Number.isInteger(sequence)) return undefined;
-    const session = agent.agent_session;
+    const session = sessionReferenceFrom(agent.agent_session);
+    // A value that is not the OBJECT `agent_session` this chain consumes is
+    // unreadable evidence: no continuity proof, so the caller treats the current
+    // rest as a NEW idle segment (fail open to the reminder).
+    if (session === undefined) return undefined;
     panes.push({
       pane_id: paneId,
       state_change_seq: sequence,
-      agent_session: isNonEmptyString(session) ? session : null,
+      agent_session: session,
     });
   }
   return panes.sort(compareSegmentPanes);
@@ -1693,14 +2254,16 @@ function parseStoredSegment(value: unknown): readonly WorkspaceIdleSegmentPane[]
     if (!isRecord(item)) return undefined;
     const paneId = item.pane_id;
     const sequence = item.state_change_seq;
-    const session = item.agent_session;
     if (!isNonEmptyString(paneId)) return undefined;
     if (typeof sequence !== 'number' || !Number.isInteger(sequence)) return undefined;
-    if (session !== null && !isNonEmptyString(session)) return undefined;
+    const session = sessionReferenceFrom(item.agent_session);
+    // A legacy STRING reference (or any other non-object value) is NOT an entry
+    // this chain can read: it proves nothing and is never back-filled.
+    if (session === undefined) return undefined;
     panes.push({
       pane_id: paneId,
       state_change_seq: sequence,
-      agent_session: session === null ? null : (session as string),
+      agent_session: session,
     });
   }
   return panes.sort(compareSegmentPanes);
@@ -1728,7 +2291,7 @@ export function sameWorkspaceIdleSegment(
     (pane, index) =>
       pane.pane_id === right[index].pane_id &&
       pane.state_change_seq === right[index].state_change_seq &&
-      pane.agent_session === right[index].agent_session,
+      sameSessionReference(pane.agent_session, right[index].agent_session),
   );
 }
 
@@ -1815,6 +2378,7 @@ export interface HerdrChannel {
     subscriptions: readonly Record<string, unknown>[],
     onPush: (push: HerdrSubscriptionPush) => void,
     onClose: (reason: string) => void,
+    onRejected?: (reason: string) => void,
   ): Promise<boolean>;
   close(): void;
 }
@@ -1828,6 +2392,19 @@ function parseJsonObject(line: string): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The readable reason Herdr gave when `events.subscribe` was rejected. */
+function subscriptionRejectionReason(parsed: Record<string, unknown>): string {
+  const error = isRecord(parsed.error) ? parsed.error : undefined;
+  if (error !== undefined) {
+    const code = typeof error.code === 'string' && error.code !== '' ? error.code : 'unknown_error';
+    const message = typeof error.message === 'string' && error.message !== '' ? error.message : 'no error message';
+    return `${code}: ${message}`;
+  }
+  const result = isRecord(parsed.result) ? parsed.result : undefined;
+  const resultType = result !== undefined && typeof result.type === 'string' ? result.type : 'no result type';
+  return `unexpected subscription response (${resultType})`;
 }
 
 /** The REAL transport: one socket per request, one socket for the subscription. */
@@ -1896,6 +2473,7 @@ export function openHerdrSocketChannel(socketPath: string): HerdrChannel {
     subscriptions: readonly Record<string, unknown>[],
     onPush: (push: HerdrSubscriptionPush) => void,
     onClose: (reason: string) => void,
+    onRejected?: (reason: string) => void,
   ): Promise<boolean> => {
     // Herdr resets a connection that keeps asking after subscribing, so ONE
     // subscription connection stays live per client: replace it deliberately.
@@ -1910,11 +2488,19 @@ export function openHerdrSocketChannel(socketPath: string): HerdrChannel {
       let settled = false;
       let closed = false;
       let replaced = false;
+      const rejectOnce = (reason: string): void => {
+        try {
+          onRejected?.(reason);
+        } catch {
+          // A rejection log never blocks the background retry.
+        }
+      };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         sockets.delete(socket);
         socket.destroy();
+        rejectOnce(`no subscription_started response within ${HERDR_REQUEST_TIMEOUT_MS} ms`);
         resolve(false);
       }, HERDR_REQUEST_TIMEOUT_MS);
       (timer as { unref?: () => void }).unref?.();
@@ -1935,6 +2521,7 @@ export function openHerdrSocketChannel(socketPath: string): HerdrChannel {
             settled = true;
             clearTimeout(timer);
             if (!acked) {
+              rejectOnce(subscriptionRejectionReason(parsed));
               sockets.delete(socket);
               socket.destroy();
             }
@@ -1953,11 +2540,12 @@ export function openHerdrSocketChannel(socketPath: string): HerdrChannel {
           onPush({ event, data: parsed.data });
         }
       });
-      socket.on('error', () => {
+      socket.on('error', (error: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         sockets.delete(socket);
+        rejectOnce(`the Herdr subscription socket failed: ${error.message}`);
         resolve(false);
       });
       socket.on('close', () => {
@@ -1967,6 +2555,7 @@ export function openHerdrSocketChannel(socketPath: string): HerdrChannel {
         if (replaced) return;
         if (!settled) {
           settled = true;
+          rejectOnce('the Herdr subscription connection closed before subscription_started');
           resolve(false);
           return;
         }
@@ -2047,6 +2636,18 @@ const HERDR_RECONNECT_MAX_MS = 30_000;
 let workspaceIdleObservationSequence = 0;
 
 /**
+ * ONE in-flight reminder candidate. Host memory only: it binds the snapshot that
+ * produced it — the idle-segment evidence (`agents[]`) AND the workspace's pane
+ * set (`panes[]`, so a pane that never enters `agents[]` is still seen).
+ */
+export interface WorkspaceIdleCandidate {
+  readonly observation: number;
+  readonly status: HerdrAgentStatus;
+  readonly segment: readonly WorkspaceIdleSegmentPane[] | undefined;
+  readonly paneIds: readonly string[];
+}
+
+/**
  * The §3.5 observer: subscribe to the target workspace's pushes, read the
  * workspace's own status back on every relevant push, judge the episode and
  * deliver at most ONE reminder per idle episode.
@@ -2065,13 +2666,13 @@ export function createWorkspaceIdleObserver(
   const observation = (workspaceIdleObservationSequence += 1);
   // The ONE cancellable in-flight reminder of THIS observation. Host memory
   // only: no session entry, no file, no second controller.
-  let candidate:
-    | {
-        readonly observation: number;
-        readonly status: HerdrAgentStatus;
-        readonly segment: readonly WorkspaceIdleSegmentPane[] | undefined;
-      }
-    | undefined;
+  let candidate: WorkspaceIdleCandidate | undefined;
+  /**
+   * The ONE candidate currently released through the delivery-boundary re-read.
+   * A second concurrent release never starts a second read; an invalidation
+   * during the read clears it, so the read's result can never deliver.
+   */
+  let releasing: WorkspaceIdleCandidate | undefined;
   let attempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshing = false;
@@ -2079,8 +2680,9 @@ export function createWorkspaceIdleObserver(
 
   /**
    * Every PROVEN delivered idle segment visible in the current agents' session
-   * files. §3.5: the evidence source is `agents[].agent_session` pointing at a
-   * session FILE; only its `type:"custom"` `proofloop-workspace-idle-reminder`
+   * files. §3.5: the evidence source is `agents[].agent_session` — the OBJECT
+   * `{source, agent, kind, value}` the real chain reports — naming a session FILE
+   * (`kind:"path"`); only its `type:"custom"` `proofloop-workspace-idle-reminder`
    * entry's `data.segment` is read. Message content is never consumed, no other
    * session file is written, and every unreadable / non-file / non-absolute
    * source simply contributes nothing (fail open to a new segment).
@@ -2090,12 +2692,16 @@ export function createWorkspaceIdleObserver(
   ): readonly (readonly WorkspaceIdleSegmentPane[])[] => {
     const delivered: (readonly WorkspaceIdleSegmentPane[])[] = [];
     for (const pane of current) {
-      const session = pane.agent_session;
-      if (session === null || !path.isAbsolute(session)) continue;
+      // §3.5「Herdr 会话引用」: only a session FILE reference (`kind:"path"`) with a
+      // verifiable LOCAL path re-reads existing entries. An unknown reference kind,
+      // a missing session or a relative / non-file value contributes NO delivered
+      // proof (fail open to a new segment).
+      const sessionFile = sessionFileOf(pane.agent_session);
+      if (sessionFile === undefined || !path.isAbsolute(sessionFile)) continue;
       let text: string;
       try {
-        if (!fs.statSync(session).isFile()) continue;
-        text = fs.readFileSync(session, 'utf8');
+        if (!fs.statSync(sessionFile).isFile()) continue;
+        text = fs.readFileSync(sessionFile, 'utf8');
       } catch {
         continue;
       }
@@ -2124,6 +2730,28 @@ export function createWorkspaceIdleObserver(
       sameWorkspaceIdleSegment(stored, current, environment.paneId),
     );
 
+  /**
+   * §3.5「空闲段复核」: does ONE snapshot still show this candidate's own rest?
+   * Same `workspace_id` pane set (from `panes[]`) and, when the candidate itself
+   * carried evidence, the same `agents[]` idle segment (own pane exempt). Both
+   * sides missing the agents evidence is "no evidence change", not a new segment.
+   */
+  const sameCandidateSnapshot = (
+    pending: WorkspaceIdleCandidate,
+    live: WorkspaceLiveStatus,
+    segment: readonly WorkspaceIdleSegmentPane[] | undefined,
+  ): boolean => {
+    const segmentMatches =
+      pending.segment === undefined || segment === undefined
+        ? pending.segment === segment
+        : sameWorkspaceIdleSegment(pending.segment, segment, environment.paneId);
+    if (!segmentMatches) return false;
+    if (pending.paneIds.length !== live.paneIds.length) return false;
+    const left = [...pending.paneIds].sort();
+    const right = [...live.paneIds].sort();
+    return left.every((paneId, index) => paneId === right[index]);
+  };
+
   const log = (message: string): void => {
     try {
       seams.log(message);
@@ -2132,8 +2760,35 @@ export function createWorkspaceIdleObserver(
     }
   };
 
+  /** The FIRST rejected subscription leaves ONE re-readable reason; retries stay as before. */
+  let subscriptionRejectionLogged = false;
+  const onSubscriptionRejected = (reason: string): void => {
+    if (subscriptionRejectionLogged) return;
+    subscriptionRejectionLogged = true;
+    log(`proofloop workspace idle observer subscription rejected: ${reason}; retrying in the background.`);
+  };
+
+  /**
+   * §3.5「在途提醒作废」: a DELIVERED push (or the refresh it caused) proved the
+   * candidate's idle segment ended. Cancellation is immediate and leaves zero
+   * delivery / wake-up / entry behind — the later Pi idle boundary then performs
+   * NO extra Herdr read for this candidate.
+   */
+  const invalidateCandidate = (reason: string): void => {
+    const pending = candidate ?? releasing;
+    if (pending === undefined) return;
+    candidate = undefined;
+    // An in-flight delivery-boundary re-read sees its own candidate disappear.
+    releasing = undefined;
+    log(`proofloop workspace idle reminder candidate cancelled: ${reason}`);
+  };
+
   const subscriptionsFor = (panes: readonly string[]): readonly Record<string, unknown>[] => [
     ...panes.map((paneId) => ({ type: 'pane.agent_status_changed', pane_id: paneId })),
+    // Herdr accepts the DOTTED `pane.created` / `pane.closed` names as subscription
+    // REQUESTS; the lifecycle PUSH events it delivers keep the snake_case
+    // `pane_created` / `pane_closed` names (matched in `onPush` below). The status
+    // push keeps its dotted name.
     { type: 'pane.created' },
     { type: 'pane.closed' },
   ];
@@ -2181,24 +2836,68 @@ export function createWorkspaceIdleObserver(
    */
   const releaseCandidate = (): void => {
     const pending = candidate;
-    if (pending === undefined || stopped) return;
+    if (pending === undefined || stopped || releasing !== undefined) return;
     if (seams.piBusy?.() === true) {
       log('proofloop workspace idle reminder candidate retained: Pi is running; waiting for the final idle boundary.');
       return;
     }
-    // The candidate is consumed exactly once; a failed recheck is not recorded
-    // as delivered.
+    // The candidate is consumed exactly once BEFORE the read: a concurrent release
+    // never issues a second read, and a failed recheck is never recorded as
+    // delivered.
     candidate = undefined;
-    if (!seams.allowed()) {
-      log('proofloop workspace idle reminder candidate cancelled: this pane no longer reads back Brain mode.');
-      return;
-    }
-    if (pending.segment !== undefined && segmentAlreadyDelivered(pending.segment)) {
-      log('proofloop workspace idle reminder candidate cancelled: this idle segment was already delivered (Herdr continuity evidence).');
-      return;
-    }
-    log(`proofloop workspace idle reminder candidate released at the final idle boundary (observation ${pending.observation}).`);
-    deliver(pending);
+    releasing = pending;
+    void (async () => {
+      try {
+        const read = await readLive();
+        // §3.5「投递前重读」: the return of the re-read is followed by the closed set
+        // of rechecks — original session / observation, candidate validity, Brain
+        // mode, the Herdr trigger condition, the candidate's OWN idle segment, Pi
+        // idle and the already-delivered marker. Every rejection is silence.
+        if (stopped) {
+          log('proofloop workspace idle reminder candidate cancelled: this observation stopped during the delivery-boundary re-read.');
+          return;
+        }
+        if (releasing !== pending) {
+          log('proofloop workspace idle reminder candidate cancelled: the candidate was invalidated during the delivery-boundary re-read.');
+          return;
+        }
+        if (!seams.allowed()) {
+          log('proofloop workspace idle reminder candidate cancelled: this pane no longer reads back Brain mode.');
+          return;
+        }
+        if (read === undefined) {
+          log('proofloop workspace idle reminder candidate cancelled: the delivery-boundary re-read could not read the workspace (Herdr snapshot failed or the workspace disappeared).');
+          return;
+        }
+        if (read.segment === undefined || pending.segment === undefined) {
+          log('proofloop workspace idle reminder candidate cancelled: the delivery-boundary re-read found no idle-segment evidence.');
+          return;
+        }
+        if (workspaceIdleOutcome(INITIAL_WORKSPACE_IDLE_EPISODE, read.live, environment.paneId).kind !== 'remind') {
+          log('proofloop workspace idle reminder candidate cancelled: the delivery-boundary re-read no longer satisfies the reminder condition (workspace not idle / another pane working).');
+          return;
+        }
+        if (!sameCandidateSnapshot(pending, read.live, read.segment)) {
+          log('proofloop workspace idle reminder candidate cancelled: the delivery-boundary re-read shows a DIFFERENT idle segment (member pane, session identity or pane topology changed).');
+          return;
+        }
+        if (seams.piBusy?.() === true) {
+          // The reminder never enters an unrecoverable Pi queue: a run that started
+          // during the read keeps the candidate in Host memory for the next boundary.
+          if (candidate === undefined && releasing === pending) candidate = pending;
+          log('proofloop workspace idle reminder candidate retained: Pi started again during the delivery-boundary re-read; waiting for the next final idle boundary.');
+          return;
+        }
+        if (segmentAlreadyDelivered(pending.segment)) {
+          log('proofloop workspace idle reminder candidate cancelled: this idle segment was already delivered (Herdr continuity evidence).');
+          return;
+        }
+        log(`proofloop workspace idle reminder candidate released at the final idle boundary after the delivery-boundary re-read (observation ${pending.observation}).`);
+        deliver(pending);
+      } finally {
+        if (releasing === pending) releasing = undefined;
+      }
+    })();
   };
 
   /**
@@ -2250,7 +2949,7 @@ export function createWorkspaceIdleObserver(
         log('proofloop workspace idle reminder candidate already pending: waiting for the final idle boundary.');
         return;
       }
-      candidate = { observation, status: live.status, segment };
+      candidate = { observation, status: live.status, segment, paneIds: [...live.paneIds] };
       // Pi running ⇒ the candidate stays here until the final idle boundary;
       // idle ⇒ this first release is the actual delivery.
       releaseCandidate();
@@ -2260,7 +2959,7 @@ export function createWorkspaceIdleObserver(
   const subscribeAgain = async (): Promise<boolean> => {
     const active = channel;
     if (active === undefined) return false;
-    return active.subscribe(subscriptionsFor(paneIds), onPush, onClose);
+    return active.subscribe(subscriptionsFor(paneIds), onPush, onClose, onSubscriptionRejected);
   };
 
   const refresh = async (): Promise<void> => {
@@ -2274,6 +2973,14 @@ export function createWorkspaceIdleObserver(
       const read = await readLive();
       if (read === undefined || stopped) return;
       const live = read.live;
+      // §3.5「在途提醒作废」: a refreshed snapshot that no longer shows the
+      // candidate's own rest cancels it at once (a member pane moved or changed
+      // its sequence / session identity, or the pane topology changed). This is
+      // the "known at once" half; the delivery-boundary re-read is the other.
+      const bound = candidate ?? releasing;
+      if (bound !== undefined && !sameCandidateSnapshot(bound, live, read.segment)) {
+        invalidateCandidate('the refreshed workspace snapshot no longer matches this candidate\'s idle segment.');
+      }
       const changed = live.paneIds.length !== paneIds.length || live.paneIds.some((paneId, index) => paneId !== paneIds[index]);
       if (changed) {
         paneIds = live.paneIds;
@@ -2298,13 +3005,41 @@ export function createWorkspaceIdleObserver(
     if (push.event === 'pane.agent_status_changed') {
       // Ownership isolation: another workspace's push never reaches this pane.
       if (push.data.workspace_id !== environment.workspaceId) return;
+      // §3.5「在途提醒作废」: a member pane reporting work in progress ends this
+      // idle segment — known at once, before Pi reaches its idle boundary.
+      const paneId = push.data.pane_id;
+      const status = push.data.agent_status;
+      if (
+        (candidate !== undefined || releasing !== undefined) &&
+        paneId !== environment.paneId &&
+        (status === 'working' || status === 'blocked')
+      ) {
+        invalidateCandidate(`another pane reported ${String(status)} in the same workspace — this idle segment ended.`);
+      }
       void refresh();
       return;
     }
-    if (push.event === 'pane.created' || push.event === 'pane.closed') {
-      const pane = isRecord(push.data.pane) ? push.data.pane : undefined;
-      const workspaceId = pane?.workspace_id ?? push.data.workspace_id;
+    if (push.event === 'pane_created' || push.event === 'pane_closed') {
+      // (HP-022 assertions 2/3) the REAL lifecycle names are the snake_case ones;
+      // this branch is what makes a pane that never entered `agents[]` visible.
+      const pane = isRecord(push.data.pane) ? push.data.pane : push.data;
+      const workspaceId = pane.workspace_id ?? push.data.workspace_id;
       if (workspaceId !== environment.workspaceId) return;
+      const paneId = isNonEmptyString(pane.pane_id) ? pane.pane_id : undefined;
+      const bound = candidate ?? releasing;
+      if (bound !== undefined && paneId !== environment.paneId) {
+        const known = paneId !== undefined && bound.paneIds.includes(paneId);
+        if (push.event === 'pane_created' && !known) {
+          invalidateCandidate(
+            `a new pane appeared in the same workspace${paneId === undefined ? '' : ` (${paneId})`} — this idle segment ended.`,
+          );
+        }
+        if (push.event === 'pane_closed' && known) {
+          invalidateCandidate(
+            `a member pane closed in the same workspace${paneId === undefined ? '' : ` (${paneId})`} — this idle segment ended.`,
+          );
+        }
+      }
       void refresh();
     }
   };
@@ -2332,7 +3067,7 @@ export function createWorkspaceIdleObserver(
   const connect = async (): Promise<void> => {
     const active = channel;
     if (active === undefined || stopped) return;
-    const subscribed = await active.subscribe(subscriptionsFor(paneIds), onPush, onClose);
+    const subscribed = await active.subscribe(subscriptionsFor(paneIds), onPush, onClose, onSubscriptionRejected);
     if (!subscribed) {
       scheduleReconnect();
       return;
@@ -2349,9 +3084,10 @@ export function createWorkspaceIdleObserver(
 
   const stop = (): void => {
     stopped = true;
-    if (candidate !== undefined) {
-      const pending = candidate;
+    if (candidate !== undefined || releasing !== undefined) {
+      const pending = (candidate ?? releasing) as WorkspaceIdleCandidate;
       candidate = undefined;
+      releasing = undefined;
       log(`proofloop workspace idle reminder candidate cancelled: the observation ${pending.observation} stopped before the final Pi idle boundary.`);
     }
     if (reconnectTimer !== undefined) {
@@ -2375,6 +3111,240 @@ export function createWorkspaceIdleObserver(
   return { start, stop, onIdle };
 }
 
+/**
+ * S125-A-T01 — the ONE Host entry for the frontend handoff.
+ *
+ * `record` freezes the accepted handoff binding into the SAME existing
+ * `proofloop:source_intake_event` custom entry; `read` re-reads it after a
+ * process restart. Both delegate every Git fact to the Runtime owner. The tool
+ * never starts an agent, sends a message, reminds, reviews or writes MES: the
+ * frontend track stays user-controlled.
+ */
+function registerFrontendHandoffTool(
+  pi: ExtensionAPI,
+  captureSeams: () => Promise<CaptureSeams | undefined>,
+): void {
+  const register = (pi as unknown as { registerTool?: (tool: unknown) => void }).registerTool;
+  if (typeof register !== 'function') return;
+
+  const execute = async (
+    params: Record<string, unknown>,
+    ctx: ExtensionContext,
+  ): Promise<{ status: string; [key: string]: unknown }> => {
+    const module = await importRuntimeModule(FRONTEND_HANDOFF_MODULE);
+    if (module === undefined) {
+      return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime frontend-handoff build is unavailable' };
+    }
+    const action = params.action;
+    const deliveryCycleId = params.delivery_cycle_id;
+    if (typeof deliveryCycleId !== 'string' || deliveryCycleId.length === 0) {
+      return { status: 'refused', code: 'FRONTEND_HANDOFF.INVALID_INPUT', reason: 'delivery_cycle_id must be a non-empty string' };
+    }
+    if (action === 'record') {
+      const record = module.recordFrontendHandoff as
+        | ((input: { projectRoot: string; deliveryCycleId: string; acceptanceCommit?: string }) => Record<string, unknown>)
+        | undefined;
+      if (typeof record !== 'function') {
+        return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime frontend-handoff record entry is unavailable' };
+      }
+      const result = record({
+        projectRoot: ctx.cwd,
+        deliveryCycleId,
+        ...(typeof params.acceptance_commit === 'string' ? { acceptanceCommit: params.acceptance_commit } : {}),
+      });
+      if (result.status === 'accepted' && isRecord(result.record)) {
+        const seams = await captureSeams();
+        if (seams !== undefined) {
+          const nativeKey = result.record.native_key;
+          if (typeof nativeKey === 'string' && !recordedNativeKeys(ctx, seams.entryType).has(nativeKey)) {
+            pi.appendEntry(seams.entryType, result.record);
+          }
+        }
+      }
+      return result;
+    }
+    if (action === 'read') {
+      const fromBranch = module.frontendHandoffRecordsFromBranch as
+        | ((entries: readonly unknown[]) => readonly unknown[])
+        | undefined;
+      const resolve = module.resolveFrontendHandoff as
+        | ((input: { projectRoot: string; deliveryCycleId: string; records: readonly unknown[] }) => Record<string, unknown>)
+        | undefined;
+      if (typeof fromBranch !== 'function' || typeof resolve !== 'function') {
+        return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime frontend-handoff read entry is unavailable' };
+      }
+      let branch: readonly unknown[] = [];
+      try {
+        branch = ctx.sessionManager.getBranch();
+      } catch {
+        branch = [];
+      }
+      return resolve({
+        projectRoot: ctx.cwd,
+        deliveryCycleId,
+        records: fromBranch(branch),
+      });
+    }
+    return {
+      status: 'refused',
+      code: 'FRONTEND_HANDOFF.INVALID_INPUT',
+      reason: 'action must be one of "record" | "read"',
+    };
+  };
+
+  register.call(pi, {
+    name: 'proofloop_frontend_handoff',
+    label: 'ProofLoop Frontend Handoff',
+    description:
+      'Record or read the accepted frontend handoff for the current delivery cycle. Read-only Git facts; the frontend track is never dispatched, reminded or reviewed automatically.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['record', 'read'] },
+        delivery_cycle_id: { type: 'string' },
+        acceptance_commit: { type: 'string' },
+      },
+      required: ['action', 'delivery_cycle_id'],
+      additionalProperties: false,
+    },
+    async execute(
+      _toolCallId: string,
+      params: Record<string, unknown>,
+      _signal: unknown,
+      _onUpdate: unknown,
+      ctx: ExtensionContext,
+    ) {
+      const result = await execute(params, ctx);
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], details: result };
+    },
+  });
+}
+
+/**
+ * S125-C — the ONE Host entry for the close-out frontend dialog.
+ *
+ * `status` re-reads the accepted handoff scope, the existing adoption records
+ * and this session's own question records; `prepare_question` freezes the ONE
+ * question for that exact scope into the SAME `proofloop:source_intake_event`
+ * entry BEFORE the Brain sends it. Recovery therefore never re-asks a question
+ * whose send is unknown, and only an exact `frontend finish` user reply yields
+ * the adoption request of the EXISTING `frontend-merge` boundary. This tool
+ * writes no MES / Evidence / Git record and never dispatches, reminds or
+ * reviews.
+ */
+function registerFrontendDialogTool(
+  pi: ExtensionAPI,
+  captureSeams: () => Promise<CaptureSeams | undefined>,
+): void {
+  const register = (pi as unknown as { registerTool?: (tool: unknown) => void }).registerTool;
+  if (typeof register !== 'function') return;
+
+  const execute = async (
+    params: Record<string, unknown>,
+    ctx: ExtensionContext,
+  ): Promise<{ status: string; [key: string]: unknown }> => {
+    const module = await importRuntimeModule(FRONTEND_HANDOFF_MODULE, ['readFrontendDialogHead', 'resolveFrontendDialog']);
+    if (module === undefined) {
+      return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime frontend-handoff build is unavailable' };
+    }
+    const action = params.action;
+    const deliveryCycleId = params.delivery_cycle_id;
+    if (typeof deliveryCycleId !== 'string' || deliveryCycleId.length === 0) {
+      return { status: 'refused', code: 'FRONTEND_HANDOFF.INVALID_INPUT', reason: 'delivery_cycle_id must be a non-empty string' };
+    }
+    const readHead = module.readFrontendDialogHead as ((root: string) => string) | undefined;
+    const resolve = module.resolveFrontendDialog as
+      | ((input: {
+          projectRoot: string;
+          head: string;
+          deliveryCycleId: string;
+          entries: readonly unknown[];
+        }) => Record<string, unknown>)
+      | undefined;
+    if (typeof readHead !== 'function' || typeof resolve !== 'function') {
+      return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime frontend-dialog build is unavailable' };
+    }
+    let head: string;
+    try {
+      head = readHead(ctx.cwd);
+    } catch (error) {
+      return {
+        status: 'refused',
+        code: 'FRONTEND_HANDOFF.UNREADABLE',
+        reason: `cannot read the current Git head: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    let branch: readonly unknown[] = [];
+    try {
+      branch = ctx.sessionManager.getBranch();
+    } catch {
+      branch = [];
+    }
+    let result: Record<string, unknown>;
+    try {
+      result = resolve({ projectRoot: ctx.cwd, head, deliveryCycleId, entries: branch });
+    } catch (error) {
+      return {
+        status: 'refused',
+        code: 'FRONTEND_HANDOFF.UNREADABLE',
+        reason: `cannot resolve the frontend dialog: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (action === 'status') return result;
+    if (action === 'prepare_question') {
+      if (result.status !== 'ask') return result;
+      const seams = await captureSeams();
+      if (seams === undefined) {
+        return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime capture entry is unavailable' };
+      }
+      const record = result.record;
+      if (!isRecord(record) || typeof record.native_key !== 'string') {
+        return { status: 'refused', code: 'RUNTIME.STALE_DIST', reason: 'the Runtime dialog record is unavailable' };
+      }
+      if (!recordedNativeKeys(ctx, seams.entryType).has(record.native_key)) {
+        pi.appendEntry(seams.entryType, record);
+      }
+      return {
+        status: 'asked',
+        question: result.question,
+        record,
+        observation: result.observation,
+      };
+    }
+    return {
+      status: 'refused',
+      code: 'FRONTEND_HANDOFF.INVALID_INPUT',
+      reason: 'action must be one of "status" | "prepare_question"',
+    };
+  };
+
+  register.call(pi, {
+    name: 'proofloop_frontend_dialog',
+    label: 'ProofLoop Frontend Dialog',
+    description:
+      'Resolve the one-time frontend finish question for the current delivery cycle: ask once, recover the recorded question after restart, and return the existing frontend-merge adoption request only for an exact user confirmation. Read-only Git facts; no automatic dispatch, reminder or review.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'prepare_question'] },
+        delivery_cycle_id: { type: 'string' },
+      },
+      required: ['action', 'delivery_cycle_id'],
+      additionalProperties: false,
+    },
+    async execute(
+      _toolCallId: string,
+      params: Record<string, unknown>,
+      _signal: unknown,
+      _onUpdate: unknown,
+      ctx: ExtensionContext,
+    ) {
+      const result = await execute(params, ctx);
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], details: result };
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------
 // §5 The ONE Host registration.
 // ---------------------------------------------------------------------------
@@ -2391,6 +3361,12 @@ export default function registerFlowControl(pi: ExtensionAPI, flowIdleSeams?: Fl
     captureSeamsPromise ??= resolveCaptureSeams();
     return captureSeamsPromise;
   };
+  // Per-registration ephemeral receive observations (no write anywhere); see
+  // the helpers above. A fresh Host registration starts with fresh maps.
+  const nativeReceivePriorMessages = new Map<string, unknown[]>();
+  const nativeEphemeralSends = new Map<string, EphemeralNativeSend[]>();
+  registerFrontendHandoffTool(pi, captureSeams);
+  registerFrontendDialogTool(pi, captureSeams);
 
   // ONE branch scan per branch identity: a session whose entries did not change
   // answers identically, so a send never re-walks the whole transcript. The key is
@@ -2494,7 +3470,15 @@ export default function registerFlowControl(pi: ExtensionAPI, flowIdleSeams?: Fl
     if (sentTo === undefined || sentTo !== recipient) return;
 
     const facts = seams.dispatchFactsFrom(carried, toolCallId, recipient, ctx.cwd);
-    if (facts === undefined) return;
+    if (facts === undefined) {
+      const key = nativeReceiveHistoryKey(ctx);
+      const sendList = nativeEphemeralSends.get(key) ?? [];
+      if (!sendList.some((send) => send.toolCallId === toolCallId)) {
+        sendList.push({ toolCallId, recipient, carried });
+      }
+      nativeEphemeralSends.set(key, sendList.slice(-NATIVE_RECEIVE_HISTORY_LIMIT));
+      return;
+    }
     if (recordedNativeKeys(ctx, seams.entryType).has(facts.native_key)) return;
 
     pi.appendEntry(seams.entryType, facts);
@@ -2527,9 +3511,35 @@ export default function registerFlowControl(pi: ExtensionAPI, flowIdleSeams?: Fl
     const seams = await captureSeams();
     if (seams === undefined) return;
     const facts = seams.workerResultOriginalFrom(text);
-    if (facts === undefined) return;
-    if (recordedNativeKeys(ctx, seams.entryType).has(facts.native_key)) return;
-    pi.appendEntry(seams.entryType, facts);
+    if (facts !== undefined) {
+      if (recordedNativeKeys(ctx, seams.entryType).has(facts.native_key)) return;
+      pi.appendEntry(seams.entryType, facts);
+      return;
+    }
+    // S131-A-T01: native SPV / Stage Reviewer receipts are projected onto the
+    // ONE result-time guidance contract at the receive exit. The attachment is
+    // non-durable receive output appended to the message itself (no custom entry
+    // / no MES / no Git / no dispatch); replay or a non-result yields no block.
+    if (seams.nativeResultReceiveForMessage === undefined || seams.nativeResultReceivePayload === undefined) return;
+    const historyKey = nativeReceiveHistoryKey(ctx);
+    const prior = nativeReceivePriorMessages.get(historyKey) ?? [];
+    const sends = nativeEphemeralSends.get(historyKey) ?? [];
+    const branch = branchWithNativeObservations(ctx, prior, sends);
+    const outcome = seams.nativeResultReceiveForMessage(branch, message, ctx.cwd);
+    if (outcome.status === 'not_a_result' || outcome.status === 'replay') return;
+    const payload = seams.nativeResultReceivePayload(outcome);
+    if (payload === undefined) return;
+    const recorded = [...prior, message].slice(-NATIVE_RECEIVE_HISTORY_LIMIT);
+    nativeReceivePriorMessages.set(historyKey, recorded);
+    const receiveLine = `[proofloop receive] ${JSON.stringify(payload)}`;
+    const nextContent =
+      typeof content === 'string'
+        ? `${content}\n\n${receiveLine}`
+        : Array.isArray(content)
+          ? [...content, { type: 'text', text: receiveLine }]
+          : undefined;
+    if (nextContent === undefined) return;
+    return { message: { ...message, content: nextContent } };
   });
 
   // §4 — the §3.5 workspace-idle observer. Its trigger is Herdr's OWN report of

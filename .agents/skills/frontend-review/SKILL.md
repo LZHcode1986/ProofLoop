@@ -14,6 +14,18 @@ Produce evidence-backed findings or a supported pass condition without modifying
 
 For ProofLoop frontend review, treat `tech-spec/frontend.md` as the frontend review basis. Follow its canonical refs when exact contract, architecture, acceptance, or cross-boundary semantics matter.
 
+## Independent user entry (ProofLoop frontend review)
+
+This review is started by the USER as an independent read-only track. Brain never dispatches, reminds, or performs the review, and the review creates no Plan / JIT / Work Packet / lane / CV / Stage Review / MES fact.
+
+Bind the exact review basis from the Brain's presented handoff:
+
+- `delivery_cycle_id` and `tech-spec/frontend.md` at its exact acceptance commit with its blob sha256.
+- The review baseline (the configured main branch commit) and the batch HEAD.
+- The actual file set recomputed from `git diff <main>...fe/<batch-id>`, not from a hand-written list.
+
+If the handoff binding is absent, stale for another cycle, or its commit / digest cannot be verified, report the review as blocked rather than reviewing unaccepted work. Keep the entire review read-only and return the host's existing verdict form; do not modify code, tests, Authority, plans, or review artifacts.
+
 ## Review independence
 
 Build the review lens from Authority and the review snapshot before reading executor conclusions.

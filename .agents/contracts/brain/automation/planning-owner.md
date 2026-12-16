@@ -75,7 +75,7 @@ slices:
 - **执行期证据义务**：逐项关联执行动作与待证明的义务，声明必须在动作发生时生成并留存的证据（形态、位置、责任人）；事后无法等价重建的证据须在执行前声明。证据的三态区分（留存/可重建/unavailable）、provenance 与重建锚定判据唯一属于 `tech-spec/acceptance.md#/entities/E2E-95`「≤300 硬上限」条与 `tech-spec/contracts.md` §6.2「执行时计数证据与超限偏差处置」条，Plan 引用并说明如何满足，不复制判据。
 - **允许的机械腿变更闭集**：适用条件、授权边界和退役判据以 `tech-spec/contracts.md` §4.1「提交清单 = 实际改动」中的窄例外为准；该处只登记产品义务，本节定义清单形态和审查规则。逐文件登记仓库相对路径、`新增` / `修改` / `退役` 及可重读依据；Planner 与 SPV 据此核对每项计划内机械腿变更都有对应条目，且条目未超出该窄例外。此清单每条必须落在本 Stage 某个 Task 的模块 scope 内，或显式登记为缺口并写明去向；越界条目由 SPV 按 `PLAN_GAP` 判红。此清单不替代模块级范围或由实际 diff 派生的提交清单。
 - **范围外既存缺陷**：逐项列明已知的范围外既存缺陷（问题、既存基线、范围依据），注明「登记不修」或「授权一并修」（后者引用有效授权）。承重性判定、举证责任与登记形态唯一属于 `tech-spec/contracts.md` §6.2「承重 / 非承重引用判据与既存问题范围」条，Plan 引用并说明如何满足；未登记的缺陷默认按本次义务处理，不取得越界写权限。
-- **Authority 依赖清单与同步前置**：在既有 `authority_refs` 列出本 Plan 所依赖的已落盘 Technical Authority ref；另列所依赖的 `.agents/**` 规范 ref，不扩展 `authority_refs` 值域。Brain 在任何验证或执行角色派发前，按绑定的基线核对主仓与目标 candidate 的 `tech-spec/**`、`.agents/**` 对应依赖文件是否一致，不一致先经既有授权边界同步再派发。若 Slice 本身获准迁移或修改依赖文件，按阶段绑定已获批准且适用的 Authority 基线并核对对应版本，不把获准产物差异错认成过期副本。此处核对同一规范来源的版本，不比较不同文档的措辞。SPV 的 exact tuple 变更后，按既有 Planning 流程重新派发 fresh full SPV；不得复用旧 SPV 结果或任何绑定旧 tuple 的信封。
+- **Authority 依赖清单与同步前置**：在既有 `authority_refs` 列出本 Plan 所依赖的已落盘 Technical Authority ref；另列所依赖的 `.agents/**` 规范 ref，不扩展 `authority_refs` 值域。Brain 在任何验证或执行角色派发前，按绑定的基线核对主仓与目标 candidate 的 `tech-spec/**`、`.agents/**` 对应依赖文件是否一致，不一致先经既有授权边界同步再派发。若 Slice 本身获准迁移或修改依赖文件，按阶段绑定已获批准且适用的 Authority 基线并核对对应版本，不把获准产物差异错认成过期副本。此处核对同一规范来源的版本，不比较不同文档的措辞。SPV 的 exact tuple 变更后，按既有 Planning 流程在**新 tuple** 上重新验证：默认由**同一 SPV** 做 bounded recheck 并**新出具结论**（不复用旧 verdict），仅 reset 三条（`.agents/contracts/brain/automation/planning.md` §2.3）才重新派发 fresh full SPV；不得复用旧结果或任何绑定旧 tuple 的信封。
 - **Slice 类型与验证配比**：逐 Slice 声明迁移类或实现类，并按 PO 声明验证覆盖方式。适用条件、三层证据结构与全量边界唯一属于 `tech-spec/acceptance.md#/entities/E2E-95`「CV 覆盖门槛」条，Plan 引用并说明各 PO 落在哪一侧，不另设阈值、不复制判据。
 
 <!-- proofloop:entity id="project-stage-map-contract" kind="seam" -->
@@ -219,7 +219,7 @@ git_basis:   # present iff the sanctioned event binding carries a Git basis; dur
 # rebuild(unit) 也拿不到——不得在重建时注入占位值充数。规划验证的依据是 commit head。
 ```
 
-约束：durable PVR 的 `candidate_plan_ref` 必填；`accepted_plan_ref` 必须存在且为 `null`，不得省略或提前填入 accepted ref；`result_ref` 由 Runtime 经受控发布及重建生成，首次 SPV reply 无需提供该持久引用。候选 Plan 的 `project_stage_map_ref` 与同一 candidate `git_basis.head` 构成被验证 current Stage Map entry 的重建 basis（重建失败 → typed blocker / `PLAN_GAP`，不得以 MES status 补全 Map basis）；Plan 或 Map material revision 都要求新 tuple 上 fresh full initial SPV。
+约束：durable PVR 的 `candidate_plan_ref` 必填；`accepted_plan_ref` 必须存在且为 `null`，不得省略或提前填入 accepted ref；`result_ref` 由 Runtime 经受控发布及重建生成，首次 SPV reply 无需提供该持久引用。候选 Plan 的 `project_stage_map_ref` 与同一 candidate `git_basis.head` 构成被验证 current Stage Map entry 的重建 basis（重建失败 → typed blocker / `PLAN_GAP`，不得以 MES status 补全 Map basis）；Plan 或 Map 修订后默认由同一 SPV 在新 tuple 上做 bounded recheck，仅 reset 三条（`.agents/contracts/brain/automation/planning.md` §2.3）才要求 fresh full initial SPV。
 
 ```yaml
 fact_kind: plan_acceptance

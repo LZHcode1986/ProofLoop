@@ -44,7 +44,7 @@ export const REVIEW_REPORT_FILE_NAME = 'review-report.json' as const;
  * (`REVIEW_SCHEMA.declaration`), so the artifact can never carry a shape the
  * envelope does not own.
  */
-export const REVIEW_REPORT_FIELDS = ['enforcement_points', 'non_blocking_observations'] as const;
+export const REVIEW_REPORT_FIELDS = ['obligation_evidence', 'enforcement_points', 'non_blocking_observations'] as const;
 
 /** One carrier array name of the artifact. */
 export type ReviewReportField = (typeof REVIEW_REPORT_FIELDS)[number];
@@ -142,12 +142,40 @@ export function validateReviewReport(value: unknown): ReviewReport {
   const report = value as unknown as ReviewReport;
   // Duplicate obligations are the same defect on the artifact as in the
   // envelope (one obligation = one enforcement point).
-  const points = report.enforcement_points;
-  const seen = new Set<string>();
-  for (const [index, entry] of points.entries()) {
+  const seenObligationEvidence = new Set<string>();
+  for (const [index, entry] of report.obligation_evidence.entries()) {
     const obligationRef = entry.obligation_ref;
     if (typeof obligationRef !== 'string') continue;
-    if (seen.has(obligationRef)) {
+    if (seenObligationEvidence.has(obligationRef)) {
+      throw new ReviewReportError(
+        `review report repeats obligation_ref ${JSON.stringify(obligationRef)} — each Plan PO / Seam obligation is reported exactly once`,
+        [
+          {
+            path: `review_report.obligation_evidence[${index}].obligation_ref`,
+            message: 'Duplicate obligation_ref in the same PASS report',
+          },
+        ],
+      );
+    }
+    seenObligationEvidence.add(obligationRef);
+    const evidenceRefs = entry.evidence_refs;
+    if (!Array.isArray(evidenceRefs) || evidenceRefs.length === 0 || entry.gap !== undefined) {
+      throw new ReviewReportError(
+        `review report obligation_evidence[${index}] ${JSON.stringify(obligationRef)} carries no accepted evidence${entry.gap === undefined ? '' : ` (gap ${JSON.stringify(entry.gap)})`} — 缺证不能 PASS`,
+        [
+          {
+            path: `review_report.obligation_evidence[${index}].evidence_refs`,
+            message: 'A Review PASS report requires non-empty accepted evidence_refs for every obligation (no gap)',
+          },
+        ],
+      );
+    }
+  }
+  const seenEnforcementPoints = new Set<string>();
+  for (const [index, entry] of report.enforcement_points.entries()) {
+    const obligationRef = entry.obligation_ref;
+    if (typeof obligationRef !== 'string') continue;
+    if (seenEnforcementPoints.has(obligationRef)) {
       throw new ReviewReportError(
         `review report repeats obligation_ref ${JSON.stringify(obligationRef)} — each newly added / changed acceptance obligation is reported exactly once`,
         [
@@ -158,7 +186,7 @@ export function validateReviewReport(value: unknown): ReviewReport {
         ],
       );
     }
-    seen.add(obligationRef);
+    seenEnforcementPoints.add(obligationRef);
   }
   return report;
 }
@@ -172,11 +200,12 @@ export function constructReviewReport(value: unknown): ReviewReport {
   return validateReviewReport(value);
 }
 
-/** Canonical artifact bytes: the two arrays in declaration order, 2-space JSON, one trailing newline. */
+/** Canonical artifact bytes: the three carrier arrays in declaration order, 2-space JSON, one trailing newline. */
 export function serializeReviewReport(report: ReviewReport): string {
   const validated = validateReviewReport(report);
   return `${JSON.stringify(
     {
+      obligation_evidence: validated.obligation_evidence,
       enforcement_points: validated.enforcement_points,
       non_blocking_observations: validated.non_blocking_observations,
     },
@@ -184,7 +213,6 @@ export function serializeReviewReport(report: ReviewReport): string {
     2,
   )}\n`;
 }
-
 /**
  * VERBATIM transcription of a validated Review envelope into the artifact
  * payload (runtime.md: "Brain 只做原样转写"). No field is derived, reordered,
@@ -441,6 +469,13 @@ export function reviewReportReferenceErrors(
       errors.push(`${label} ${JSON.stringify(ref)} names the anchor ${JSON.stringify(id)}, which ${JSON.stringify(split.path)} does not carry`);
     }
   };
+
+  for (const [index, entry] of validated.obligation_evidence.entries()) {
+    const obligationRef = entry.obligation_ref;
+    if (typeof obligationRef === 'string') {
+      resolveAnchor(obligationRef, `obligation_evidence[${index}].obligation_ref`);
+    }
+  }
 
   for (const [index, entry] of validated.enforcement_points.entries()) {
     const obligationRef = entry.obligation_ref;

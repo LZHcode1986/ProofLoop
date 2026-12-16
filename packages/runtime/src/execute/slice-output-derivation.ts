@@ -34,8 +34,9 @@
  *    so the previous generation's attempt keeps its own lineage and remains its
  *    tip. The current attempt is the ONE candidate whose durable
  *    `plan_binding.plan_digest` IS the digest of the accepted Plan blob in force
- *    at the canonical Project Root — a content identity, never commit recency,
- *    fact order or a caller hint. Zero / several matches stay typed
+ *    at the current accepted generation's OWN Git basis — a content identity,
+ *    never the project HEAD (which may carry an unaccepted Plan draft), commit
+ *    recency, fact order or a caller hint. Zero / several matches stay typed
  *    no-writes.
  *
  * This module writes nothing and owns no second identity rule: the candidate
@@ -48,9 +49,13 @@ import {
   GitBoundaryError,
   pathWithin,
 } from '../git-boundary';
-import { observeGitWorktreeIdentity, readGitHead, resolveExactGitToplevel } from '../git-source';
-import { isCanonicalRootRelativeRef } from '../mes/binding';
-import { resolvePlanAcceptanceGenerationTips, resolveWorkLineageTips } from '../mes/binding';
+import { observeGitWorktreeIdentity, resolveExactGitToplevel } from '../git-source';
+import {
+  isCanonicalRootRelativeRef,
+  resolveCurrentAcceptedGeneration,
+  resolvePlanAcceptanceGenerationTips,
+  resolveWorkLineageTips,
+} from '../mes/binding';
 import { readAcceptedPlanExecutionScopes } from '../mes/accepted-plan-reader';
 import { MesMaterializationError } from '../mes/materialization-error';
 import { createMesSnapshotStore } from '../mes/store';
@@ -60,7 +65,18 @@ import { attemptScopeOfWorkId } from './integration-state';
 // the SAME owners `execute.git_candidate` already consumes: the shared Current
 // Operational Basis selection, the ONE CV basis reader and the ONE controlled
 // basis derivation (the CV write side). No second resolver is introduced.
-import { readCvBasis } from './cv-result';
+import { cvRoundIsDurablyAdjudicated, readCvBasis } from './cv-result';
+// (保留义务 / retention precheck) The pre-freeze retention check consumes the ONE
+// effective-outcome owner, the ONE Git exact-blob reader, the ONE accepted-Plan
+// generation relation and the ONE produced-path worktree observation. It adds no
+// resolver, no second currentness and no second path state machine.
+import {
+  resolveEffectiveOutcomes,
+  resolvePlanSuccession,
+  type TaskEffectiveStatus,
+} from './effective-outcome';
+import { observeProducedPathInWorktree, resolveActualWorktreeRoot } from './successor-barrier';
+import { readGitBlobAtCommit } from '../git-source';
 import { deriveControlledBasisVersion } from '../mes/semantic-event-cv';
 import { selectCurrentOperationalFacts } from '../mes/status';
 
@@ -224,13 +240,18 @@ function acceptedPlanTextIsCurrent(
  * an old Work attempt is real and readable but is never "the identity of a
  * current new commit"), never an ambiguity the caller resolves.
  *
- * Currentness is decided by the accepted Plan TEXT IDENTITY and nothing else:
- * every candidate names the same `accepted_plan_ref`, and the ONE candidate
- * whose durable `plan_binding.plan_digest` IS the digest of the accepted Plan
- * blob in force at the canonical Project Root is the current generation's
- * attempt. A Plan revision necessarily changes that text, so a legal revision
- * leaves exactly one match — no Git recency, no commit ordering, no fact-array
- * order, no caller-supplied attempt identity.
+ * Currentness is decided by the CURRENT accepted generation's exact Plan text
+ * identity: the unique tip of the (stage, delivery cycle) `plan_acceptance`
+ * succession chain is resolved through the ONE accepted-generation owner, and
+ * its accepted Plan blob is read and digest-verified at that generation's OWN
+ * Git basis A — never at the canonical Project Root's HEAD. The project HEAD may
+ * legally carry a LATER, UNACCEPTED Plan draft; that draft is not the accepted
+ * text in force and can never shadow the accepted generation. The ONE lane Work
+ * tip whose durable `plan_binding.plan_digest` IS the accepted generation's
+ * digest is the current generation's attempt. A Plan revision necessarily
+ * changes that text, so a legal revision leaves exactly one match — no Git
+ * recency, no commit ordering, no fact-array order, no caller-supplied attempt
+ * identity.
  *
  * Fail-closed shape:
  *  - exactly one match ⇒ that tip;
@@ -246,11 +267,14 @@ function resolveGenerationScopedLaneTip(
   laneTips: readonly MesFactEnvelope[],
   stageId: string,
   sliceId: string,
+  readCurrentFacts: (() => readonly MesFactEnvelope[]) | undefined,
 ): MesFactEnvelope {
   const laneLabel = `stage ${JSON.stringify(stageId)} slice ${JSON.stringify(sliceId)}`;
   const acceptedPlanRefs = new Set<string>();
+  const laneCycles = new Set<string>();
   for (const tip of laneTips) {
-    const ref = tip.plan_binding?.accepted_plan_ref;
+    const binding = tip.plan_binding;
+    const ref = binding?.accepted_plan_ref;
     if (typeof ref !== 'string' || ref.length === 0) {
       derivationFail(
         'BOUNDARY.REQUEST_INVALID',
@@ -260,6 +284,16 @@ function resolveGenerationScopedLaneTip(
       );
     }
     acceptedPlanRefs.add(ref);
+    const cycle = binding?.delivery_cycle_id;
+    if (typeof cycle !== 'string' || cycle.length === 0) {
+      derivationFail(
+        'BOUNDARY.REQUEST_INVALID',
+        `slice-output finds ${laneTips.length} current Work attempts for ${laneLabel} and one of them (${JSON.stringify(
+          String(tip.work_id),
+        )}) names no delivery cycle — the accepted generation relation of the lane is not addressable, no-write`,
+      );
+    }
+    laneCycles.add(cycle);
   }
   if (acceptedPlanRefs.size !== 1) {
     derivationFail(
@@ -269,16 +303,146 @@ function resolveGenerationScopedLaneTip(
       ].join(', ')}) — the accepted Plan text identity of the lane is ambiguous, no-write`,
     );
   }
+  if (laneCycles.size !== 1) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output finds ${laneTips.length} current Work attempts for ${laneLabel} naming ${laneCycles.size} delivery cycles (${[
+        ...laneCycles,
+      ].join(', ')}) — the lane generation cohort is ambiguous, no-write`,
+    );
+  }
   const acceptedPlanRef = [...acceptedPlanRefs][0];
-  let gitBasisHead: string;
+  const laneCycle = [...laneCycles][0];
+  // The accepted Plan text in force is the CURRENT accepted generation's own
+  // binding — never a value guessed from the project HEAD. Without the same
+  // status read set the projection consumes, A is unprovable: fail closed
+  // instead of reinstating the HEAD-based judgement this fix removes.
+  if (readCurrentFacts === undefined) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output finds ${laneTips.length} current Work attempts for ${laneLabel} and cannot resolve the current accepted Plan generation — the current status read set was not supplied, so the accepted Plan text in force is unprovable, no-write`,
+    );
+  }
+  let facts: readonly MesFactEnvelope[];
   try {
-    gitBasisHead = readGitHead(canonicalRoot);
+    facts = readCurrentFacts();
   } catch (error) {
     derivationFail(
       'BOUNDARY.REQUEST_INVALID',
-      `slice-output cannot resolve the Git basis of the canonical Project Root ${JSON.stringify(
-        canonicalRoot,
-      )} for the accepted Plan text identity: ${error instanceof Error ? error.message : String(error)} — no-write`,
+      `slice-output cannot read the current accepted generation relation of ${laneLabel}: ${
+        error instanceof Error ? error.message : String(error)
+      } — the accepted Plan text in force is unprovable, no-write`,
+    );
+  }
+  let generation: MesFactEnvelope;
+  try {
+    generation = resolveCurrentAcceptedGeneration('slice-output', facts, stageId, laneCycle);
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      derivationFail(
+        'BOUNDARY.REQUEST_INVALID',
+        `slice-output cannot resolve the current accepted Plan generation of ${laneLabel} (cycle ${JSON.stringify(
+          laneCycle,
+        )}): ${error.message} — the current accepted Plan text binding is unprovable, no-write`,
+      );
+    }
+    throw error;
+  }
+  const generationBinding = generation.plan_binding;
+  const acceptedDigest =
+    generationBinding?.binding_stage === 'accepted' ? generationBinding.plan_digest : undefined;
+  const generationRef =
+    generationBinding?.binding_stage === 'accepted' ? generationBinding.accepted_plan_ref : undefined;
+  if (
+    typeof acceptedDigest !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(acceptedDigest) ||
+    typeof generationRef !== 'string' ||
+    generationRef.length === 0
+  ) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output current accepted generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} of ${laneLabel} carries no exact accepted Plan ref + 64-hex digest — the accepted Plan text in force is not addressable, no-write`,
+    );
+  }
+  if (generationRef !== acceptedPlanRef) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output current accepted generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} of ${laneLabel} names accepted Plan ${JSON.stringify(
+        generationRef,
+      )} but the current Work attempts name ${JSON.stringify(
+        acceptedPlanRef,
+      )} — the lane's accepted Plan text identity is inconsistent, no-write`,
+    );
+  }
+  const gitBasisHead = generation.git_basis?.head;
+  if (typeof gitBasisHead !== 'string' || !/^[0-9a-f]{40}$/.test(gitBasisHead)) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output current accepted generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} of ${laneLabel} carries no canonical Git basis — its accepted Plan text has no read basis, no-write`,
+    );
+  }
+  let acceptedTextIsCurrent: boolean;
+  try {
+    acceptedTextIsCurrent = acceptedPlanTextIsCurrent(
+      canonicalRoot,
+      generationRef,
+      gitBasisHead,
+      acceptedDigest,
+    );
+  } catch (error) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output cannot read the accepted Plan text of ${JSON.stringify(
+        generationRef,
+      )} at the current accepted generation's own basis ${gitBasisHead}: ${
+        error instanceof Error ? error.message : String(error)
+      } — no-write`,
+    );
+  }
+  if (!acceptedTextIsCurrent) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output current accepted generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} of ${laneLabel} names Plan digest ${JSON.stringify(
+        acceptedDigest,
+      )} which the blob at its own basis ${gitBasisHead} does not carry — the accepted Plan text in force is not exact, no-write`,
+    );
+  }
+  // Every lane Work tip's durable digest must name SOME accepted generation
+  // of this (stage, cycle). A tip that matches no accepted generation is an
+  // orphan Work of a non-accepted Plan text: selecting another generation's
+  // Work instead would let an old generation win for a lane whose current
+  // Work was never accepted. Fail closed before any digest match.
+  const acceptedDigests = new Set<string>();
+  for (const fact of facts) {
+    if (fact.fact_kind !== 'plan_acceptance') continue;
+    if (fact.scope?.stage_id !== stageId) continue;
+    const binding = fact.plan_binding;
+    if (binding?.binding_stage !== 'accepted') continue;
+    if (binding.delivery_cycle_id !== laneCycle) continue;
+    if (typeof binding.plan_digest === 'string' && /^[0-9a-f]{64}$/.test(binding.plan_digest)) {
+      acceptedDigests.add(binding.plan_digest);
+    }
+  }
+  const unacceptedTips: string[] = [];
+  for (const tip of laneTips) {
+    const digest = tip.plan_binding?.plan_digest;
+    if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) continue;
+    if (!acceptedDigests.has(digest)) unacceptedTips.push(String(tip.work_id));
+  }
+  if (unacceptedTips.length > 0) {
+    derivationFail(
+      'BOUNDARY.REQUEST_INVALID',
+      `slice-output finds ${unacceptedTips.length} current Work attempt(s) for ${laneLabel} binding a Plan digest that is not an accepted generation of the lane (${unacceptedTips
+        .map((workId) => JSON.stringify(workId))
+        .join(', ')}) — the lane must be started under the current accepted generation, no-write`,
     );
   }
   const currentTips: MesFactEnvelope[] = [];
@@ -291,18 +455,7 @@ function resolveGenerationScopedLaneTip(
       unidentifiable.push(String(tip.work_id));
       continue;
     }
-    let isCurrent: boolean;
-    try {
-      isCurrent = acceptedPlanTextIsCurrent(canonicalRoot, acceptedPlanRef, gitBasisHead, digest);
-    } catch (error) {
-      derivationFail(
-        'BOUNDARY.REQUEST_INVALID',
-        `slice-output cannot compare the accepted Plan text of ${JSON.stringify(acceptedPlanRef)} at ${gitBasisHead} with the durable binding of Work ${JSON.stringify(
-          String(tip.work_id),
-        )}: ${error instanceof Error ? error.message : String(error)} — no-write`,
-      );
-    }
-    if (isCurrent) currentTips.push(tip);
+    if (digest === acceptedDigest) currentTips.push(tip);
   }
   const currentWorkIds = [...new Set(currentTips.map((tip) => String(tip.work_id)))];
   if (currentWorkIds.length === 0) {
@@ -310,7 +463,7 @@ function resolveGenerationScopedLaneTip(
       'BOUNDARY.REQUEST_INVALID',
       `slice-output finds no current Work attempt for ${laneLabel} whose accepted Plan text is the accepted Plan in force (${JSON.stringify(
         acceptedPlanRef,
-      )} at ${gitBasisHead}) among ${
+      )} digest ${JSON.stringify(acceptedDigest)} at its own basis ${gitBasisHead}) among ${
         laneTips.length
       } current Work attempt(s) (${laneTips
         .map((tip) => JSON.stringify(String(tip.work_id)))
@@ -352,6 +505,7 @@ function resolveLaneWork(
   projectRoot: string,
   stageId: string,
   sliceId: string,
+  readCurrentFacts: (() => readonly MesFactEnvelope[]) | undefined,
 ): MesFactEnvelope | undefined {
   const workFacts = facts.filter((fact) => fact.fact_kind === 'work');
   if (workFacts.length === 0) return undefined;
@@ -374,7 +528,7 @@ function resolveLaneWork(
   if (workIds.length === 1) return laneTips[0];
   // Several: disambiguated ONLY by the accepted Plan text identity in force —
   // never by the caller, never by order / Git recency / a second pointer.
-  return resolveGenerationScopedLaneTip(projectRoot, laneTips, stageId, sliceId);
+  return resolveGenerationScopedLaneTip(projectRoot, laneTips, stageId, sliceId, readCurrentFacts);
 }
 
 /** The accepted Plan's module scope for ONE Slice, digest-verified from the lane Git basis. */
@@ -536,7 +690,7 @@ export function deriveSliceOutput(input: SliceOutputDerivationInput): SliceOutpu
   const { projectRoot, gitRoot, stage, slice, lane_worktree, attempt_scope, declared_paths } = input;
   const canonicalRoot = requireCanonicalProjectRoot(projectRoot);
   const facts = readDurableFacts(canonicalRoot);
-  const laneWork = resolveLaneWork(facts, canonicalRoot, stage, slice);
+  const laneWork = resolveLaneWork(facts, canonicalRoot, stage, slice, input.current_facts);
   // No durable lane Work (historical Slice lane, maintenance fixture, pure-Git
   // fixture): the original behavior stays byte-identical.
   if (laneWork === undefined) return {};
@@ -614,6 +768,29 @@ export function deriveSliceOutput(input: SliceOutputDerivationInput): SliceOutpu
   return { attempt_scope: derivedScope, plan_scope: planScope, lane_work_id: laneWorkId };
 }
 
+/**
+ * (保留义务 / `tech-spec/contracts.md#/entities/restart-published-output-availability`
+ * 「保留义务」) The committable face THIS freeze will carry, as the boundary engine
+ * already resolved it: the caller-declared Work Packet scope (`paths`, verbatim)
+ * or — when no `paths` was declared — the accepted Plan's module scope of this
+ * Slice (`dirty ∩ slice_roots`).
+ *
+ * The pre-freeze retention check judges the tree ABOUT TO BE COMMITTED, so it
+ * needs exactly one thing from the engine: which of the recorded retention paths
+ * the commit actually selects. The non-selected part of the tree keeps the pinned
+ * HEAD bytes; a working-tree deletion outside the face therefore deletes nothing.
+ * This is a per-path selection predicate over the SAME face value the engine
+ * resolved — never a second derivation of the commit set (the tolerated
+ * `other_slice_declared_files` list can never overlap the committable face: an
+ * overlap is refused earlier by `BOUNDARY.SLICE_POLICY_INVALID`).
+ */
+export interface SliceOutputRetentionFace {
+  /** The caller-declared committable scope; empty ⇒ the PLAN face is in force. */
+  readonly declared_paths: readonly string[];
+  /** The accepted Plan's module scope of this Slice (the derived committable face). */
+  readonly slice_roots: readonly string[];
+}
+
 export interface SliceOutputCvPassPrecheckInput {
   /** Canonical Project Root — the owner of the durable MES relation. */
   readonly projectRoot: string;
@@ -629,6 +806,13 @@ export interface SliceOutputCvPassPrecheckInput {
   readonly slice: string;
   /** Root-relative lane worktree identity — the controlled tree about to freeze. */
   readonly lane_worktree: string;
+  /**
+   * (保留义务) The committable face the boundary engine resolved for THIS freeze.
+   * The public adapter always supplies it; a caller that omits it cannot prove
+   * which part of the working tree the commit selects, so a retention path is a
+   * typed gap (never a guess in either direction).
+   */
+  readonly retention_face?: SliceOutputRetentionFace;
   /** The pinned commit the freeze is based on (the boundary already proved == lane HEAD). */
   readonly expected_head: string;
 }
@@ -675,28 +859,14 @@ function assertNonPassCvRoundsAreDisposed(
 ): void {
   const rounds = readCvBasis(facts, { stage_id: lane.stage, slice_id: lane.slice });
   if (!rounds.items.some((round) => round.verdict !== 'PASS')) return;
-  const findings = facts.filter((fact) => fact.fact_kind === 'finding');
-  const acceptedDispositions = facts.filter(
-    (fact) =>
-      fact.fact_kind === 'finding_disposition' &&
-      fact.finding_disposition === 'ACCEPTED' &&
-      typeof fact.finding_ref === 'string',
-  );
-  const adjudicatedFindingRefs = new Set(acceptedDispositions.map((fact) => String(fact.finding_ref)));
   const cycleLabel =
     lane.cycle === undefined ? 'an unresolved delivery cycle' : JSON.stringify(lane.cycle);
   for (const round of rounds.items) {
     if (round.verdict === 'PASS') continue;
-    const roundRef = round.result_ref;
-    const boundFindings =
-      roundRef === null
-        ? []
-        : findings.filter(
-            (finding) =>
-              Array.isArray(finding.finding_evidence_refs) &&
-              finding.finding_evidence_refs.includes(roundRef),
-          );
-    if (boundFindings.some((finding) => adjudicatedFindingRefs.has(String(finding.fact_id)))) continue;
+    // The ONE adjudication relation (`cv-result.ts#cvRoundIsDurablyAdjudicated`):
+    // the accepted+integrated Slice index consumes the SAME owner, so a round's
+    // disposition can never be judged two ways.
+    if (cvRoundIsDurablyAdjudicated(facts, round)) continue;
     derivationFail(
       'BOUNDARY.CV_PASS_REQUIRED',
       `slice-output cannot freeze ${lane.label} (cycle ${cycleLabel}): the durable CV round ${JSON.stringify(
@@ -731,7 +901,7 @@ function assertNonPassCvRoundsAreDisposed(
 export function assertSliceOutputCvPassPrecheck(input: SliceOutputCvPassPrecheckInput): void {
   const canonicalRoot = requireCanonicalProjectRoot(input.projectRoot);
   const facts = readDurableFacts(canonicalRoot);
-  const laneWork = resolveLaneWork(facts, canonicalRoot, input.stage, input.slice);
+  const laneWork = resolveLaneWork(facts, canonicalRoot, input.stage, input.slice, input.current_facts);
   if (laneWork === undefined) return;
   const laneLabel = `stage ${JSON.stringify(input.stage)} slice ${JSON.stringify(input.slice)}`;
   const laneWorkId = String(laneWork.work_id);
@@ -764,7 +934,13 @@ export function assertSliceOutputCvPassPrecheck(input: SliceOutputCvPassPrecheck
   // The SAME filtered read set + the ONE CV basis reader the git_candidate gate
   // consumes: a superseded / relation-invalid / basis-less / multi-meaning
   // round is never lifted into a freeze.
-  const readSet = selectCurrentOperationalFacts(input.current_facts());
+  // ONE read of the read set the status projection consumes. The SAME merged
+  // input (durable facts ∪ the Evidence-owner's exact Planning / acceptance
+  // views) also feeds the retention relation below: a live cycle's accepted
+  // generation lives in that Evidence, so an MES-only read could not resolve the
+  // Plan succession the currently effective accepted Results are walked through.
+  const closureFacts = input.current_facts();
+  const readSet = selectCurrentOperationalFacts(closureFacts);
   const reading = readCvBasis(readSet, {
     stage_id: input.stage,
     slice_id: input.slice,
@@ -801,4 +977,271 @@ export function assertSliceOutputCvPassPrecheck(input: SliceOutputCvPassPrecheck
         ? laneWork.plan_binding.delivery_cycle_id
         : undefined,
   });
+  // (保留义务) The retention obligation is judged on the SAME pre-freeze point:
+  // the committable face is resolved, nothing is staged yet, and the refusal
+  // names the Task, the path and the two legal exits.
+  assertSliceOutputRetentionPrecheck(input, canonicalRoot, laneWork, closureFacts, laneLabel);
+}
+
+// ---------------------------------------------------------------------------
+// (保留义务) Pre-freeze retention precheck
+// ---------------------------------------------------------------------------
+
+/**
+ * 「保留义务」(`tech-spec/contracts.md#/entities/restart-published-output-availability`
+ * 同名段落；台账 #42/#44)：a bounded repair must NOT delete a path a
+ * CURRENTLY EFFECTIVE accepted Result recorded; the freeze of a `slice-output`
+ * candidate refuses such a deletion by name, and the only two legal exits are
+ * (a) keep the path in the committed tree, or (b) have a LATER Task / Slice of
+ * the same Stage carry the deletion through its own reliable effective
+ * acceptance.
+ *
+ * The judgement is about the tree ABOUT TO BE COMMITTED, never about the raw
+ * working tree: the selected part of the face comes from the controlled
+ * worktree, and every path the commit does NOT select keeps the pinned HEAD
+ * bytes (`tech-spec` 台账 #42/#44: `expected_head` alone or the `git diff`
+ * `D` status alone is NOT enough — a path created and then deleted, or one that
+ * never entered HEAD, shows no `D` at all yet still leaves the candidate tree
+ * without it).
+ *
+ * Read-only: it writes no MES fact and no Git byte. Refusals are the existing
+ * typed family (`BOUNDARY.SCOPE_VIOLATION` for a real deletion,
+ * `BOUNDARY.REQUEST_INVALID` for the existing typed gap) — no new code family,
+ * no second retention list, no second currentness resolver and no second path
+ * state machine: the records come from the ONE `effective-outcome` owner, the
+ * worktree observation from the ONE produced-path owner, and the selection
+ * predicate reads the SAME face value the boundary engine resolved.
+ */
+interface RetentionRecord {
+  readonly taskId: string;
+  readonly file: string;
+  /** `null` = the acceptance recorded a DELETION of that path. */
+  readonly digest: string | null;
+  readonly resultFactId: string;
+  readonly workId: string;
+}
+
+/** The deterministic (Stage, Slice token, Task ordinal) position of a canonical Task id. */
+interface TaskPosition {
+  readonly stageOrdinal: number;
+  readonly sliceToken: string;
+  readonly sliceId: string;
+  readonly taskOrdinal: number;
+}
+
+function taskPosition(taskId: string): TaskPosition | undefined {
+  const ordinal = /-T(\d+)$/.exec(taskId);
+  if (ordinal === null) return undefined;
+  const sliceId = taskId.slice(0, ordinal.index);
+  const slice = /^S(\d+)-(.+)$/.exec(sliceId);
+  if (slice === null) return undefined;
+  const taskOrdinal = Number(ordinal[1]);
+  const stageOrdinal = Number(slice[1]);
+  if (!Number.isSafeInteger(taskOrdinal) || !Number.isSafeInteger(stageOrdinal)) return undefined;
+  return { stageOrdinal, sliceToken: slice[2], sliceId, taskOrdinal };
+}
+
+/**
+ * Whether `taskId` is a STRICTLY LATER Task / Slice of the SAME Stage than
+ * `earlierTaskId` — the deterministic canonical id order (Stage ordinal, Slice
+ * token, Task ordinal), never array order, fact order or Git recency.
+ */
+function isLaterTaskOfStage(taskId: string, earlierTaskId: string): boolean {
+  const later = taskPosition(taskId);
+  const earlier = taskPosition(earlierTaskId);
+  if (later === undefined || earlier === undefined) return false;
+  if (later.stageOrdinal !== earlier.stageOrdinal) return false;
+  if (later.sliceToken !== earlier.sliceToken) return later.sliceToken > earlier.sliceToken;
+  return later.taskOrdinal > earlier.taskOrdinal;
+}
+
+function retentionRefusal(message: string): never {
+  throw new GitBoundaryError('BOUNDARY.SCOPE_VIOLATION', message);
+}
+
+function retentionGap(message: string): never {
+  throw new GitBoundaryError('BOUNDARY.REQUEST_INVALID', message);
+}
+
+/**
+ * Does the tree ABOUT TO BE COMMITTED carry `pathRef`?
+ *
+ *  - a path the committable face SELECTS takes the controlled worktree state
+ *    (an absent working path is staged as the deletion and leaves the tree
+ *    without it);
+ *  - every other path keeps the pinned HEAD bytes (`expected_head` is the head
+ *    the boundary already proved), so a working-tree deletion OUTSIDE the face
+ *    deletes nothing from the candidate.
+ *
+ * An unprovable side (unreadable pinned head, unresolvable / unreadable lane
+ * worktree) is the existing typed gap — never a silent "not carried" and never
+ * a silent "carried".
+ */
+function committedTreeCarriesPath(
+  input: SliceOutputCvPassPrecheckInput,
+  canonicalRoot: string,
+  pathRef: string,
+  laneLabel: string,
+): boolean {
+  const faceInput = input.retention_face;
+  if (faceInput === undefined) {
+    retentionGap(
+      `slice-output cannot freeze ${laneLabel}: the committable face this freeze selects (the declared Work Packet paths, or the accepted Plan's Slice module scope) was not supplied, so whether ${JSON.stringify(
+        pathRef,
+      )} enters the tree about to be committed is unprovable — the retention obligation is never guessed, no-write`,
+    );
+  }
+  const declared = faceInput.declared_paths;
+  const face = declared.length > 0 ? declared : faceInput.slice_roots;
+  const selected = face.some((base) => pathWithin(pathRef, base));
+  if (!selected) {
+    let blob: ReturnType<typeof readGitBlobAtCommit>;
+    try {
+      blob = readGitBlobAtCommit(canonicalRoot, input.expected_head, pathRef);
+    } catch (error) {
+      retentionGap(
+        `slice-output cannot freeze ${laneLabel}: cannot read ${JSON.stringify(pathRef)} at the pinned head ${JSON.stringify(
+          input.expected_head,
+        )} to judge the tree about to be committed (${
+          error instanceof Error ? error.message : String(error)
+        }) — the retention obligation is unprovable, no-write`,
+      );
+    }
+    return blob !== undefined;
+  }
+  const worktreeRoot = resolveActualWorktreeRoot(canonicalRoot, input.lane_worktree);
+  if (worktreeRoot === undefined) {
+    retentionGap(
+      `slice-output cannot freeze ${laneLabel}: cannot resolve the REAL lane worktree ${JSON.stringify(
+        input.lane_worktree,
+      )} to observe the selected path ${JSON.stringify(
+        pathRef,
+      )} — the tree about to be committed is unprovable, no-write`,
+    );
+  }
+  const observation = observeProducedPathInWorktree(worktreeRoot, pathRef);
+  if (observation.kind === 'unproven') {
+    retentionGap(
+      `slice-output cannot freeze ${laneLabel}: the selected path ${JSON.stringify(pathRef)} in the lane worktree ${JSON.stringify(
+        input.lane_worktree,
+      )} is neither readable content nor a true absence (unreadable / escaping / not a regular file) — the tree about to be committed is unprovable, no-write`,
+    );
+  }
+  return observation.kind === 'content';
+}
+
+/**
+ * The pre-freeze «保留义务» check (see the block comment above). Every exit that
+ * cannot PROVE the current effective accepted-Result relation is the existing
+ * typed gap: nothing is guessed, nothing is waived and nothing defaults to pass.
+ */
+function assertSliceOutputRetentionPrecheck(
+  input: SliceOutputCvPassPrecheckInput,
+  canonicalRoot: string,
+  laneWork: MesFactEnvelope,
+  facts: readonly MesFactEnvelope[],
+  laneLabel: string,
+): void {
+  const binding = laneWork.plan_binding;
+  const acceptedPlanRef = binding?.binding_stage === 'accepted' ? binding.accepted_plan_ref : undefined;
+  const planDigest = binding?.binding_stage === 'accepted' ? binding.plan_digest : undefined;
+  if (
+    typeof acceptedPlanRef !== 'string' ||
+    acceptedPlanRef.length === 0 ||
+    typeof planDigest !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(planDigest)
+  ) {
+    // (PO-S62-D-03 compatibility, the SAME rule `derivePlanScope` applies) An
+    // accepted Plan binding of an OLD generation carries no durable Plan digest,
+    // so there is NO accepted generation whose currently effective accepted
+    // Results could be named: the retention obligation has no subject here and
+    // the pre-existing declared-scope behavior stays in force. This is the
+    // documented legacy shape, never a guess about a currently effective Result.
+    return;
+  }
+  const current = { planRef: acceptedPlanRef, planDigest };
+  let perTask: ReadonlyMap<string, TaskEffectiveStatus>;
+  try {
+    const succession = resolvePlanSuccession(facts, current);
+    perTask = resolveEffectiveOutcomes(facts, current, succession).perTask;
+  } catch (error) {
+    retentionGap(
+      `slice-output cannot freeze ${laneLabel}: the currently effective accepted-Result relation of the accepted Plan generation (${JSON.stringify(
+        acceptedPlanRef,
+      )} digest ${JSON.stringify(planDigest)}) failed closed (${
+        error instanceof Error ? error.message : String(error)
+      }) — the retention obligation cannot be proven either way, no-write`,
+    );
+  }
+  const records: RetentionRecord[] = [];
+  for (const [taskId, status] of perTask) {
+    const position = taskPosition(taskId);
+    if (position === undefined || !taskId.startsWith(`${input.stage}-`)) continue;
+    if (status.kind === 'unknown' || status.kind === 'ambiguous') {
+      // Only THIS Slice's own retention set is judged here: another Slice's
+      // undecidable Task cannot name a path this Slice has to keep.
+      if (position.sliceId !== input.slice) continue;
+      retentionGap(
+        `slice-output cannot freeze ${laneLabel}: Task ${JSON.stringify(taskId)} has reliable accepted Results but its CURRENTLY EFFECTIVE acceptance cannot be proven (${
+          status.kind === 'ambiguous'
+            ? status.detail
+            : 'no reliable Result could be placed in the current accepted generation'
+        }) — the paths the retention obligation protects are unprovable, no-write`,
+      );
+    }
+    if (status.kind !== 'effective') continue;
+    const outcome = status.outcome;
+    // A bare `TASK_COMPLETE` acceptance carries no Result identity and no
+    // content anchors, so it can never record (or be) a retained path.
+    if (outcome.resultFactKind !== 'result') continue;
+    const digests = outcome.producedFileDigests;
+    if (digests === undefined || digests.length !== outcome.producedFiles.length) continue;
+    for (const [index, file] of outcome.producedFiles.entries()) {
+      const digest = digests[index];
+      if (digest !== null && (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest))) continue;
+      records.push({ taskId, file, digest, resultFactId: outcome.resultFactId, workId: outcome.workId });
+    }
+  }
+  // Retention set = the paths THIS Slice's currently effective acceptances
+  // recorded with CONTENT (a `null` digest records an accepted DELETION, which
+  // retains nothing). A path recorded only by HISTORY (an outcome that is not
+  // currently effective) never blocks: it is simply not in this set.
+  const retainedByFile = new Map<string, RetentionRecord>();
+  for (const record of records) {
+    if (taskPosition(record.taskId)?.sliceId !== input.slice) continue;
+    if (record.digest === null) continue;
+    const existing = retainedByFile.get(record.file);
+    if (existing === undefined || isLaterTaskOfStage(record.taskId, existing.taskId)) {
+      retainedByFile.set(record.file, record);
+    }
+  }
+  if (retainedByFile.size === 0) return;
+  const retained = [...retainedByFile.values()].sort((left, right) =>
+    left.file < right.file ? -1 : left.file > right.file ? 1 : 0,
+  );
+  for (const record of retained) {
+    // A LATER Task / Slice of this Stage whose own reliable effective acceptance
+    // records the DELETION of that path discharges the retention obligation.
+    const carrying = records.find(
+      (candidate) =>
+        candidate.file === record.file &&
+        candidate.digest === null &&
+        isLaterTaskOfStage(candidate.taskId, record.taskId),
+    );
+    if (carrying !== undefined) continue;
+    if (committedTreeCarriesPath(input, canonicalRoot, record.file, laneLabel)) continue;
+    retentionRefusal(
+      `slice-output cannot freeze ${laneLabel} at ${JSON.stringify(
+        input.expected_head,
+      )}: the tree about to be committed no longer carries ${JSON.stringify(
+        record.file,
+      )}, which the currently effective accepted Result of Task ${JSON.stringify(
+        record.taskId,
+      )} (${JSON.stringify(record.resultFactId)}, work ${JSON.stringify(
+        record.workId,
+      )}) recorded — the retention obligation allows exactly two exits: keep ${JSON.stringify(
+        record.file,
+      )} in the committed tree, or have a LATER Task / Slice of this Stage carry the deletion through its own reliable effective acceptance; no-write`,
+    );
+  }
 }

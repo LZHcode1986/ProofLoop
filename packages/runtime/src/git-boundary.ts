@@ -24,7 +24,15 @@ import * as path from 'node:path';
 import { canonicalPathWithinRoot } from './path-guard';
 import { readGitHead, resolveGitRoot } from './git-source';
 import { deriveEnginePublicationProvenance, type EnginePublicationProvenance } from './evidence/source-admission';
-
+import {
+  FrontendMergeError,
+  FRONTEND_MERGE_REQUEST_FIELDS,
+  closeFrontendMerge,
+  isFrontendRecordPath,
+  validateFrontendMergeRequest,
+  type FrontendMergeErrorCode,
+  type FrontendMergeRequestFields,
+} from './frontend-merge';
 export const BOUNDARY_TYPES = [
   'baseline-authority',
   'stage-plan',
@@ -37,6 +45,12 @@ export const BOUNDARY_TYPES = [
   'stage-close',
   'direct-fix',
   'runtime-repair',
+  // (S125-B-T01 / PO-S125-B-01 / contracts §4.8 `frontend-delivery-boundary`)
+  // The ONE added Git boundary kind: the controlled frontend batch merge /
+  // adoption registration. Its two closed forms are declared in ONE place
+  // (`frontend-merge.ts#FRONTEND_MERGE_FORM_FIELDS`) consumed by the request
+  // validator, this module's presence rules and the read-only shape query.
+  'frontend-merge',
 ] as const;
 
 export type BoundaryType = (typeof BOUNDARY_TYPES)[number];
@@ -105,6 +119,9 @@ export const BOUNDARY_EXPECTED_WORKTREE_TARGETS: Readonly<Record<BoundaryType, B
   'stage-close': PRIMARY_PROJECT_ROOT_TARGET,
   'direct-fix': PRIMARY_PROJECT_ROOT_TARGET,
   'runtime-repair': PRIMARY_PROJECT_ROOT_TARGET,
+  // (PO-S125-B-01) the frontend merge / adoption transaction runs in the
+  // canonical main repository only: it merges INTO the configured main branch.
+  'frontend-merge': PRIMARY_PROJECT_ROOT_TARGET,
 };
 
 export interface BoundaryCloseRequest {
@@ -136,6 +153,21 @@ export interface BoundaryCloseRequest {
   readonly paths?: readonly string[];
   readonly description?: string;
   readonly expected_branch?: string;
+  /**
+   * `frontend-merge` ONLY: the closed form discriminator (`batch` | `adoption`
+   * — owner `frontend-merge.ts#FRONTEND_MERGE_FORMS`) plus that form's exact
+   * binding fields. The file set is NEVER caller-declared here: it is
+   * recomputed from the fixed two Git ends.
+   */
+  readonly frontend_form?: string;
+  readonly delivery_cycle_id?: string;
+  readonly handoff_commit?: string;
+  readonly handoff_blob_sha256?: string;
+  readonly batch_id?: string;
+  readonly batch_head?: string;
+  readonly review_ref?: string;
+  readonly finish_commit?: string;
+  readonly confirmation_entry_id?: string;
 }
 
 /** One Task's declared module scope inside the accepted Plan's Slice. */
@@ -241,7 +273,13 @@ export type GitBoundaryErrorCode =
   // durable CV PASS on the SAME controlled basis the freeze would commit. This is
   // the boundary engine's OWN typed refusal (business precondition, not a
   // malformed request) and the single member this check adds to the closed set.
-  | 'BOUNDARY.CV_PASS_REQUIRED';
+  | 'BOUNDARY.CV_PASS_REQUIRED'
+  // (S125-B-T01 / PO-S125-B-01…08) the controlled `frontend-merge` refusal
+  // family: the write lock, the accepted-scope / review bindings, the merge
+  // conflict, the user confirmation original and the record replay conflict.
+  // The closed member list is owned by `frontend-merge.ts#FrontendMergeErrorCode`
+  // (imported as ONE union), so this engine never keeps a second copy.
+  | FrontendMergeErrorCode;
 
 export class GitBoundaryError extends Error {
   public readonly code: GitBoundaryErrorCode;
@@ -301,6 +339,7 @@ export const ID_MESSAGE_TYPES: ReadonlySet<BoundaryType> = new Set([
   'map-archive',
   'slice-output',
   'stage-close',
+  'frontend-merge',
 ]);
 
 /** Boundary types whose exact commit set is declared by the request `paths`. */
@@ -370,15 +409,31 @@ export interface BoundaryRequestFieldPresenceRule {
  */
 export const BOUNDARY_REQUEST_FIELD_PRESENCE_RULES: readonly BoundaryRequestFieldPresenceRule[] = [
   { field: 'boundary_type', required_always: true },
-  { field: 'stage', required_sets: [STAGE_REQUIRED_TYPES], forbidden_types: ['map-archive'] },
-  { field: 'slice', required_types: ['slice-output'], forbidden_types: ['map-archive'] },
-  { field: 'expected_head', required_types: ['slice-output', 'map-archive'] },
-  { field: 'expected_branch', required_types: ['prototype-checkpoint', 'map-archive'] },
+  { field: 'stage', required_sets: [STAGE_REQUIRED_TYPES], forbidden_types: ['map-archive', 'frontend-merge'] },
+  { field: 'slice', required_types: ['slice-output'], forbidden_types: ['map-archive', 'frontend-merge'] },
+  { field: 'expected_head', required_types: ['slice-output', 'map-archive', 'frontend-merge'] },
+  { field: 'expected_branch', required_types: ['prototype-checkpoint', 'map-archive', 'frontend-merge'] },
   { field: 'attempt_scope', required_types: ['slice-output'], forbidden_except_types: ['slice-output'] },
   { field: 'other_slice_declared_files', forbidden_except_types: ['slice-output'] },
-  { field: 'tolerated_paths', forbidden_types: ['slice-output', 'map-archive'] },
-  { field: 'paths', required_sets: [EXACT_PATH_TYPES] },
+  { field: 'tolerated_paths', forbidden_types: ['slice-output', 'map-archive', 'frontend-merge'] },
+  { field: 'paths', required_sets: [EXACT_PATH_TYPES], forbidden_types: ['frontend-merge'] },
   { field: 'description', required_except_sets: [ID_MESSAGE_TYPES], forbidden_sets: [ID_MESSAGE_TYPES] },
+  // (S125-B-T01 / PO-S125-B-01) the `frontend-merge` binding fields: a closed
+  // pair of form columns (`frontend-merge.ts#FRONTEND_MERGE_FORM_FIELDS`) decides
+  // which member belongs to `batch` / `adoption`; this layer states only that
+  // they never travel any other boundary kind.
+  { field: 'frontend_form', required_types: ['frontend-merge'], forbidden_except_types: ['frontend-merge'] },
+  { field: 'delivery_cycle_id', required_types: ['frontend-merge'], forbidden_except_types: ['frontend-merge'] },
+  { field: 'handoff_commit', required_types: ['frontend-merge'], forbidden_except_types: ['frontend-merge'] },
+  { field: 'handoff_blob_sha256', required_types: ['frontend-merge'], forbidden_except_types: ['frontend-merge'] },
+  { field: 'batch_id', forbidden_except_types: ['frontend-merge'] },
+  // (S129-A-T01 / PO-S129-A-03) `batch_head` is the FIXED batch commit SHA:
+  // the `batch` form requires it and `adoption` forbids it (that pair stays
+  // with the ONE form declaration), and no other boundary kind carries it.
+  { field: 'batch_head', forbidden_except_types: ['frontend-merge'] },
+  { field: 'review_ref', forbidden_except_types: ['frontend-merge'] },
+  { field: 'finish_commit', forbidden_except_types: ['frontend-merge'] },
+  { field: 'confirmation_entry_id', forbidden_except_types: ['frontend-merge'] },
   { field: 'archive_cycle_key', forbidden_always: true },
 ];
 
@@ -1659,6 +1714,42 @@ function assertStrictBoundaryScope(
 }
 
 /** Close one deterministic Git boundary. The caller owns recovery decisions. */
+/**
+ * The `frontend-merge` transaction (PO-S125-B-01…08): the ONE boundary kind
+ * that writes the main repository outside the ordinary linear-commit path. The
+ * main-repository write serialization is the EXISTING MES transaction lock the
+ * public boundary adapter acquires for every `boundary close`
+ * (`mes/transaction.ts#acquireTransactionLock`); this engine consumes it and
+ * never opens a second lock. Every mechanical decision stays with the single
+ * owner `frontend-merge.ts`.
+ */
+function runFrontendMergeTransaction(
+  gitRoot: string,
+  request: BoundaryCloseRequest,
+  pinnedHead: string,
+): BoundaryCloseResult {
+  let outcome;
+  try {
+    outcome = closeFrontendMerge({
+      gitRoot,
+      request: request as FrontendMergeRequestFields,
+      preCommitHead: pinnedHead,
+    });
+  } catch (error) {
+    if (error instanceof FrontendMergeError) fail(error.code, error.message);
+    throw error;
+  }
+  return {
+    boundary_type: 'frontend-merge',
+    pre_commit_head: outcome.pre_commit_head,
+    commit_sha: outcome.commit_sha,
+    commit_message: outcome.commit_message,
+    changed_files: outcome.changed_files,
+    dirty_after: outcome.dirty_after,
+    tolerated_paths: outcome.tolerated_paths,
+  };
+}
+
 export function closeGitBoundary(
   root: string,
   request: BoundaryCloseRequest,
@@ -1684,6 +1775,37 @@ export function closeGitBoundary(
   }
   if (request.boundary_type === 'prototype-checkpoint' && request.expected_branch === undefined) {
     fail('BOUNDARY.REQUEST_INVALID', 'prototype-checkpoint requires expected_branch');
+  }
+  // (S125-B-T01 / PO-S125-B-01) the controlled frontend merge / adoption:
+  // expected_head pins the main line, expected_branch pins the configured main
+  // branch, and the TWO closed forms are judged by the ONE declaration before
+  // any Git access (a mixed form / a missing binding / a foreign field is a
+  // named no-write).
+  // (PO-S125-B-01) the frontend binding fields never travel another boundary
+  // kind: every one of them is a named no-write before any Git access.
+  if (request.boundary_type !== 'frontend-merge') {
+    const record = request as unknown as Record<string, unknown>;
+    const leaked = FRONTEND_MERGE_REQUEST_FIELDS.filter((field) => record[field] !== undefined);
+    if (leaked.length > 0) {
+      fail(
+        'BOUNDARY.REQUEST_INVALID',
+        `${request.boundary_type} carries no frontend-merge field(s) ${leaked.join(', ')} — they are closed to ${BOUNDARY_TYPES.includes('frontend-merge') ? 'frontend-merge' : ''}`,
+      );
+    }
+  }
+  if (request.boundary_type === 'frontend-merge') {
+    if (expectedHead === undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'frontend-merge requires expected_head (the pinned main-branch HEAD)');
+    }
+    if (request.expected_branch === undefined) {
+      fail('BOUNDARY.REQUEST_INVALID', 'frontend-merge requires expected_branch (the configured main branch)');
+    }
+    try {
+      validateFrontendMergeRequest(request as FrontendMergeRequestFields);
+    } catch (error) {
+      if (error instanceof FrontendMergeError) fail(error.code, error.message);
+      throw error;
+    }
   }
   if (request.boundary_type === 'slice-output') {
     // expected_head is REQUIRED for slice-output: the current HEAD must be
@@ -1789,10 +1911,23 @@ export function closeGitBoundary(
       fail('BOUNDARY.GIT_UNAVAILABLE', `current Git HEAD is unavailable: ${errorText(error)}`);
     }
   })();
-  if (expectedHead !== undefined && expectedHead !== preCommitHead) {
+  // (S125-B-T01 / PO-S125-B-06) `frontend-merge` replays by its FIXED original
+  // input: an already written record returns the same commit even after its own
+  // transaction moved HEAD, so the strict equality check is deferred to that
+  // boundary's owner (which accepts `expected_head` as an ancestor of the
+  // recorded commit only through the derived-parent replay rule).
+  if (request.boundary_type !== 'frontend-merge' && expectedHead !== undefined && expectedHead !== preCommitHead) {
     fail('BOUNDARY.HEAD_MISMATCH', `expected_head "${expectedHead}" does not match current HEAD "${preCommitHead}"`);
   }
   assertBranch(gitRoot, request.expected_branch, request.boundary_type);
+  if (request.boundary_type === 'frontend-merge') {
+    // (PO-S125-B-02 / PO-S125-B-03) the controlled merge runs under the SAME
+    // main-repository write lock every other main-repository writer passes
+    // through (acquired by the public `boundary close` adapter), and derives the
+    // commit from fixed Git facts. The pinned head is the request's exact
+    // `expected_head` (required for this kind).
+    return runFrontendMergeTransaction(gitRoot, request, expectedHead as string);
+  }
   // Slice-output Work Packet path policy (canonical/root-bound/protected,
   // duplicate-free, mutually non-overlapping) runs BEFORE any status parse or
   // strict dirty gate: a malformed policy fails closed without any Git
@@ -1840,6 +1975,17 @@ export function closeGitBoundary(
   // map-archive. Applied to the FINAL selected set for EVERY boundary type,
   // before any staging or commit.
   assertMapSurfaceTypeGuard(request.boundary_type, requested);
+  // (PO-S125-B-06) `delivery/frontend/<cycle>/` is the ONE record surface of the
+  // `frontend-merge` boundary: every other boundary type (and every declared /
+  // tolerated path) is refused BEFORE any Git write, so no second writer can
+  // overwrite a frontend record.
+  const recordHit = requested.find((value) => isFrontendRecordPath(value));
+  if (recordHit !== undefined) {
+    fail(
+      'BOUNDARY.SCOPE_VIOLATION',
+      `${request.boundary_type} boundary cannot write the frontend record surface (${recordHit}); it is owned by frontend-merge alone`,
+    );
+  }
 
   // Read-only archive protection (PO-S32-D-03): only the controlled
   // artifact-archive transaction may write delivery/archive — plus, on the

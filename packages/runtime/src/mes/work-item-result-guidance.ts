@@ -50,7 +50,7 @@ import {
   type WorkItemPerResultEntry,
   type WorkItemRow,
 } from './work-item-rows';
-import type { WorkflowPointerRow } from './workflow-pointer-rows';
+import { WORKFLOW_POINTER_ROWS, type WorkflowPointerRow } from './workflow-pointer-rows';
 import {
   STAGE_SEQUENCE_STEPS,
   resolveStageSequenceStepByShape,
@@ -65,11 +65,44 @@ import type { IntegrationResult } from '../git-integration';
 import type { MesFlowStopBlocker } from './status';
 import { attemptScopeOfWorkId, type IntegrationStateFactInput } from '../execute/integration-state';
 import { STAGE_ARCHIVE_COMMAND_REQUEST_KEYS } from '../stage-archive-command';
+import { CV_VERDICTS } from '../execute/cv-result';
+import { REVIEW_VERDICTS } from '../envelope/review-envelope';
+import { SPV_MAP_VERDICTS, SPV_VERDICTS } from '../envelope/spv-result';
+
+/** The verified result families whose receipt-time guidance uses this ONE projection. */
+export type ReviewResultKind = `${'review'}_${'result'}_${'envelope'}`;
+export const REVIEW_RESULT_KIND: ReviewResultKind = `${'review'}_${'result'}_${'envelope'}`;
+export type VerifiedResultKind = 'cv_result' | 'spv_result' | ReviewResultKind;
+
+/** The verified verification scope a receipt arrived under (never caller-guessed). */
+export interface ResultTimeGuidanceScope {
+  readonly stage_id?: string;
+  readonly slice_id?: string;
+  readonly plan_ref?: string;
+  readonly project_stage_map_ref?: string;
+  readonly candidate_plan_ref?: string | null;
+  readonly expected_result?: string;
+  readonly validation_scope?: 'Map-only' | 'Plan' | 'stage' | 'maintenance';
+  readonly review_scope?: string;
+  readonly review_snapshot_ref?: string;
+  readonly execution_mode?: string;
+}
+
+/** The verified result identity a receiver hands to the shared projection. */
+export interface VerifiedResultArrival {
+  readonly kind: VerifiedResultKind;
+  readonly result: string;
+  readonly scope: ResultTimeGuidanceScope;
+}
 
 /** One applicable result-time guidance value (the §1.7 one-sentence pointer). */
 export interface ResultTimeGuidance {
-  /** The L2 work item whose `per_result` entry this result resolves. */
-  readonly work_item: string;
+  /** The L2 work item whose `per_result` entry this result resolves (absent for a no-work-item receipt). */
+  readonly work_item?: string;
+  /** The verified result kind, retained as display identity for a no-work-item receipt. */
+  readonly result_kind?: VerifiedResultKind;
+  /** The verified verification scope, retained as display identity / evidence. */
+  readonly scope?: ResultTimeGuidanceScope;
   /** The arriving result code, in the L2 combination form (`ACCEPTED + CONTINUE`). */
   readonly result: string;
   /** The §3.1 `WHEN` behavior key (the route code), verbatim. */
@@ -78,9 +111,27 @@ export interface ResultTimeGuidance {
   readonly read: string;
   /** The §3.1 `owner` column (the declared carrier), verbatim. */
   readonly handler: string;
-  /** The ONE-sentence form: `<result> → 去 <work item>，读 <§3.1 READ>`. */
+  /** The ONE-sentence form: `<result> → 去 <work item 或验证范围>，读 <§3.1 READ>`. */
   readonly sentence: string;
 }
+
+/** A named gap when the verified result has no unique / readable pointer. */
+export interface ResultTimeGuidanceDiagnostic {
+  readonly code: 'AUTHORITY_GAP' | 'RUNTIME.INPUT_INVALID';
+  readonly message: string;
+  readonly identity: {
+    readonly result_kind: VerifiedResultKind;
+    readonly result: string;
+    readonly scope: ResultTimeGuidanceScope;
+    readonly work_item?: string;
+  };
+  readonly missing: readonly string[];
+}
+
+/** Outcome of the shared verified-result projection. */
+export type VerifiedResultTimeGuidanceResult =
+  | { readonly ok: true; readonly guidance: ResultTimeGuidance }
+  | { readonly ok: false; readonly diagnostic: ResultTimeGuidanceDiagnostic };
 
 /**
  * The closed request content ONE acceptance output just validated.
@@ -114,6 +165,18 @@ const RESULT_VALUE_FIELD: Readonly<Record<string, string>> = {
   'packages/runtime/src/execute/cv-result.ts#CV_VERDICTS': 'result.verdict',
   'packages/runtime/src/envelope/review-envelope.ts#REVIEW_VERDICTS': 'verdict',
 };
+
+/**
+ * The owner constants whose value is collected from a raw acceptance request
+ * WITHOUT a verified receiver identity: only the existing Worker/ACK payload
+ * faces. CV / SPV / Reviewer receipts cannot be guessed from a bare payload —
+ * their receiver passes the verified identity explicitly.
+ */
+const PAYLOAD_GUIDANCE_OWNER_KEYS: ReadonlySet<string> = new Set([
+  'packages/runtime/src/execute/task-result.ts#TASK_RESULT_OUTCOMES',
+  'packages/runtime/src/execute/task-result-ack.ts#ACK_RESULT_DISPOSITIONS',
+  'packages/runtime/src/execute/task-result-ack.ts#ACK_CONTINUATION_DISPOSITIONS',
+]);
 
 function ownerKey(owner: WorkItemOwnerConstantRef): string {
   return `${owner.source}#${owner.symbol}`;
@@ -160,12 +223,16 @@ interface CarriedResultValues {
   readonly undeclared: ReadonlyMap<string, string>;
 }
 
-function carriedResultValues(payload: unknown): CarriedResultValues {
+function carriedResultValues(
+  payload: unknown,
+  ownerKeys?: ReadonlySet<string>,
+): CarriedResultValues {
   const values = new Map<string, { readonly value: string; readonly nested: boolean }>();
   const undeclared = new Map<string, string>();
   const record = asRecord(payload);
   if (record === undefined) return { values, undeclared };
   for (const [key, field] of Object.entries(RESULT_VALUE_FIELD)) {
+    if (ownerKeys !== undefined && !ownerKeys.has(key)) continue;
     const value = fieldValue(record, field);
     if (value === undefined) continue;
     const separator = key.indexOf('#');
@@ -199,9 +266,9 @@ function carriedResultValues(payload: unknown): CarriedResultValues {
  */
 function candidatesOf(
   payload: unknown,
-  options: { readonly preferArrived?: boolean } = {},
+  options: { readonly preferArrived?: boolean; readonly ownerKeys?: ReadonlySet<string> } = {},
 ): readonly { readonly row: WorkItemRow; readonly result: string }[] {
-  const { values: carried } = carriedResultValues(payload);
+  const { values: carried } = carriedResultValues(payload, options.ownerKeys);
   if (carried.size === 0) return [];
   const candidates: { row: WorkItemRow; result: string; arrived: boolean }[] = [];
   for (const row of WORK_ITEM_ROWS) {
@@ -267,7 +334,7 @@ function guidanceOf(row: WorkItemRow, result: string, pointer: WorkflowPointerRo
  */
 export function deriveResultTimeGuidance(input: ResultTimeGuidanceInput): ResultTimeGuidance | undefined {
   const matches: { readonly row: WorkItemRow; readonly result: string; readonly pointer: WorkflowPointerRow }[] = [];
-  for (const { row, result } of candidatesOf(input)) {
+  for (const { row, result } of candidatesOf(input, { ownerKeys: PAYLOAD_GUIDANCE_OWNER_KEYS })) {
     for (const entry of row.per_result.entries) {
       if (!labelsOf(entry).includes(result)) continue;
       const pointer = targetRowOf(entry);
@@ -277,6 +344,291 @@ export function deriveResultTimeGuidance(input: ResultTimeGuidanceInput): Result
   }
   if (matches.length !== 1) return undefined;
   return guidanceOf(matches[0].row, matches[0].result, matches[0].pointer);
+}
+
+// ---------------------------------------------------------------------------
+// S131-A-T01 — verified receive identity → the SAME projection (§1.7 / E2E-93).
+//
+// A receipt that passed its family receiver (CV materialization / SPV original
+// dispatch binding / Reviewer original dispatch + current-state check) hands
+// its VERIFIED kind, actual verdict and scope here. No bare payload string,
+// claimed route code, dispatch expected value or Brain decision can stand in
+// for that identity. The L2 row / §3.1 pointer are read live from the two
+// generated artifacts; a missing / ambiguous / unreadable row returns a named
+// diagnostic instead of a guessed destination.
+// ---------------------------------------------------------------------------
+
+const VERIFIED_OWNER_KEYS: Readonly<Record<'cv_result' | ReviewResultKind, string>> = {
+  cv_result: 'packages/runtime/src/execute/cv-result.ts#CV_VERDICTS',
+  [REVIEW_RESULT_KIND]: 'packages/runtime/src/envelope/review-envelope.ts#REVIEW_VERDICTS',
+};
+
+type PointerLookup =
+  | { readonly ok: true; readonly row: WorkflowPointerRow }
+  | {
+      readonly ok: false;
+      readonly code: ResultTimeGuidanceDiagnostic['code'];
+      readonly message: string;
+      readonly missing: readonly string[];
+    };
+
+/** Read ONE §3.1 row live, failing closed on missing / duplicate / unreadable rows. */
+function lookupWorkflowPointer(when: string): PointerLookup {
+  const matches = WORKFLOW_POINTER_ROWS.filter((row) => row.when === when);
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      code: 'RUNTIME.INPUT_INVALID',
+      message: `§3.1 pointer row ${JSON.stringify(when)} is missing from the workflow artifact`,
+      missing: [`pointer:${when}`],
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      code: 'AUTHORITY_GAP',
+      message: `§3.1 pointer row ${JSON.stringify(when)} is ambiguous (${matches.length} rows claim the same behavior key)`,
+      missing: [`pointer:${when}`],
+    };
+  }
+  const row = matches[0];
+  if (
+    typeof row.when !== 'string' ||
+    row.when.length === 0 ||
+    typeof row.read !== 'string' ||
+    row.read.length === 0 ||
+    typeof row.owner !== 'string' ||
+    row.owner.length === 0
+  ) {
+    return {
+      ok: false,
+      code: 'RUNTIME.INPUT_INVALID',
+      message: `§3.1 pointer row ${JSON.stringify(when)} is unreadable (missing READ or owner)`,
+      missing: [`pointer:${when}`],
+    };
+  }
+  return { ok: true, row };
+}
+
+function diagnosticOf(
+  arrival: VerifiedResultArrival,
+  code: ResultTimeGuidanceDiagnostic['code'],
+  message: string,
+  missing: readonly string[],
+  workItem?: string,
+): VerifiedResultTimeGuidanceResult {
+  return {
+    ok: false,
+    diagnostic: {
+      code,
+      message,
+      identity: {
+        result_kind: arrival.kind,
+        result: arrival.result,
+        scope: arrival.scope,
+        ...(workItem === undefined ? {} : { work_item: workItem }),
+      },
+      missing,
+    },
+  };
+}
+
+function safeLabelsOf(entry: WorkItemPerResultEntry): readonly string[] | undefined {
+  try {
+    return labelsOf(entry);
+  } catch {
+    return undefined;
+  }
+}
+
+function verifiedGuidanceOf(
+  arrival: VerifiedResultArrival,
+  row: WorkItemRow | undefined,
+  pointer: WorkflowPointerRow,
+  sentenceWorkItem: string,
+): VerifiedResultTimeGuidanceResult {
+  return {
+    ok: true,
+    guidance: {
+      ...(row === undefined ? {} : { work_item: row.id }),
+      result_kind: arrival.kind,
+      scope: arrival.scope,
+      result: arrival.result,
+      route_code: pointer.when,
+      read: pointer.read,
+      handler: pointer.owner,
+      sentence: `${arrival.result} → 去 \`${sentenceWorkItem}\`，读 ${pointer.read}`,
+    },
+  };
+}
+
+/**
+ * Project ONE verified result identity through the SAME L2 / §3.1 projection.
+ *
+ * CV and Reviewer resolve their L2 row by the owner constant that declares
+ * their verdict closure; SPV has no work item and uses its verified kind +
+ * dispatch scope as display identity (reusing a unique L2 row when one exists).
+ * A missing / duplicate / unreadable row or pointer is a typed diagnostic.
+ */
+export function deriveVerifiedResultTimeGuidance(
+  arrival: VerifiedResultArrival,
+): VerifiedResultTimeGuidanceResult {
+  if (arrival.kind === 'cv_result' || arrival.kind === REVIEW_RESULT_KIND) {
+    const ownerKeyStr = VERIFIED_OWNER_KEYS[arrival.kind];
+    const ownerValues: readonly string[] =
+      arrival.kind === 'cv_result' ? (CV_VERDICTS as readonly string[]) : (REVIEW_VERDICTS as readonly string[]);
+    if (!ownerValues.includes(arrival.result)) {
+      return diagnosticOf(
+        arrival,
+        'RUNTIME.INPUT_INVALID',
+        `the ${arrival.kind} owner constant no longer declares result ${JSON.stringify(arrival.result)} — no destination is guessed`,
+        [`result:${arrival.result}`],
+      );
+    }
+    const rows = WORK_ITEM_ROWS.filter(
+      (row) =>
+        !row.per_result.notApplicable &&
+        row.allowed_results.owners.some((owner) => ownerKey(owner) === ownerKeyStr),
+    );
+    if (rows.length === 0) {
+      return diagnosticOf(
+        arrival,
+        'RUNTIME.INPUT_INVALID',
+        `no L2 work item declares the ${arrival.kind} owner constant ${ownerKeyStr}`,
+        [`work_item:${ownerKeyStr}`],
+      );
+    }
+    if (rows.length > 1) {
+      return diagnosticOf(
+        arrival,
+        'AUTHORITY_GAP',
+        `${rows.length} L2 work items claim the ${arrival.kind} owner constant ${ownerKeyStr} — the destination is ambiguous`,
+        [`work_item:${ownerKeyStr}`],
+      );
+    }
+    const row = rows[0];
+    const matches: { readonly pointer: WorkflowPointerRow }[] = [];
+    let unreadableTarget = false;
+    for (const entry of row.per_result.entries) {
+      const labels = safeLabelsOf(entry);
+      if (labels === undefined) {
+        unreadableTarget = true;
+        break;
+      }
+      if (!labels.includes(arrival.result)) continue;
+      if (entry.target.kind !== 'workflow-row') {
+        unreadableTarget = true;
+        continue;
+      }
+      const pointer = lookupWorkflowPointer(entry.target.when);
+      if (!pointer.ok) {
+        return diagnosticOf(arrival, pointer.code, pointer.message, pointer.missing, row.id);
+      }
+      matches.push({ pointer: pointer.row });
+    }
+    if (unreadableTarget) {
+      return diagnosticOf(
+        arrival,
+        'RUNTIME.INPUT_INVALID',
+        `work item ${row.id} per_result target for ${JSON.stringify(arrival.result)} is not a readable §3.1 workflow row`,
+        [`pointer:${row.id}:${arrival.result}`],
+        row.id,
+      );
+    }
+    if (matches.length === 0) {
+      return diagnosticOf(
+        arrival,
+        'RUNTIME.INPUT_INVALID',
+        `work item ${row.id} has no per_result entry declaring result ${JSON.stringify(arrival.result)}`,
+        [`pointer:${row.id}:${arrival.result}`],
+        row.id,
+      );
+    }
+    if (matches.length > 1) {
+      return diagnosticOf(
+        arrival,
+        'AUTHORITY_GAP',
+        `work item ${row.id} has ${matches.length} per_result entries declaring result ${JSON.stringify(arrival.result)} — the destination is ambiguous`,
+        [`pointer:${row.id}:${arrival.result}`],
+        row.id,
+      );
+    }
+    return verifiedGuidanceOf(arrival, row, matches[0].pointer, row.id);
+  }
+
+  // SPV: no L2 work item of its own. The branch + verdict map to the §3.1 WHEN
+  // key only after the live owner closure accepts the verdict.
+  const branch = arrival.scope.validation_scope;
+  if (branch !== 'Map-only' && branch !== 'Plan') {
+    return diagnosticOf(
+      arrival,
+      'RUNTIME.INPUT_INVALID',
+      `spv_result guidance requires a verified Map-only or Plan validation scope, got ${JSON.stringify(branch)}`,
+      ['scope:validation_scope'],
+    );
+  }
+  const allowed: readonly string[] =
+    branch === 'Map-only' ? (SPV_MAP_VERDICTS as readonly string[]) : (SPV_VERDICTS as readonly string[]);
+  if (!allowed.includes(arrival.result)) {
+    return diagnosticOf(
+      arrival,
+      'RUNTIME.INPUT_INVALID',
+      `the SPV ${branch} owner closure no longer declares ${JSON.stringify(arrival.result)} — no destination is guessed`,
+      [`result:${arrival.result}`],
+    );
+  }
+  let when: string;
+  if (arrival.result === 'MAP_READY') {
+    if (branch !== 'Map-only') {
+      return diagnosticOf(
+        arrival,
+        'RUNTIME.INPUT_INVALID',
+        'MAP_READY is not a legal Plan-branch result',
+        ['result:MAP_READY'],
+      );
+    }
+    when = 'MAP_REVIEW_REQUEST';
+  } else if (arrival.result === 'PLAN_READY') {
+    if (branch !== 'Plan') {
+      return diagnosticOf(
+        arrival,
+        'RUNTIME.INPUT_INVALID',
+        'PLAN_READY is not a legal Map-only result',
+        ['result:PLAN_READY'],
+      );
+    }
+    when = 'PLAN_READY';
+  } else if (arrival.result === 'FINDINGS') {
+    when = 'SPV_FINDINGS';
+  } else if (arrival.result === 'BLOCKED') {
+    when = 'SPV_BLOCKED';
+  } else {
+    return diagnosticOf(
+      arrival,
+      'RUNTIME.INPUT_INVALID',
+      `no §3.1 route is declared for SPV result ${JSON.stringify(arrival.result)}`,
+      [`result:${arrival.result}`],
+    );
+  }
+  const pointer = lookupWorkflowPointer(when);
+  if (!pointer.ok) return diagnosticOf(arrival, pointer.code, pointer.message, pointer.missing);
+
+  // A no-work-item receipt may reuse an L2 row ONLY when the route + actual
+  // result uniquely restore one; otherwise the verified kind + scope stay the
+  // display identity and `work_item` is omitted.
+  const rowMatches = WORK_ITEM_ROWS.filter((row) => {
+    if (row.per_result.notApplicable) return false;
+    return row.per_result.entries.some((entry) => {
+      if (entry.target.kind !== 'workflow-row' || entry.target.when !== when) return false;
+      const labels = safeLabelsOf(entry);
+      return labels !== undefined && labels.includes(arrival.result);
+    });
+  });
+  const row = rowMatches.length === 1 ? rowMatches[0] : undefined;
+  const scopeLabel = branch === 'Map-only' ? 'Map-only' : 'Plan';
+  const stageLabel = arrival.scope.stage_id ?? 'unknown-stage';
+  const displayIdentity = `spv_result (${scopeLabel}, ${stageLabel})`;
+  return verifiedGuidanceOf(arrival, row, pointer.row, displayIdentity);
 }
 
 /**
@@ -291,6 +643,14 @@ export function withResultTimeGuidance<T extends object>(
   guidance: ResultTimeGuidance | undefined,
 ): T & { readonly result_time_guidance?: string } {
   return guidance === undefined ? envelope : { ...envelope, result_time_guidance: guidance.sentence };
+}
+
+/** Attach ONE named pointer-gap diagnostic beside the unchanged output keys. */
+export function withResultTimeGuidanceDiagnostic<T extends object>(
+  envelope: T,
+  diagnostic: ResultTimeGuidanceDiagnostic | undefined,
+): T & { readonly result_time_guidance_diagnostic?: ResultTimeGuidanceDiagnostic } {
+  return diagnostic === undefined ? envelope : { ...envelope, result_time_guidance_diagnostic: diagnostic };
 }
 // ---------------------------------------------------------------------------
 // S96-D-T01 — the `next_step` handoff of ONE real operation result

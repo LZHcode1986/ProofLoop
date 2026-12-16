@@ -55,7 +55,9 @@ import {
   readCycleAcceptedStageSupportViews,
   readCyclePlanningEvidenceViews,
   readCycleReviewFindingViews,
+  listCyclePlanningCarrierChain,
 } from '../evidence/flow-evidence-publish';
+import type { CyclePlanningCarrierGeneration, CyclePlanningCarrierRef } from '../evidence/flow-evidence-publish';
 import {
   formatStatusCue,
   projectStatusCues,
@@ -65,8 +67,11 @@ import {
 } from '../mes/status-cue';
 import type { StatusCue } from '../mes/status-cue';
 import { readGitHead } from '../git-source';
+import { acquireTransactionLock, MesTransactionError } from '../mes/transaction';
 import { execFileSync } from 'node:child_process';
 import { CANONICAL_PROJECT_STAGE_MAP_PATH, parseStageMap } from '../vnext/stage-map';
+import { LANE_START_EVENT_KIND } from '../mes/semantic-event-lane';
+import { TASK_START_EVENT_KIND } from '../mes/semantic-event-task-start';
 import type { MesStageMapInput, MesStageMapRow } from '../mes/status';
 // (S82-A-T01 / PO-S82-A-01..A-07) The C3 Planning-window bounded Git-metadata
 // read and its input type — metadata only, threaded into every pure projection.
@@ -117,7 +122,12 @@ import {
   EVIDENCE_PUBLISH_DEFAULT_MODE,
   EVIDENCE_PUBLISH_MODE_VERIFICATION,
 } from '../evidence/flow-evidence-publish';
-import { STAGE_SEQUENCE_STEPS } from './stage-sequence-catalog';
+import {
+  STAGE_SEQUENCE_STEPS,
+  describeFlowRequestShapes,
+  formatFlowShapeRefusalGuidance,
+  resolveFlowShapeRefusalGuidance,
+} from './stage-sequence-catalog';
 import { LaneProgressionError } from '../execute/lane';
 import {
   isW1ProgressionEventKind,
@@ -139,6 +149,7 @@ import {
   rebuildEvidenceBindingViews,
   isOwnerDerivedPlanningRelationView,
   EvidenceBindingError,
+  resolveEvidenceBindingViews,
 } from '../evidence/evidence-binding';
 import { readEvidenceUnit } from '../evidence/flow-evidence-read';
 import { EvidenceError } from '../evidence/flow-evidence';
@@ -1150,13 +1161,50 @@ function arrivingHandoff(
  * unavailable" (the cycle itself is unprovable) and never mistakes the omission
  * for `non-stop`. No `flow_stop` value of any kind is claimed in that case.
  */
+/**
+ * (S123-B-T01 / PO-S123-B-03..B-10; contracts §1.10) Append the ONE
+ * operation-specific shape correction to an ALREADY-REFUSED real request.
+ *
+ * The refusal itself (typed code / order / no-write) stays untouched: this
+ * suffix names the addressed catalog step/branch, its condition, the current
+ * caller-owned field paths, the matching common cause, the operation-specific
+ * correction and the real owner pointer. It never repairs, routes or writes.
+ * A success envelope, an untouched operation, or a refusal with no matching
+ * hint keeps its bytes unchanged.
+ */
+function withFlowShapeRefusalGuidance(
+  envelope: CliEnvelope,
+  command: CliCommand,
+  request: CliRequestInput | Record<string, unknown> | undefined,
+): CliEnvelope {
+  if (envelope.ok || envelope.findings.length === 0) return envelope;
+  if (envelope.findings.some((finding) => finding.message.includes('flow shape correction (read-only'))) return envelope;
+  const record =
+    typeof request === 'object' && request !== null ? (request as Record<string, unknown>) : undefined;
+  const guidance = resolveFlowShapeRefusalGuidance(
+    command.domain,
+    command.operation,
+    record,
+    envelope.findings.map((finding) => finding.message),
+  );
+  if (guidance === undefined) return envelope;
+  const [first, ...rest] = envelope.findings;
+  return {
+    ...envelope,
+    findings: [
+      { ...first, message: `${first.message}\n${formatFlowShapeRefusalGuidance(guidance)}` },
+      ...rest,
+    ],
+  };
+}
+
 function attachHandoffForExecution(
   root: string,
   command: CliCommand,
   request: CliRequestInput,
   envelope: CliEnvelope,
 ): CliEnvelope {
-  if (!envelope.ok) return envelope;
+  if (!envelope.ok) return withFlowShapeRefusalGuidance(envelope, command, request);
   const arriving = arrivingHandoff(command, request, envelope.result);
   if (arriving === undefined) return envelope;
   const flow = readHandoffFlowStop(root);
@@ -2225,9 +2273,13 @@ function withMissingPlanningCarrierDiagnostic(
   if (typeof eventKind !== 'string') return envelope;
   const binding = request.binding;
   if (binding === undefined) return envelope;
-  // An EXPLICIT binding — right or wrong — keeps the entry's ORIGINAL refusal:
-  // the diagnostic only covers "the request did not carry the carrier".
-  if ('evidence_binding' in binding) return envelope;
+  // An EXPLICIT binding keeps the entry's ORIGINAL typed decision and no-write.
+  // The two S123 shapes (a tip-only binding, a binding that drops one
+  // generation's independent PVR) are supplemented AFTER the refusal by the
+  // SAME read-only carrier listing — see `withIncompletePlanningCarrierDiagnostic`.
+  if ('evidence_binding' in binding) {
+    return withIncompletePlanningCarrierDiagnostic(envelope, root, request, binding, eventKind);
+  }
   const [finding] = envelope.findings;
   if (finding.code !== 'MES.BINDING_MISMATCH') return envelope;
   if (!finding.message.startsWith(`semantic event ${eventKind} finds no current accepted Plan generation for stage `)) {
@@ -2244,6 +2296,187 @@ function withMissingPlanningCarrierDiagnostic(
   return {
     ...envelope,
     findings: [{ ...finding, message: `${finding.message}. ${hint}` }],
+  };
+}
+
+/**
+ * (S123-A-T01 / PO-S123-A-01..04) The MISSING-PREDECESSOR / MISSING-SUPPORT
+ * diagnosis of one ALREADY-REFUSED `execute.lane.start` / `execute.task.start`
+ * request that DID carry an explicit `evidence_binding`.
+ *
+ * The refusal itself (typed code, order, no-write) stays exactly where it is:
+ * the write preamble keeps reading ONLY the carriers the request names, and the
+ * succession/support oracle keeps deciding from that read set. What this
+ * supplement answers is the question the refusal wording leaves open — "does
+ * `resulting set` mean MES durable facts only?" — with the ONE read-only carrier
+ * listing of the SAME (stage, cycle): the exact published `plan_acceptance` /
+ * `planning_verification_result` carriers of the chain, tip to root.
+ *
+ * It never widens authorization: a published-but-unnamed carrier is named only
+ * with verified `commit/path/sha256` material the owner itself re-read; a fact
+ * whose carrier this (stage, cycle) does not publish is called exactly that and
+ * NO ref is offered; anything the exact reader refuses (unprovable commit, bad
+ * digest, foreign subject, malformed unit, forged support relation) keeps the
+ * original refusal byte for byte. The listing is diagnostic material for
+ * assembling an EXPLICIT request — never a write input, never a cache.
+ */
+function withIncompletePlanningCarrierDiagnostic(
+  envelope: CliEnvelope,
+  root: string,
+  request: CliRequestInput,
+  binding: Record<string, unknown>,
+  eventKind: string,
+): CliEnvelope {
+  if (eventKind !== LANE_START_EVENT_KIND && eventKind !== TASK_START_EVENT_KIND) return envelope;
+  if (envelope.findings.length !== 1) return envelope;
+  const [finding] = envelope.findings;
+  if (finding.code !== 'MES.BINDING_MISMATCH') return envelope;
+  // The refusal must be the "a named chain step is absent from THIS read set"
+  // shape. Any other BINDING_MISMATCH (stale token, wrong worktree, forged
+  // support target, …) keeps its own text untouched.
+  const missingTargetRefusal =
+    finding.message.includes('cannot resolve accepted-generation tips:') && finding.message.includes('（missing target no-write）');
+  const missingSupportRefusal =
+    finding.message.includes('plan_acceptance verification_result_ref') &&
+    finding.message.includes('does not resolve to a durable planning_verification_result fact');
+  if (!missingTargetRefusal && !missingSupportRefusal) return envelope;
+  let parsed: ReturnType<typeof parseEvidenceBinding>;
+  try {
+    parsed = parseEvidenceBinding(binding.evidence_binding);
+  } catch {
+    // An unparseable explicit binding is the entry's own typed refusal.
+    return envelope;
+  }
+  if (!('stage_id' in parsed.subject)) return envelope;
+  const stageId = parsed.subject.stage_id;
+  const cycle = parsed.subject.delivery_cycle_id;
+  const requestStage = diagnosticStageIdOf(request.payload ?? {});
+  if (requestStage !== undefined && requestStage !== stageId) return envelope;
+  const authorityRefs = Array.isArray(binding.authority_refs)
+    ? binding.authority_refs.filter((ref): ref is string => typeof ref === 'string')
+    : [];
+  if (authorityRefs.length === 0) return envelope;
+  // The request's OWN read set, through the SAME exact reader the writer used:
+  // an unreadable / untrusted / foreign carrier throws and keeps the refusal.
+  let boundViews: readonly MesFactEnvelope[];
+  try {
+    boundViews = resolveEvidenceBindingViews(root, parsed, authorityRefs);
+  } catch {
+    return envelope;
+  }
+  let chain: ReturnType<typeof listCyclePlanningCarrierChain>;
+  try {
+    chain = listCyclePlanningCarrierChain(root, () => readGitHead(root), stageId, cycle, authorityRefs);
+  } catch {
+    return envelope;
+  }
+  if (!chain.ok || chain.read.generations.length === 0) return envelope;
+  const byPa = new Map(chain.read.generations.map((generation) => [generation.pa_fact_id, generation] as const));
+  const boundIds = new Set(boundViews.map((fact) => fact.fact_id));
+  const referencedByBound = new Set(
+    boundViews
+      .filter((fact) => fact.fact_kind === 'plan_acceptance')
+      .map((fact) => fact.supersedes_plan_acceptance_ref)
+      .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0),
+  );
+  const boundTips = boundViews.filter(
+    (fact) => fact.fact_kind === 'plan_acceptance' && !referencedByBound.has(fact.fact_id),
+  );
+  // The generation THIS request aimed at is its own bound tip; the published tip
+  // is only the fallback when the request named no unique PA (never a semantic
+  // input — the diagnosis only explains the refusal the request itself caused).
+  const startId = boundTips.length === 1 ? boundTips[0].fact_id : chain.read.generations[0].pa_fact_id;
+  const start = byPa.get(startId);
+  if (start === undefined) return envelope;
+  const walked: CyclePlanningCarrierGeneration[] = [];
+  const missingPa: CyclePlanningCarrierGeneration[] = [];
+  const missingPvr: CyclePlanningCarrierGeneration[] = [];
+  const unresolved: { readonly kind: 'plan_acceptance' | 'planning_verification_result'; readonly fact_id: string; readonly pa_fact_id?: string }[] = [];
+  const seen = new Set<string>();
+  let cursor: CyclePlanningCarrierGeneration | undefined = start;
+  while (cursor !== undefined) {
+    if (seen.has(cursor.pa_fact_id)) return envelope;
+    seen.add(cursor.pa_fact_id);
+    walked.push(cursor);
+    if (!boundIds.has(cursor.pa_fact_id)) {
+      if (cursor.pa_carriers.length === 0) unresolved.push({ kind: 'plan_acceptance', fact_id: cursor.pa_fact_id });
+      else missingPa.push(cursor);
+    }
+    const pvr = cursor.verification_result_ref;
+    if (pvr !== undefined && !boundIds.has(pvr)) {
+      if (cursor.pvr_carriers.length === 0) unresolved.push({ kind: 'planning_verification_result', fact_id: pvr, pa_fact_id: cursor.pa_fact_id });
+      else missingPvr.push(cursor);
+    }
+    if (cursor.predecessor === null) break;
+    const next = byPa.get(cursor.predecessor);
+    if (next === undefined) {
+      unresolved.push({ kind: 'plan_acceptance', fact_id: cursor.predecessor });
+      break;
+    }
+    cursor = next;
+  }
+  // Tie the supplement to the ACTUAL refusal: the entry must have named at
+  // least one of the facts this chain walk found missing / unprovable.
+  const missingIds = [...missingPa.map((g) => g.pa_fact_id), ...missingPvr.map((g) => g.verification_result_ref as string), ...unresolved.map((entry) => entry.fact_id)];
+  if (!missingIds.some((factId) => finding.message.includes(JSON.stringify(factId)))) return envelope;
+  const refText = (ref: CyclePlanningCarrierRef): string => `${ref.commit}:${ref.path} sha256=${ref.sha256}`;
+  const carrierText = (refs: readonly CyclePlanningCarrierRef[]): string =>
+    refs.length === 0 ? 'no verified carrier' : refs.map(refText).join(', ');
+  const sentences: string[] = [
+    'missing-planning-carrier diagnosis (read-only; authorizes no write): the resulting set of this write is the durable facts ∪ the exact Evidence carriers that evidence_binding.evidence_refs names — a published Planning carrier this request did not name is missing from that set, which is never evidence that MES did not persist it',
+  ];
+  for (const generation of missingPa) {
+    sentences.push(
+      generation.pa_fact_id === startId
+        ? `missing plan_acceptance generation "${generation.pa_fact_id}"`
+        : `missing predecessor plan_acceptance generation "${generation.pa_fact_id}"`,
+    );
+  }
+  for (const generation of missingPvr) {
+    sentences.push(
+      `missing support planning_verification_result "${generation.verification_result_ref as string}" of plan_acceptance generation "${generation.pa_fact_id}"`,
+    );
+  }
+  for (const entry of unresolved) {
+    const subject =
+      entry.kind === 'plan_acceptance'
+        ? `predecessor plan_acceptance generation "${entry.fact_id}"`
+        : `support planning_verification_result "${entry.fact_id}" of plan_acceptance generation "${entry.pa_fact_id as string}"`;
+    sentences.push(
+      `the ${subject} is not provided by any published carrier of this (stage, cycle) — no exact ref is offered because none is verified; use this Stage/cycle's read-only published Planning carrier listing before resending`,
+    );
+  }
+  const missingRefs: CyclePlanningCarrierRef[] = [];
+  const seenRefs = new Set<string>();
+  const offer = (refs: readonly CyclePlanningCarrierRef[]): void => {
+    for (const ref of refs) {
+      const key = `${ref.commit}:${ref.path}`;
+      if (seenRefs.has(key)) continue;
+      seenRefs.add(key);
+      missingRefs.push(ref);
+    }
+  };
+  for (const generation of walked) {
+    if (missingPa.includes(generation)) offer(generation.pa_carriers);
+    if (missingPvr.includes(generation)) offer(generation.pvr_carriers);
+  }
+  if (missingRefs.length > 0) {
+    sentences.push(`missing evidence_binding.evidence_refs [${missingRefs.map(refText).join('; ')}]`);
+  }
+  sentences.push(
+    `published carrier chain of (stage "${stageId}", cycle "${cycle}") from tip to root — every generation's plan_acceptance carrier and its planning_verification_result support carrier must be named: ${walked
+      .map(
+        (generation, index) =>
+          `${index === 0 ? '[tip]' : '[predecessor]'} plan_acceptance "${generation.pa_fact_id}" carrier ${carrierText(generation.pa_carriers)} -> planning_verification_result "${generation.verification_result_ref as string}" carrier ${carrierText(generation.pvr_carriers)}`,
+      )
+      .join('; ')}`,
+  );
+  sentences.push(
+    'resend the SAME request with exactly those missing refs added to evidence_binding.evidence_refs (subject and every other member unchanged) — a read-only carrier listing authorizes no write',
+  );
+  return {
+    ...envelope,
+    findings: [{ ...finding, message: `${finding.message}. ${sentences.join('. ')}` }],
   };
 }
 
@@ -2528,6 +2761,20 @@ export function proofloopCli(
   if (parsed.version) {
     emitEnvelope(okEnvelope(command, { version: PROOFLOOP_RUNTIME_VERSION }));
     return CLI_EXIT.OK;
+  }
+
+  // (S123-B-T01 / contracts §1.10) `--catalog` is the read-only flow quick
+  // reference of the EXISTING `shape query` operation only. Every other entry
+  // refuses the declared flag typed instead of silently ignoring it.
+  if (parsed.catalog === true && !(command.domain === 'shape' && command.operation === 'query')) {
+    emitEnvelope(
+      errorEnvelope(
+        command,
+        'RUNTIME.INPUT_INVALID',
+        'only "proofloop shape query --catalog" accepts --catalog; it is the read-only flow request-shape quick reference',
+      ),
+    );
+    return CLI_EXIT.BLOCKED;
   }
 
   // status: the ONLY read-only top-level observation entry. It is handled
@@ -2989,16 +3236,18 @@ export function proofloopCli(
   // boundary selection and all recovery decisions.
   if (domain === 'boundary') {
     // (S96-D-T01 / PO-S96-D-01) The accepted result carries the ACTIVE handoff.
+    // (S125-B-T01 / PO-S125-B-02) every boundary close runs under the ONE
+    // public dispatch-level main-repository write lock (re-read baseline).
     const envelope = attachHandoffForExecution(
       root,
       command,
       requestValidation.request,
-      runBoundaryDomain(root, command, requestValidation.request, {
+      withMainWriteSerialization(root, command, () => runBoundaryDomain(root, command, requestValidation.request, {
         // (S100-D-T02 / PO-S100-D-02) `boundary close slice-output` carries the
         // pre-freeze durable CV PASS precondition, judged over THIS SAME read set
         // (the status input composition is invoked at most once per close).
         currentStatusFacts: () => readStatusClosureInput(root, undefined).facts,
-      }),
+      })),
     );
     emitEnvelope(envelope);
     return cliExitForEnvelope(envelope);
@@ -3010,11 +3259,13 @@ export function proofloopCli(
   // precheck / staged apply / commit / post-commit). Brain still owns the
   // ready (CV PASS + durable candidate ref) and all recovery decisions.
   if (domain === 'integration') {
+    // (S125-B-T01 / PO-S125-B-02) `integration apply` runs under the SAME
+    // public dispatch-level main-repository write lock (re-read baseline).
     const envelope = attachHandoffForExecution(
       root,
       command,
       requestValidation.request,
-      runIntegrationDomain(root, command, requestValidation.request),
+      withMainWriteSerialization(root, command, () => runIntegrationDomain(root, command, requestValidation.request)),
     );
     emitEnvelope(envelope);
     return cliExitForEnvelope(envelope);
@@ -3110,6 +3361,33 @@ export function proofloopCli(
   // shape rendered from the surface owner constants — no MES/Git/file access,
   // no route, no next action, no dispatch, no durable effect.
   if (domain === 'shape') {
+    if (parsed.catalog === true) {
+      // (S123-B-T01 / contracts §1.10) ONE read from the existing catalog:
+      // Execute → 收口, in catalog order, with the owner-resolved fields,
+      // conditions, common rejection causes and owner pointers. Read-only.
+      if (parsed.requestPath !== undefined || parsed.jsonInput !== undefined) {
+        const refusal = errorEnvelope(
+          command,
+          'RUNTIME.INPUT_INVALID',
+          'shape query --catalog is the bare flow request-shape quick reference and accepts no request input',
+        );
+        emitEnvelope(refusal);
+        return cliExitForEnvelope(refusal);
+      }
+      const reference = describeFlowRequestShapes();
+      if (!reference.ok || reference.reference === undefined) {
+        const refusal = errorEnvelope(
+          command,
+          reference.code ?? 'RUNTIME.INPUT_INVALID',
+          reference.message ?? 'the flow request-shape quick reference could not be resolved',
+        );
+        emitEnvelope(refusal);
+        return cliExitForEnvelope(refusal);
+      }
+      const envelope = okEnvelope(command, reference.reference);
+      emitEnvelope(envelope);
+      return CLI_EXIT.OK;
+    }
     const envelope = runShapeDomain(command, requestValidation.request);
     emitEnvelope(envelope);
     return cliExitForEnvelope(envelope);
@@ -3149,6 +3427,75 @@ export function proofloopCli(
     ),
   );
   return CLI_EXIT.BLOCKED;
+}
+
+
+/**
+ * (S125-B-T01 / PO-S125-B-02, revised) The ONE main-repository write
+ * serialization point of the public dispatch layer. It consumes the EXISTING
+ * per-canonical-root transaction lock (`mes/transaction.ts#acquireTransactionLock`:
+ * same owner, same path formula, same discipline) — this shell never opens,
+ * copies or re-implements a second lock, and never adds a second code family.
+ *
+ * The baseline is RE-READ after the lock is taken (a pre-lock reading is never
+ * trusted): a HEAD move or a newly-appearing dirty path while waiting for the
+ * lock is a typed no-write. When uncontended the pre/post readings are equal by
+ * construction, so every existing domain outcome stays byte-identical.
+ */
+function withMainWriteSerialization(root: string, command: CliCommand, run: () => CliEnvelope): CliEnvelope {
+  const snapshot = (): { head: string; dirty: string } => ({
+    head: readGitHead(root),
+    dirty: execFileSync('git', ['status', '--porcelain=v1', '--untracked-files=all'], { cwd: root, encoding: 'utf8' }),
+  });
+  let before: { head: string; dirty: string } | undefined;
+  try {
+    before = snapshot();
+  } catch {
+    // A read-only baseline probe failure is not this guard's refusal: the
+    // domain's own typed Git failures own that surface.
+    before = undefined;
+  }
+  let releaseMainWriteSerialization: () => void;
+  try {
+    releaseMainWriteSerialization = acquireTransactionLock(root);
+  } catch (error) {
+    // The EXISTING transaction owner's own held / owner-dead / unreadable-lock
+    // refusal keeps its existing public surface (`MES.RUNTIME_FAILURE`) and its
+    // own message; this shell never invents a second lock code.
+    if (error instanceof MesTransactionError) {
+      return errorEnvelope(command, 'MES.RUNTIME_FAILURE', errorMessage(error));
+    }
+    throw error;
+  }
+  try {
+    if (before !== undefined) {
+      let after: { head: string; dirty: string } | undefined;
+      try {
+        after = snapshot();
+      } catch {
+        after = undefined;
+      }
+      if (after !== undefined) {
+        if (after.head !== before.head) {
+          return errorEnvelope(
+            command,
+            'MES.RUNTIME_FAILURE',
+            `the main-repository baseline moved while the write lock was being acquired (HEAD ${before.head} → ${after.head}) — the request is refused on the re-read baseline, zero write`,
+          );
+        }
+        if (before.dirty === '' && after.dirty !== '') {
+          return errorEnvelope(
+            command,
+            'MES.RUNTIME_FAILURE',
+            `a main-repository write appeared while the write lock was being acquired (${after.dirty.trim().split('\n').slice(0, 5).join('; ')}) — the request is refused on the re-read baseline, zero write`,
+          );
+        }
+      }
+    }
+    return run();
+  } finally {
+    releaseMainWriteSerialization();
+  }
 }
 
 if (require.main === module) {

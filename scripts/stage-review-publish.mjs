@@ -104,17 +104,28 @@ const failUsage = (message) => emit({ ok: false, findings: [{ code: `${CODE}.USA
 const rootFlag = valueOf('--root');
 const canonicalRootFlag = valueOf('--canonical-root');
 const jsonFlag = valueOf('--json');
-const requestFlag = valueOf('--request');
-const envelopeJsonFlag = valueOf('--envelope-json');
-const envelopeFlag = valueOf('--envelope');
+const requestFlag = valueOf('--request') ?? valueOf('--request-json');
+const envelopeJsonFlag = valueOf('--envelope-json') ?? valueOf('--review-envelope-json');
+const envelopeFlag = valueOf('--envelope') ?? valueOf('--review-envelope') ?? valueOf('--envelope-file');
+const prepareFlag = argv.includes('--prepare');
+const checkEnvelopeFlag = argv.includes('--check-envelope') || argv.includes('--self-check') || argv.includes('--check') || argv.includes('--validate-envelope') || argv.includes('--review-self-check');
+const readonlyMode = prepareFlag || checkEnvelopeFlag;
+const hasEnvelopeInput = envelopeJsonFlag !== undefined || envelopeFlag !== undefined;
+const selfCheckMode = checkEnvelopeFlag || (prepareFlag && hasEnvelopeInput);
 
 if (jsonFlag !== undefined && requestFlag !== undefined) failUsage('pass exactly ONE of --json / --request');
-if (jsonFlag === undefined && requestFlag === undefined) {
-  failUsage("usage: node scripts/stage-review-publish.mjs (--json '<request>' | --request <json>) (--envelope-json '<envelope>' | --envelope <json>) --canonical-root <root> [--root <project-root>]");
+if (!readonlyMode) {
+  if (jsonFlag === undefined && requestFlag === undefined) {
+    failUsage("usage: node scripts/stage-review-publish.mjs (--json '<request>' | --request <json>) (--envelope-json '<envelope>' | --envelope <json>) --canonical-root <root> [--root <project-root>]");
+  }
+  if (envelopeJsonFlag !== undefined && envelopeFlag !== undefined) failUsage('pass exactly ONE of --envelope-json / --envelope');
+  if (envelopeJsonFlag === undefined && envelopeFlag === undefined) {
+    failUsage("the Stage Reviewer's review_result_envelope is required (--envelope-json '<json>' | --envelope <root-relative-json>)");
+  }
 }
-if (envelopeJsonFlag !== undefined && envelopeFlag !== undefined) failUsage('pass exactly ONE of --envelope-json / --envelope');
-if (envelopeJsonFlag === undefined && envelopeFlag === undefined) {
-  failUsage("the Stage Reviewer's review_result_envelope is required (--envelope-json '<json>' | --envelope <root-relative-json>)");
+if (checkEnvelopeFlag) {
+  if (envelopeJsonFlag !== undefined && envelopeFlag !== undefined) failUsage('pass exactly ONE of --envelope-json / --envelope');
+  if (!hasEnvelopeInput) failUsage("the Reviewer self-check requires the review_result_envelope (--envelope-json '<json>' | --envelope <root-relative-json>)");
 }
 
 const root = path.resolve(rootFlag === undefined ? process.cwd() : rootFlag);
@@ -141,25 +152,28 @@ const parseJson = (text, label) => {
   }
 };
 
-const request = parseJson(readFlagPayload(jsonFlag, requestFlag, 'the publish request'), 'the publish request');
-const envelopeInput = parseJson(readFlagPayload(envelopeJsonFlag, envelopeFlag, 'the Review envelope'), 'the Review envelope');
+const request = parseJson(readonlyMode ? (jsonFlag === undefined && requestFlag === undefined ? '{}' : readFlagPayload(jsonFlag, requestFlag, 'the prepare/check request')) : readFlagPayload(jsonFlag, requestFlag, 'the publish request'), readonlyMode ? 'the prepare/check request' : 'the publish request');
+const envelopeInput = readonlyMode && !selfCheckMode ? undefined : parseJson(readFlagPayload(envelopeJsonFlag, envelopeFlag, 'the Review envelope'), 'the Review envelope');
 
 if (typeof request !== 'object' || request === null || Array.isArray(request)) {
   failUsage('the publish request must be the closed evidence publish object');
 }
-if (Object.prototype.hasOwnProperty.call(request, 'review_report')) {
-  refuse(
-    'REQUEST_INVALID',
-    'preflight',
-    'the publish request must NOT carry review_report: the artifact has exactly ONE writer (the Stage Reviewer) and exactly ONE source (the controlled review-report.json file) — a request-carried copy would be a second, forgeable source',
-  );
-}
-if (request.family !== 'review') {
-  refuse('REQUEST_INVALID', 'preflight', `this entry publishes the review family only (received family ${JSON.stringify(request.family)})`);
-}
 const subject = request.subject;
-if (typeof subject !== 'object' || subject === null || subject.kind !== 'stage') {
-  refuse('REQUEST_INVALID', 'preflight', `the publish subject must be the closed stage subject (received ${JSON.stringify(subject)}) — the report artifact is addressed by stage + cycle`);
+if (!readonlyMode) {
+  if (Object.prototype.hasOwnProperty.call(request, 'review_report')) {
+    refuse(
+      'REQUEST_INVALID',
+      'preflight',
+      'the publish request must NOT carry review_report: the artifact has exactly ONE writer (the Stage Reviewer) and exactly ONE source (the controlled review-report.json file) — a request-carried copy would be a second, forgeable source',
+    );
+  }
+  if (request.family !== 'review') {
+    refuse('REQUEST_INVALID', 'preflight', `this entry publishes the review family only (received family ${JSON.stringify(request.family)})`);
+  }
+
+  if (typeof subject !== 'object' || subject === null || subject.kind !== 'stage') {
+    refuse('REQUEST_INVALID', 'preflight', `the publish subject must be the closed stage subject (received ${JSON.stringify(subject)}) — the report artifact is addressed by stage + cycle`);
+  }
 }
 
 // ── runtime modules (resolved from THIS script's own repository) ───────────
@@ -169,6 +183,7 @@ const RUNTIME_MODULES = {
   'envelope/review-envelope': path.join(scriptRoot, 'packages', 'runtime', 'dist', 'envelope', 'review-envelope.js'),
   'mes/accepted-plan-reader': path.join(scriptRoot, 'packages', 'runtime', 'dist', 'mes', 'accepted-plan-reader.js'),
   'evidence/flow-evidence-publish': path.join(scriptRoot, 'packages', 'runtime', 'dist', 'evidence', 'flow-evidence-publish.js'),
+  'evidence/stage-review-materials': path.join(scriptRoot, 'packages', 'runtime', 'dist', 'evidence', 'stage-review-materials.js'),
 };
 for (const [label, modulePath] of Object.entries(RUNTIME_MODULES)) {
   if (!fs.existsSync(modulePath)) {
@@ -184,6 +199,7 @@ const reviewReportModule = await importModule('evidence/review-report');
 const reviewEnvelopeModule = await importModule('envelope/review-envelope');
 const acceptedPlanReaderModule = await importModule('mes/accepted-plan-reader');
 const publishModule = await importModule('evidence/flow-evidence-publish');
+const stageReviewMaterialsModule = await importModule('evidence/stage-review-materials');
 
 const { reviewReportPath, validateReviewReport, serializeReviewReport, assertReviewReportMatchesEnvelope, assertReviewReportAcceptable } =
   reviewReportModule;
@@ -212,6 +228,101 @@ const tryGitBlob = (commit, rootRelativePath) => {
   }
 };
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
+
+// ── --prepare: readonly Stage Review materials derivation (never writes) ──
+// ── Reviewer self-check (read-only, same Plan/evidence derivation) ──────
+if (selfCheckMode) {
+  let checkedEnvelope;
+  try {
+    checkedEnvelope = reviewEnvelopeModule.validateReviewEnvelope(envelopeInput);
+  } catch (error) {
+    refuse('ENVELOPE_INVALID', 'envelope', `the review_result_envelope is not closed (${error instanceof Error ? error.message : String(error)})`);
+  }
+  let planBasisInput;
+  if (Array.isArray(request.basis)) {
+    const matches = request.basis.filter(
+      (entry) =>
+        entry !== null && typeof entry === 'object' &&
+        entry.path === checkedEnvelope.planRef &&
+        typeof entry.ref === 'string' && typeof entry.sha256 === 'string',
+    );
+    if (matches.length === 1) {
+      planBasisInput = { ref: matches[0].ref, path: matches[0].path, sha256: matches[0].sha256 };
+    }
+  }
+  if (planBasisInput === undefined) {
+    const candidatePlan = request.plan ?? request.plan_basis ?? request.planBasis ?? request.accepted_plan;
+    if (candidatePlan !== null && typeof candidatePlan === 'object' && !Array.isArray(candidatePlan) &&
+        candidatePlan.path === checkedEnvelope.planRef &&
+        typeof candidatePlan.ref === 'string' && typeof candidatePlan.sha256 === 'string') {
+      planBasisInput = { ref: candidatePlan.ref, path: candidatePlan.path, sha256: candidatePlan.sha256 };
+    }
+  }
+  const requestSubject = request.subject !== null && typeof request.subject === 'object' && !Array.isArray(request.subject)
+    ? request.subject
+    : undefined;
+  const deliveryCycleId =
+    typeof request.delivery_cycle_id === 'string' ? request.delivery_cycle_id
+      : typeof request.deliveryCycleId === 'string' ? request.deliveryCycleId
+        : typeof request.cycle === 'string' ? request.cycle
+          : typeof request.cycle_id === 'string' ? request.cycle_id
+            : requestSubject && typeof requestSubject.delivery_cycle_id === 'string' ? requestSubject.delivery_cycle_id
+              : requestSubject && typeof requestSubject.cycle_id === 'string' ? requestSubject.cycle_id
+                : undefined;
+  let checked;
+  try {
+    checked = stageReviewMaterialsModule.validateReviewEnvelopeAgainstCurrentState({
+      gitRoot,
+      deliveryCycleId,
+      plan: planBasisInput,
+      envelope: checkedEnvelope,
+    });
+  } catch (error) {
+    refuse('OBLIGATION_COVERAGE', 'obligations', `Reviewer self-check failed closed (${error instanceof Error ? error.message : String(error)})`);
+  }
+  if (!checked.ok) {
+    refuse(checked.code ?? 'OBLIGATION_COVERAGE', 'obligations', checked.message ?? 'Reviewer self-check failed', checked.detail ?? {});
+  }
+  emit(
+    {
+      ok: true,
+      result: {
+        mode: 'self-check',
+        envelope: checkedEnvelope,
+        materials: checked.materials,
+        obligation_evidence: checked.materials?.obligations ?? [],
+      },
+    },
+    EXIT_OK,
+  );
+}
+
+if (prepareFlag) {
+  if (typeof request !== 'object' || request === null || Array.isArray(request)) {
+    failUsage('the prepare request must be a JSON object');
+  }
+  try {
+    const derived = stageReviewMaterialsModule.prepareStageReviewMaterials(request, { gitRoot });
+    emit(
+      {
+        ok: true,
+        result: {
+          materials: derived.materials,
+          review_materials: derived.materials,
+          slice_evidence_refs: derived.slice_evidence_refs,
+          expected_obligation_refs: derived.expected_obligation_refs,
+          plan: derived.plan,
+        },
+      },
+      EXIT_OK,
+    );
+  } catch (error) {
+    if (error && typeof error.code === 'string' && error.code.length > 0) {
+      refuse(error.code, 'materials', error instanceof Error ? error.message : String(error), error.detail ?? {});
+    }
+    refuse('REVIEW_MATERIALS_REFUSED', 'materials', error instanceof Error ? error.message : String(error));
+  }
+}
 
 // The canonical project root is an ADDRESSING input of the publish admission
 // (never authority): the same env locator the public CLI reads, overridable by
@@ -348,6 +459,33 @@ if (duplicates.length > 0 || missing.length > 0 || extra.length > 0) {
   );
 }
 
+// (S130-A-T02) the envelope's per-obligation evidence table must ALSO cover
+// the accepted Plan's full canonical PO / Seam set one-to-one (独立于 B2 强制点表).
+const evidenceEntries = Array.isArray(envelope.obligation_evidence) ? envelope.obligation_evidence : [];
+const evidenceAddresses = evidenceEntries
+  .map((entry) => (entry !== null && typeof entry === 'object' ? entry.obligation_ref : undefined))
+  .filter((value) => typeof value === 'string');
+const evidenceCounts = new Map();
+for (const address of evidenceAddresses) evidenceCounts.set(address, (evidenceCounts.get(address) ?? 0) + 1);
+const evidenceDuplicates = [...evidenceCounts].filter(([, count]) => count > 1).map(([address]) => address);
+const evidenceMissing = canonicalAddresses.filter((address) => !evidenceCounts.has(address));
+const evidenceExtra = evidenceAddresses.filter((address) => !canonicalAddresses.includes(address));
+if (evidenceAddresses.length !== canonicalAddresses.length || evidenceDuplicates.length > 0 || evidenceMissing.length > 0 || evidenceExtra.length > 0) {
+  refuse(
+    'OBLIGATION_COVERAGE',
+    'obligations',
+    [
+      `the envelope obligation_evidence table is not a one-to-one cover of the accepted Plan's ${canonicalAddresses.length} canonical PO / Seam addresses`,
+      evidenceMissing.length > 0 ? `missing: ${evidenceMissing.join(', ')}` : '',
+      evidenceExtra.length > 0 ? `not an address of this Plan: ${evidenceExtra.join(', ')}` : '',
+      evidenceDuplicates.length > 0 ? `repeated: ${evidenceDuplicates.join(', ')}` : '',
+    ]
+      .filter((part) => part.length > 0)
+      .join('; '),
+    { missing: evidenceMissing, extra: evidenceExtra, duplicates: evidenceDuplicates },
+  );
+}
+
 // ── 5) the reviewed integrated basis must still be the current one ─────────
 const head = gitText(['rev-parse', 'HEAD']).trim();
 let snapshotCommit;
@@ -372,6 +510,30 @@ if (snapshotCommit !== head) {
       'basis',
       `the review bound integrated snapshot ${JSON.stringify(snapshotCommit)} but the current integrated basis is ${JSON.stringify(head)} and no matching artifact of this review is deployed there — the integrated basis moved after the review, so the PASS has expired (re-dispatch the Stage Review on the current snapshot)`,
     );
+  }
+}
+
+// ── 5b) current accepted evidence attribution + gap/PASS closure ─────────
+{
+  const deriveSnapshotRef = envelope.execution_mode === 'NORMAL' ? head : envelope.reviewSnapshotRef;
+  let checked;
+  try {
+    checked = stageReviewMaterialsModule.validateReviewEnvelopeAgainstCurrentState({
+      gitRoot,
+      deliveryCycleId: subject.delivery_cycle_id,
+      plan: { ref: planBasis.ref, path: planBasis.path, sha256: planBasis.sha256 },
+      envelope: { ...envelope, reviewSnapshotRef: deriveSnapshotRef },
+    });
+  } catch (error) {
+    refuse(
+      'OBLIGATION_COVERAGE',
+      'obligations',
+      `the review obligation_evidence could not be verified against the current accepted Plan and evidence (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  if (!checked.ok) {
+    const code = checked.code === undefined ? 'OBLIGATION_COVERAGE' : checked.code;
+    refuse(code, 'obligations', checked.message ?? 'the review obligation_evidence does not match the current accepted evidence', checked.detail ?? {});
   }
 }
 

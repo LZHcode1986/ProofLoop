@@ -10,12 +10,12 @@
 | `worker` | `continuation` | 同一 Slice lane 内执行被投影的 current Task，必要时 bounded repair；`MES_MAINTENANCE` 下只交付 Git/Link evidence，不写 MES |
 | `prototype` | `continuation` | 同一 Prototype/Hard Part 绑定下继续，必要时调用 Researcher |
 | `code-verifier` | `review-loop` | Slice 独立初审、finding、repair 后有界复查；`MES_MAINTENANCE` 下 evidence-only CV |
-| `stage-plan-verifier` | `review-loop` | candidate Plan 与 referenced Map entry 独立验证；Plan 或 Map material revision 时 fresh full initial |
+| `stage-plan-verifier` | `review-loop` | candidate Plan 与 referenced Map entry 独立验证；Plan 或 Map 修订默认由同一 SPV 做 bounded recheck，仅 reset 三条才 fresh full initial |
 | `stage-reviewer` | `review-loop` | normal Stage 三轴初审、repair 后复查或 reset；`MES_MAINTENANCE` 下 evidence-only maintenance Review |
 <!-- /dup:lc-s1-table -->
 `planner` 是第八个 Role Skill（Planning dispatch 的 runtime label），使用
 `continuation`。Planning 的 candidate Plan 在接纳前不要求
-accepted Plan；SPV 严格绑定 candidate Plan + referenced Map entry + Authority + exact candidate Git tuple，任何 Plan 或 Map material revision，或 candidate Plan / referenced Map entry / Authority / Git tuple 变化都要求新的 SPV fresh full initial 验证。
+accepted Plan；SPV 严格绑定 candidate Plan + referenced Map entry + Authority + exact candidate Git tuple。Plan 或 Map 修订，或 tuple 任一要素变化后，默认由同一 SPV 在新 tuple 上做 bounded recheck 并针对当前 tuple 新出具结论；仅 reset 三条（`.agents/contracts/brain/automation/planning.md` §2.3）才要求 fresh full initial 验证。
 
 <!-- dup:lc-s2-table -->
 ## 2. Branch-scoped validation
@@ -54,7 +54,7 @@ Only a Brain-confirmed real `USER_DECISION_REQUIRED` creates a local human pause
 - finding disposition 验证当前 Authority、Plan、scope 和 code reality；
 - Integration 验证当前 Git/current binding；
 - recovery 重建受影响 canonical Authority/适用 Plan、可靠接纳成果与证据及 binding（可信 MES facts 参与追溯）；
-- Plan 或 Map material revision，或 candidate Plan + referenced Map entry + Authority + exact candidate Git tuple 发生任何变化，SPV 对新 tuple 执行 fresh full initial；
+- Plan 或 Map 修订，或 candidate Plan + referenced Map entry + Authority + exact candidate Git tuple 发生任何变化，默认由同一 SPV 在新 tuple 上做 bounded recheck，仅 reset 三条才 fresh full initial；
 - Worker 每个 Task 的 JIT Read Set 由 Brain 按 Execute Flow Contract 每个 Step 投影，Worker 只消费。
 
 <!-- dup:lc-s3-matrix -->
@@ -71,7 +71,7 @@ Only a Brain-confirmed real `USER_DECISION_REQUIRED` creates a local human pause
 | Execute Flow Contract（`MES_MAINTENANCE`） | maintenance branch：全部 evidence-only Slice lifecycle 到 maintenance Review | dependency-ready Slice lane；Worker/CV/Integration/cleanup 均按 maintenance binding 继续 | Brain 接纳全部 maintenance Review evidence，且无 pending Slice/repair/recovery；随后进入 controlled-recovery decision，不写 MES | recovery tuple、Plan/Authority/Git basis、quarantine 或 Brain authorization 失效 |
 | `prototype` | Prototype continuation 或 Researcher detour 期间 | technical result 后 Prototype basis 仍 current | legal terminal technical Result 被接纳 | binding、identity 或 snapshot 失效 |
 | `code-verifier` | finding → repair/recheck 全程 | bounded repair 后，在同一 review basis 下继续；`MES_MAINTENANCE` 保持 frozen/forensic/audit + live Git basis | Brain 接纳 CV PASS 且 candidate ref durable，达到对应 mode 的 `READY_TO_INTEGRATE`，且无 pending repair/recheck；maintenance PASS 只形成 evidence，不写 MES；或显式 cancel/reset/binding invalidation | binding、identity、review basis 或 maintenance tuple 失效 |
-| `stage-plan-verifier` | 当前 candidate verification cycle | Plan 或 Map material revision 仅复用 transport identity，必须对新 tuple（candidate Plan + referenced Map entry + Authority + exact candidate Git basis）fresh full initial | Brain 接纳 `PLAN_READY` 并建立 accepted Plan | binding、identity、referenced Map entry 或 candidate tuple 失效 |
+| `stage-plan-verifier` | 当前 candidate verification cycle | Plan 或 Map 修订后由同一 SPV 在新 tuple（candidate Plan + referenced Map entry + Authority + exact candidate Git basis）上做 bounded recheck；仅 reset 三条才 fresh full initial | Brain 接纳 `PLAN_READY` 并建立 accepted Plan | binding、identity、referenced Map entry 或 candidate tuple 失效 |
 | `stage-reviewer` | normal Stage 或 maintenance evidence review 的 finding → repair → recheck 全程 | repair 后的 bounded recheck；maintenance 绑定 Git evidence + frozen/forensic/audit | normal `STAGE_ACCEPTED` 被 Brain 接纳，或 maintenance Review evidence 被 Brain 接纳且不写 MES | binding、identity、review basis 或 maintenance tuple 失效 |
 <!-- /dup:lc-s3-matrix -->
 
@@ -148,7 +148,7 @@ Planner continuation 绑定同一语义 Planning basis：
 
 SPV 与 Planner continuation 严格解耦，不享有语义宽容度。SPV 严格绑定四元组：
 `candidate Thin Plan + referenced Project Stage Map entry (at same Git basis) + canonical Authority verification basis + exact candidate Git basis`。
-Plan 或 Map material revision，以及上述 tuple 中任一要素的变化，都必须对新 tuple 执行 fresh full initial 验证；同一 SPV Agent 只可作为 transport convenience 继续，严禁复用旧 verdict 或执行增量复查。若 candidate Plan 缺失 `project_stage_map_ref`、在同一 Git basis 下无法重建 referenced Map entry，或 Map entry 与 candidate Plan 语义矛盾，SPV 必须判为 fail closed / BLOCKED。
+Plan 或 Map 修订，以及上述 tuple 中任一要素的变化，默认由同一 SPV 在新 tuple 上做 bounded recheck（可重开任意检查面、不得只核差异、结论须针对当前 tuple 新出具），仅 reset 三条才执行 fresh full initial 验证；不得复用旧 verdict。若 candidate Plan 缺失 `project_stage_map_ref`、在同一 Git basis 下无法重建 referenced Map entry，或 Map entry 与 candidate Plan 语义矛盾，SPV 必须判为 fail closed / BLOCKED。
 
 ### 5.3 Prototype 与 Researcher
 
@@ -198,9 +198,9 @@ Repair owner 完成修复后，Brain 只重读本次 recheck 所需的 Git、Res
   和 clean-room 条件均未改变，且 Reviewer 仍 read-only → 同一 Reviewer 做 bounded
   incremental recheck，只覆盖既有 finding、失败 criterion、repair diff 和 required
   scope；
-- `stage-plan-verifier`：任何 Plan 或 Map material revision，或 candidate Plan + referenced Map entry + Authority + exact candidate Git tuple 发生任何变化，都创建 fresh full initial 验证；同名 Agent continuation 只复用 transport，不复用旧 verdict；
+- `stage-plan-verifier`：Plan 或 Map 修订后，默认由同一 SPV 在新 tuple 上做 bounded recheck（可重开任意检查面、不得只核差异、结论须针对当前 tuple 新出具）；仅 reset 三条（见 `.agents/contracts/brain/automation/planning.md` §2.3）才创建 fresh full initial 验证；
 - Reviewer、pane/session/Link trust 丢失，target/basis/Goal/Authority/Plan 重大变化，
-  Reviewer 写 artifact，`clean_room = yes` 或 Result/binding 无法完整重读 →
+  Reviewer 修改受审对象 / Plan / Authority（按契约写自己的评审报告 `review-report.json` 不属此列），`clean_room = yes` 或 Result/binding 无法完整重读 →
   `REVIEW_RESET_REQUIRED`，建立 fresh Reviewer 并重新独立初审。
 
 Review Result 只有在 schema/binding、currentness 和对应持久化/证据步骤完成后，才产生对应的 `PASS`、`PLAN_READY` 或 normal `STAGE_ACCEPTED` 业务事实；`MES_MAINTENANCE` 的 `PASS` 是 evidence-only，不产生 MES 业务事实。`FINDINGS`、`BLOCKED`、bare `PASS`、claim clarification、`idle`、`done` 均不单独关闭 review lifecycle。
@@ -233,6 +233,13 @@ Recovery 不覆盖用户已有 code、Evidence、projection 或其他 durable ar
 checkout、重写、stash 或隐藏 session 清理未知状态。若 Map basis 丢失或无法从 candidate Plan
 与 Git basis 重建，直接进入 recovery/fresh，不依赖 hidden session。不恢复旧 Agent Name、
 pane id、transcript、claim clarification、next-action 或 credential 链。
+### 7.1 恢复启动的 start 回执归属
+
+（语义 owner：`tech-spec/contracts.md#/entities/first-dispatch-attribution-diagnostics`、`tech-spec/contracts.md#/entities/recovery-anchor-reconstruction`；本节只写 Brain 的操作顺序。）
+
+1. **先校验参数，再统计名字占用**：Host 在 start 参数校验处拒绝（typed `START_INPUT_INVALID`，工具未运行、未创建实例）的尝试不占用 Agent Name；Brain 补正后可用**同名**做首次有效 start 并单独归属。任何可能已创建实例、但回执不可证的尝试仍占用该名字，不得猜测归属。
+2. **start 必须单独返回完整原始回执**：close、start、send 分开执行；start 的输出只含本次 flat receipt（Herdr `StartAgentReceipt`），不裁剪、不包进数组，也不在同一脚本 start 之后继续执行可能抛错的步骤。回执缺失、后段抛错、输出截断或 close+start 合并时，Host 以 `START_PLACEMENT_INVALID` 指名可观察子因（`[start_placement cause=…]`）并给出恢复路径。
+3. **恢复顺序**：按 lifecycle 核对并退役可能存在的旧实例（不凭旧名、声明路径或他人报告信任其落位）→ 用**新名**启动本会话的生产者 → 独立取回其完整 receipt 并完成 actual/trusted 核对 → 只有通过核对的新 producer 才可作为 verifier 的 `with=anchor`，verifier 自己的 receipt 仍单独核对 → 再发首包。没有可重证授权、可信目录或完整新 receipt 时停止首发并指明缺失项。
 
 ## 8. Recall 与 reset
 

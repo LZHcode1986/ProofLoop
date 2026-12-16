@@ -250,6 +250,9 @@ Brain arbitration 直接驱动迁移。
 ## 4. Cross-Flow transitions and completion
 
 - Planning-entry 判定只属于 Brain：Brain 准备 dispatch Planning 时依次 ① 确保 MES initialized（MES 可更早独立初始化，只建立 infrastructure metadata，不产生 operational facts）② 做 fresh Authority path presence observation（四个 canonical path：`PRD.md`、`tech-spec/architecture.md`、`tech-spec/contracts.md`、`tech-spec/acceptance.md`，只返回 present / missing / unreadable，read-only）③ missing/unreadable → 停留在 Propose 并把精确路径交给 Propose owner；all present → Brain 按当前 Propose completion criterion 验证内容 ④ Brain 接纳 current `PROPOSE_READY` ⑤ 只有 `MES initialized + current PROPOSE_READY` 时按 Planning Flow Contract（`.agents/contracts/brain/automation/planning.md`）dispatch `planner`。不新增 `PLANNING_READY` 或其它 gate 状态；Brain 不规定 Propose 内先补哪个文档；Planner 不承担该判定或该 gate。MES initialization 的完整语义由 `.agents/contracts/brain/automation/mes.md` 持有，本文件只保留上述 pointer / local prerequisite。
+- 宣布 `PROPOSE_READY` 前，Brain 从已验收的 `tech-spec/frontend.md` 在**验收提交**中的精确 blob 建立本轮前端范围绑定：`delivery_cycle_id` + `tech-spec/frontend.md` 路径 + 验收提交 + blob sha256。只有该绑定构成当前前端范围；仅工作树存在文件、旧轮次、错摘要或不可读提交均不呈现为当前范围。没有 `tech-spec/frontend.md` 时记「无前端范围」，原 Propose 正常完成。记录/读回经既有 Host 工具 `proofloop_frontend_handoff` 的 `record` / `read`，不新增 MES fact、Evidence unit、角色、信封 kind 或 CLI operation。
+- 有已验收前端范围时，Brain 向用户呈现精确范围与原件定位，并给出用户自行启动的独立执行/评审入口（`.agents/skills/frontend-execute/SKILL.md` / `.agents/skills/frontend-review/SKILL.md`）。Brain 不自动派发、提醒或代评；前端活动不进入 Thin Plan、JIT、Work Packet、lane、CV、`integration apply`、Stage Review 或 MES。
+- 前端收口：发布 `PROJECT_READY` 前，Brain 用 Host 工具 `proofloop_frontend_dialog` 的 `status` 按当前 `delivery_cycle_id` / 已验收 handoff 摘要核对已有 `adoption` 与本会话已记录的询问。`ask` 时只能使用 `prepare_question` 返回的唯一问句并原样发出（询问记录先于发送冻结）；`asked_unanswered`、`answered_not_confirmed`、`send_unknown` 均不重发、不催促、不等待，按原 FR-008 条件继续。只有 `confirmed_reply` 返回的 `confirmation_entry_id` 可交给既有 `frontend-merge` 的 `adoption` 边界，Brain 不代签。无已验收前端范围时不询问；新 handoff 摘要独立核对。
 - Planning 只有在 fresh SPV 返回 `PLAN_READY` 且 Brain 完成 Plan acceptance 后才
   允许 Execute；candidate Plan 不自动成为 accepted Plan。
 - Execute 只有按 `execute.md` §2.7 对完整 accepted Stage 取得 `EXECUTION_READY_FOR_REVIEW` 后才进入 Stage Review；Reviewer 的独立重证与接纳条件由 `stage-review.md` 持有。
@@ -300,7 +303,8 @@ Brain 只能发送：
    机械创建，Brain 不持有 raw pane/tab/workspace ID；
 7. start success 后，首条 `herdr_link_send` 的正文首行必须是 Role Skill 指针，canonical dispatch packet 紧随其后。发送前逐项判定，任一不成立即**不得发送**该消息：
    - 首行文本匹配 `^Role Skill（执行角色任务前先读取）：\.agents/skills/<config_agent>/SKILL\.md`（`<config_agent>` 取 step 2 的值，指针独占首行）；
-   - 该匹配解析出的路径在仓库内**存在**（`test -f` 为真）。
+   - 该匹配解析出的路径在仓库内**存在**（`test -f` 为真）；
+   - 指针之后**恰好一个** dispatch packet（该 kind 的同源 `construct` 输出）。**只有指针/简报而没有包**、或**夹带第二个 JSON 对象**，都不构成首包派发，**不得发送**：Host 在实际发送边界以 `DISPATCH_INVALID` 拒绝，点明目标 kind、对象数与歧义位置（可机读的 `dispatch_form` 子句），提示把说明性 JSON 示例改成纯文本后原样重发；判据 owner 为 `tech-spec/contracts.md#/entities/first-dispatch-attribution-diagnostics`。首包送达后的补充说明另发一条消息（不带指针）。
 
    指针样例：`Role Skill（执行角色任务前先读取）：.agents/skills/<config_agent>/SKILL.md`。接收者先读该文件，再处理 packet。`NEW / FRESH / RECOVERY-new-agent` 首包带指针；同一 Agent 的后续消息直接发 packet。判定范围仅此首包指针；
 8. lifecycle 接纳 Result；`sent`/pane state/idle/done 不代表完成。

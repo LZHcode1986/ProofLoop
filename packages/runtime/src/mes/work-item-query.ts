@@ -186,6 +186,17 @@ export interface RunnableSlicePlanEntry {
    * stays and nothing is guessed.
    */
   readonly task_ids?: readonly string[];
+  /**
+   * (S121-A-T02 / PO-S121-A-04; `tech-spec/contracts.md#/entities/historical-output-availability-and-redo`
+   * 「消费者」) The Tasks of THIS Slice whose produced output the ONE availability
+   * owner has DETERMINED unavailable in the current consumer basis while the
+   * current accepted Plan still requires them. The Slice is `IMPACTED` (not
+   * ready); its first dependency-ready redo Task is offered through the EXISTING
+   * `execute.task.start` frontier with the `OUTPUT_UNAVAILABLE_REDO` reason —
+   * never a §2.0 gap and never a second Task-selection rule. Absent means no
+   * decided-unavailable output: the existing frontier / typed gap stays.
+   */
+  readonly redo_task_ids?: readonly string[];
 }
 
 /**
@@ -573,6 +584,16 @@ function selectLaneFrontier(
    * Absent means the caller handed no Task-level conclusion over.
    */
   taskStartability?: ReadonlyMap<string, RunnableTaskFrontierEntry>,
+  /**
+   * (S121-A-T02 / PO-S121-A-04) The Tasks of THIS Slice whose produced output is
+   * DETERMINED unavailable in the consumer basis while the current Plan still
+   * requires them. When the observed Task facts offer no frontier (a still-required
+   * Task may even carry an old TASK_COMPLETE), the first dependency-ready redo Task
+   * in the accepted Plan declaration order is offered through the EXISTING
+   * `execute.task.start` item with the `OUTPUT_UNAVAILABLE_REDO` reason. Every
+   * unproven dependency keeps the EXISTING named typed gap (wait).
+   */
+  redoTaskIds?: readonly string[],
 ): Selection | WorkItemQueryGap {
   if (slice.state === 'EXECUTING') {
     if (slice.current_work_ref === undefined) {
@@ -607,6 +628,42 @@ function selectLaneFrontier(
     // (`satisfiedSliceOf`) instead of demanding the fact the carry dropped.
     const tasks = (detail.tasks ?? []).filter((task) => sliceOfTaskId(task.task_id) === slice.slice_id);
     const frontier = taskFrontier(tasks, completeTaskIdsOf(detail), observedTaskIdsOf(detail), satisfiedSliceOf);
+    // (S121-A-T02 / PO-S121-A-04; contracts
+    // `#/entities/historical-output-availability-and-redo`「消费者」) A DECIDED
+    // `unavailable` produced output makes the still-required Task a REDO frontier:
+    // its old Task fact / old outcome is not reusable HERE, so the first
+    // dependency-ready redo Task in the accepted Plan declaration order is offered
+    // through the EXISTING start item. The dependency conclusion still has to prove
+    // every accepted edge (`dependencies_proved`); otherwise the EXISTING named
+    // typed gap stays (a real unsatisfied dependency waits — never a guessed start).
+    if (frontier.length === 0 && redoTaskIds !== undefined && redoTaskIds.length > 0) {
+      const declaredOrder = (taskOrder ?? []).filter((taskId) => redoTaskIds.includes(taskId));
+      const redoTaskId = declaredOrder[0] ?? redoTaskIds[0];
+      const redoConclusion = redoTaskId === undefined ? undefined : taskStartability?.get(redoTaskId);
+      if (redoTaskId === undefined || redoConclusion === undefined || !redoConclusion.dependencies_proved) {
+        return gap(
+          'AUTHORITY_GAP',
+          `no current work item: the decided-unavailable Task ${redoTaskId ?? `(undeclared) of Slice ${slice.slice_id}`} is not startable — ${
+            redoConclusion?.unproven ?? 'the read-side assembly carries no consumer-side availability conclusion for it'
+          }`,
+          ['WORKER_RESULT'],
+          redoTaskId === undefined ? undefined : [redoTaskId],
+        );
+      }
+      return {
+        id: 'execute.task.start',
+        selectedBy: [
+          `phase=${phase}`,
+          `slice=${slice.slice_id}`,
+          'slice_state=EXECUTING',
+          `work=${slice.current_work_ref}`,
+          `task=${redoTaskId}`,
+          'task_status=PLANNED',
+          'redo=OUTPUT_UNAVAILABLE_REDO',
+          ...excludedTokens,
+        ],
+      };
+    }
     if (frontier.length === 0) {
       return gap(
         'AUTHORITY_GAP',
@@ -868,7 +925,7 @@ function plannedRunnableMembers(
             : selectUnstartedSliceFrontier(entry.slice_id, phase)
           : oldGenerationLane
             ? selectUnstartedSliceFrontier(entry.slice_id, phase, 'no-current-work-fact')
-            : selectLaneFrontier(lane, detail, [], satisfied, phase, entry.task_ids, taskStartability),
+            : selectLaneFrontier(lane, detail, [], satisfied, phase, entry.task_ids, taskStartability, entry.redo_task_ids),
     };
   });
 }

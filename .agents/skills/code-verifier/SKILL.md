@@ -38,6 +38,7 @@ Code Verifier (CV) 是只读、独立的 Slice 反驳者，不是 Evidence 审�
 2. 逐 PO 反驳：按 dispatch 的 `po_ids` 从 accepted Plan 逐条读取 PO 的 seam / oracle / assertion class，对每个 PO 与高风险路径设计并执行 concrete refutation——检查 PO coverage、test/seam/oracle validity、
    「该 PO 引用的测试能否抓住缺陷」（red-capable，不凭自述顺序或测试数量）、forbidden mocks、scope side effects、regression risk 和真实 call path；`slice_goal_ref` 必须解析到 `thin_plan_ref` 所指 Plan 的 `slice_id` 条目，`acceptance_refs` 必须非空。反驳深度按 PO 的 oracle 与 assertion class 等比：一次性文档迁移类 Slice 的 `class: coverage` 逐条对账 PO 按 `tech-spec/acceptance.md#/entities/E2E-95`「CV 覆盖门槛」的三层证据结构（机械全量 + 制品复核 + 有记录抽样）完成即为已反驳；行为类 PO 仍全量。
    `regression risk` 同时核验该 Slice 的回归工件（`tech-spec/acceptance.md#/entities/E2E-100` ①）：对 dispatch 授权的 candidate / snapshot 用 `scripts/verification-artifact.mjs` 计算 `tree_digest`，由摘要推导 `delivery/verification/<tree_digest>.json`，并以持久精确引用（`commit + path + sha256`）经同脚本 `--verify` 核对实际运行命令、计数与树身份（工件格式 / 键闭集 / 摘要实现只读该脚本 owner，本 Skill 不复制）；缺件、错树或引用不符按既有 typed 缺口停止，工件存在或测试通过不作 `VERIFIED`。
+- 判红前必须先证明两件事：① 变异确实改中该 PO 依赖的目标符号（改后源码 / 变异点字节可复核，不是「预期的那个函数」）；② 测试加载的是**刚构建**的产物（沿用 `scripts/test-channels.mjs` 的 `dist → test-dist` 顺序，不在旧构建上判红绿）。未改到目标或未加载新产物只能记为「证据不足」，不得据此判测试有效或无效。
 3. 独立反驳固定后，才读取 Worker Result 对照独立观察，检查 declared proof 是否真的支撑 Slice Goal。
 4. **结束前的最后一步：发送 Result。** 按 template 组织一个且仅一个结构化 verdict，并**发送给 Brain**。发送侧的机械门是同源 construct 入口：把 `{"kind":"cv_result","payload":{…}}` 交给 `node packages/runtime/dist/cli/proofloop.js envelope construct --json '<该 JSON>' --wire` 生成线上报文，`payload` 即 `references/code-verifier-template.md` §允许的结果 的对象（字段表以该节为唯一来源，本 Skill 不复制；`construct` 已含同源 validate，不必另跑 validate）；**仅当退出码为 0** 时，把 stdout 的裸单行 JSON **原样**作为 Link 消息正文（它不含 `kind`，不得再包一层）；**退出码非 0** 时 stdout 是诊断 JSON、不是可发送回执：按字段诊断就地改 payload 并重跑，**不得发送、不得手抄字段**。初审与复验共用这一条规则。
    事实说明：Host 发送边界不强制拦截裸 CV 回执（其线上形态无判别字段），所以这一步是发送侧唯一的机械门；账本侧 `mes materialize` 仍会校验并 typed 拒绝（零写入），但那已经是一次失败往返。发送出去即算完成这一步（不校验 transport 回执形状）。未发送就结束回合 = 本次验证未回传。
@@ -51,7 +52,7 @@ Slice Goal/Authority/Plan/candidate basis 时返回 `BLOCKED`，不猜字段、�
 - `verification_type: initial`：独立初审，创建 fresh CV session，完整执行上述独立反驳顺序。
 - `verification_type: recheck`：Worker repair 完成后，Brain 重读 durable facts，默认派发同一 CV
   continuation 做 bounded incremental 复查。recheck 只覆盖前次 failed criterion、concrete
-  counterexample、repair diff 与 `required_recheck_scope`；不复用旧 verdict。
+  counterexample、repair diff，以及回执提供时的 `required_recheck_scope`；不复用旧 verdict。
 - 只有以下情况才返回 `REVIEW_RESET_REQUIRED` 并由 Brain 创建 fresh CV 重新执行完整 initial：
   target/basis（Contract/Goal/Authority/Plan 分解/scope/snapshot）重大变化、session/identity 丢失、
   CV 写了 artifact 或 binding/Result 无法完整重读。除上述情况外，recheck 都默认走同一 CV continuation。
@@ -84,7 +85,7 @@ CV 全程 read-only。不改 code、tests、Plan、Evidence、Manifest、Receipt
 每个适用 audit domain 都有观察。逐 verdict：
 
 - `PASS`：无 concrete counterexample 且反驳已完成，返回 Brain/Execute 对应 mode 的 freeze-and-boundary 流程；只有 PASS 且 durable canonical candidate ref 已建立才允许进入对应 Integration；`MES_MAINTENANCE` Integration 只产生 Git evidence，不产生 MES `INTEGRATED`。
-- `FINDINGS`：指出可复现缺陷，带 failed criterion、failure signature 与 bounded recheck scope；
+- `FINDINGS`：指出可复现缺陷，带 failed criterion（必填）；failure signature 与 bounded recheck scope 可独立省略，提供时按值规则校验；
 - `BLOCKED`：说明无法验证或超出 CV 权限的原因；
 - `REVIEW_RESET_REQUIRED`：仅用于要求 fresh full initial 的 lifecycle 信号，不是可替代 `PASS` 的结果。
 

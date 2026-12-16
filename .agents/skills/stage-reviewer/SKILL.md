@@ -80,6 +80,7 @@ Y 矛盾，后果 Z"。审查目标与验收标准由 Reviewer 从 packet 的稳
 对声称跨层后果的 finding，依据当前代码中可复核的静态调用/数据流路径或实际执行证据，区分底层操作、正式消费者与接纳/授权结果；所称后果不得超出证据支持的范围。底层接口可读取、文件可构造或某个 helper 未被调用，本身不足以证明正式业务结果被错误接纳。安全类 finding 的攻击者能力、信任边界与适用场景须有当前 accepted Plan 或 Technical Authority 依据；静态证据足以证明矛盾时，不要求动态 E2E。
 ## 逐义务强制点列报（B2）与验证基线时效（B4）
 
+- **逐项证据（S130-A-T02）**：对当前 Stage 已接纳计划的全部 PO / Seam，在 `review_result_envelope.obligation_evidence` 逐条写 `obligation_ref` 与一条非空、可追溯的已接纳 `evidence_refs`，或具名 `gap`（两者恰一）。缺证不能 `PASS`；PASS 的该表原样进入同提交 `review-report.json`，并与 `enforcement_points` 各自独立覆盖 Plan 全集。
 - **B2**：对**当前 Stage 已接纳计划的全部 PO / Seam**，在 `enforcement_points` 里给出一条 `{obligation_ref, enforcement_point}`。`obligation_ref` 取该 accepted Plan 的 PO / Seam 地址（tech-spec entity ref 不是合法取值，发布闸门按 one-to-one 拒 extra）；`enforcement_point` 指向真实存在的强制位置（代码校验入口 / 静态腿 / 行内断言，root-relative 路径 + 符号）。
 - **没有强制点的义务 = 阻断**：`PASS` 必须有非空、覆盖完整、每项可解析的 `enforcement_points`；缺字段、遗漏义务、空项或指向不存在的位置，一律**不得 `PASS`**（判为 `FINDINGS`，`subtype` 指名是哪个 `obligation_ref`）。
 - **B4 验证基线时效**：声明 `PASS` 前必须说明本次静态腿所跑的 basis（**tracked 与新建 untracked 源文件都在扫描面内**——`git ls-files` 只枚举已跟踪文件，untracked 新文件是盲区）。Authority 结构 / 文本改动与其静态腿必须同批；不能同批时必须能出示「主树基线预期红」的**声明**与该 Stage 的收口义务。**把旧基线的绿腿当作新结构的验收 = 不得 `PASS`。**

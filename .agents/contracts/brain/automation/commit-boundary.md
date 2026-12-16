@@ -63,6 +63,10 @@ respective Contracts and are not redefined here. Boundary types:
 - `direct-fix` — commit a bounded General fix;
 - `runtime-repair` — commit an explicitly authorized Runtime/Host repair;
 - `slice-output` — post-final-CV-PASS candidate freeze：把最终 CV `PASS` 且仍 current 的 Slice worktree 内容机械固定为 candidate commit，并建立/确认 durable attempt-scoped candidate ref（`proofloop-<stage>-<slice>-<attempt-scope>`，身份规则见 `.agents/contracts/brain/automation/runtime.md#/entities/git-worktree-mechanical-ownership`；mechanical Git commit; no admission consumer）。
+- `frontend-merge` — 受控前端并入/确认（semantic owner：`tech-spec/contracts.md#/entities/frontend-delivery-boundary`）。只跑在规范主仓、规范主分支；主仓写入序列化复用既有 per-canonical-root 事务锁（`mes/transaction.ts#acquireTransactionLock`；前置条件段说明），本类型不新建锁。TWO closed forms（`frontend-merge.ts#FRONTEND_MERGE_FORM_FIELDS` 是唯一字段声明，`shape query` 逐项渲染同一常量）：
+  - `batch`：把一个独立评审批次并入主分支，产生 ONE merge commit（双亲 = 旧主仓 HEAD 与批次 HEAD）并在 `delivery/frontend/<cycle>/batch-<batch-id>.json` 落一条可重读记录。**批次由固定提交 SHA `batch_head` 钉住**（调用方不得只给分支名：路径相同 ≠ 内容没变；活动分支 `fe/<batch-id>` 若存在必须仍指向该 SHA，否则 named zero-write）；调用方**不得**声明文件集：业务路径由固定两端现算（`diff_base = merge-base(main, batch_head)`，`git diff --name-only diff_base batch_head`）。**准入由既有 Git 合并前置决定**，`review_ref` 仅展示、不授权，记录不得声称 PASS 或 Reviewer 实例归属。**受保护面沿用既有 owner**（`vnext/protected-paths.ts#CANONICAL_PROTECTED_ROOTS`）：批次触及任一受保护根即 `BOUNDARY.SCOPE_VIOLATION` 零写；`delivery/frontend/**` 仍由本边界独占。合并判据 = 既有 Git 合并规范：提交前 `git merge-tree --write-tree --merge-base` 三方预检，暂存业务树必须等于该预检树；提交后只核双亲、记录字节、扣除记录后的业务差分 = 声明文件集。真实冲突保留既有 Git/Integration 冲突诊断。记录正文不自引用其 commit 哈希。**重放先读记录**：按 `delivery_cycle_id` + `batch_id` 读回既有记录与其引入提交，比对请求的固定 `batch_head`，并用记录自身的 `pre_commit_head` / `diff_base` / `files` 与 Git 真值复算、复核该引入提交的双亲（**篡改记录 ⇒ 拒绝**），主线推进不使旧请求失效。分支 HEAD 与固定 SHA 不符按**内容漂移诊断**（`BOUNDARY.FRONTEND_REPLAY_CONFLICT`，与同址异内容同族）拒绝。
+  - `adoption`：登记用户明确的 `frontend finish`。按 handoff 摘要寻址 `delivery/frontend/<cycle>/adoption-<blob-sha256>.json`，只写这一条确认记录，不改业务树、不补造批次或评审。确认原件只取 Host 会话里 `role: user` 的 exact entry（`confirmation_entry_id` 定位、正文摘要入记录）；Brain 自述、转述成用户的 Agent 消息、Link 投递、不可读原件一律不产生有效确认。目标 commit 必须可读且在主分支历史上。
+  - 两形态都要求 `expected_head` / `expected_branch`；`paths` / `stage` / `slice` / `description` / `tolerated_paths` / `other_slice_declared_files` / `attempt_scope` 禁填；混合形态、缺项、未知项具名拒绝。相同输入精确重放返回已写记录，同址异内容拒绝。`delivery/frontend/**` 只由本类型写：其它 boundary 类型、Work Packet allowed scope 与 Integration 都不得覆盖该面。
 
 
 Integration 不是本 Contract 的边界类型：把一个 CV `PASS` 且 durable canonical candidate ref current 的 Slice candidate 集成进当前 Stage 工作树是独立的专用机械事务，定义在 `.agents/contracts/brain/automation/integration.md`（公共入口 `proofloop integration apply`）。`boundary close` 的全部既有边界类型（含 `slice-output`）语义保持不变；本 Contract 不新增 Integration boundary type，也不把 Integration 折叠进 `close` 操作。
@@ -178,6 +182,7 @@ The digest/path fields are type-scoped and closed:
   GONE from the closed schema; the retired artifact-archive digest request
   field is GONE as well. Sending any of them is rejected as unknown fields
   (`RUNTIME.INPUT_INVALID`). They are not replaced.
+- `frontend_form` / `delivery_cycle_id` / `handoff_commit` / `handoff_blob_sha256` / `batch_id` / `review_ref` / `finish_commit` / `confirmation_entry_id` — `frontend-merge` ONLY（two-form face above；`frontend_form` 是形态判别字段）；任何其它 boundary type 携带即 `BOUNDARY.REQUEST_INVALID`。
 - `expected_worktree` — canonical root-relative Git worktree identity；本 boundary 的 mechanical transaction root。普通 boundary 缺省 `.`（canonical Project Root）；`slice-output` / `prototype-checkpoint` 是 worktree-targeted boundary，REQUIRE 显式非空值。CLI 以 canonical Project Root 为锚解析并验证：root-relative / no escape；realpath readable directory；exact Git toplevel（`git rev-parse --show-toplevel` resolved-path equality）；同一 Git common repository。非 `.` `expected_worktree` 用于其它 boundary type → `BOUNDARY.REQUEST_INVALID` fail closed（Git write 前）。该值从不从 cwd 或目录名推断。
 
 For `slice-output`, Brain MUST send `stage`, `slice` and `expected_head` (the
@@ -377,7 +382,22 @@ Brain must re-read and establish, before invoking the CLI:
 - `runtime-repair`: packet 必须声明 governing recovery Contract、exact repair
   paths、pre-commit HEAD 和 test evidence；这是 Runtime/Host repair boundary，
   不是 Slice Commit，也不得包含 Stage、Receipt、Authority 或 Agent configuration。
-
+- `frontend-merge`: **主仓写入序列化复用既有 owner**——`packages/runtime/src/mes/transaction.ts`
+  的 per-canonical-root 事务锁（同一实现、同一路径公式、同一纪律；锁的键是
+  canonical Project Root，不是 lane worktree）。本 Contract 只引用该 owner，
+  **不复述**它的路径公式、文件内容、持锁/释放/死 owner 恢复口径——那些事实的唯一
+  权威来源是 `transaction.ts` 本身与 MES 事务锁的既有文档。`frontend-merge`、
+  普通/HITL boundary（公共 `boundary close` 适配层）、Integration apply、
+  Evidence publish 与 full-Stage `artifact-archive` 事务都只是**消费**这把既有锁：
+  拿到锁后才进入主仓写区，持有到事务结束；被他人持有 / owner 已死 / 锁不可读时
+  按该 owner 的既有拒绝形态 typed no-write、零写、HEAD 不动，绝不自动夺取、
+  绝不按超时判 stale。`expected_head` / 配置主分支身份由 Runtime 在锁内复读
+  （不信调用者声明）；脏基线（含编辑中未提交的 HITL 写入）不是可证窗口，写前拒绝。
+  **窗口的可判定证据**：同一把既有锁上，`integration apply` / `evidence publish` /
+  普通（HITL）boundary 三者各自参与同一互斥——任一方持锁即本边界 typed no-write；
+  另外**暂存区非空**视为某个写入方中断的未完成事务（HITL / integration / publish 的
+  stage 残留），同样不是可证窗口。锁空闲不等于窗口成立：窗口依据仍是当前已验收
+  handoff 范围；两者都不满足时各自具名拒绝。
 Strict dirty gate: BEFORE any Git write (and before the CLI resolves the
 commit path set), every actual dirty/untracked path must belong to the
 selected boundary scope or be listed in `tolerated_paths`. A scope-external dirty
@@ -404,6 +424,7 @@ files are tolerated in the worktree, but other-Slice files are NEVER committed.
 | `direct-fix` | explicit task-bounded paths |
 | `runtime-repair` | explicit paths, excluding Stage/Receipt/Authority/agent configuration roots |
 | `slice-output` | Work Packet path policy: `paths` is the committable scope; `other_slice_declared_files` is the tolerated-but-never-committable scope (overlapping prefixes fail `BOUNDARY.SLICE_POLICY_INVALID`); system-protected paths are always forbidden |
+| `frontend-merge` | 规范主仓 + 规范主分支 + 干净基线 + `expected_head` 匹配；`batch` = 批次文件集（固定两端现算）∪ 一条 `delivery/frontend/<cycle>/batch-<batch-id>.json`，commit 双亲派生；`adoption` = 一条 `delivery/frontend/<cycle>/adoption-<blob-sha256>.json`；`delivery/frontend/**` 对其它类型与 Work Packet / Integration 只读 |
 
 ## CLI transaction
 

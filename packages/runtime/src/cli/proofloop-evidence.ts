@@ -36,9 +36,11 @@
  */
 import {
   errorEnvelope,
+  evidenceReadFormFindings,
   evidenceRequestFailureCode,
   okEnvelope,
   publishRequestFromCli,
+  validateWorkerResultOriginalShape,
   type CliCommand,
   type CliEnvelope,
   type CliRequestInput,
@@ -51,13 +53,16 @@ import {
 } from '../evidence/flow-evidence-publish';
 
 import { EvidenceError } from '../evidence/flow-evidence';
-import { deriveResultTimeGuidance, withResultTimeGuidance } from '../mes/work-item-result-guidance';
+import { acquireTransactionLock, MesTransactionError } from '../mes/transaction';
 import { readEvidenceUnit } from '../evidence/flow-evidence-read';
 import { SourceAdmissionError, assertLegalTargetRoot } from '../evidence/source-admission';
 import { SOURCE_INTAKE_TRANSCRIPT_ENV, type SourceIntakeEnv } from '../evidence/source-intake';
 import {
+  SOURCE_INTAKE_PARENT_SESSION_FILE_ENV,
+  SOURCE_INTAKE_PARENT_SESSION_ID_ENV,
   corresponds,
   prepareSourceIntakeContext,
+  readWorkerResultOriginal,
   type SourceIntakeExplicitLocator,
   type SourceIntakePreparation,
 } from '../evidence/source-intake-session';
@@ -145,6 +150,20 @@ function resolveEvidencePublishContext(
       // through unchanged (an empty string is a present-but-illegal VALUE).
       ...(canonicalRoot === undefined ? {} : { canonicalRoot }),
       ...(intake.ok ? { intake: intake.intake } : {}),
+      // (S125-C) The parent Host session original addresses the accepted
+      // frontend handoff / one-time question records. Addressing only; its
+      // ABSENT state is preserved (never an empty-string stand-in) so library /
+      // fixture publishes derive no frontend observation.
+      ...(env[SOURCE_INTAKE_PARENT_SESSION_FILE_ENV] === undefined
+        ? {}
+        : {
+            hostSession: {
+              file: env[SOURCE_INTAKE_PARENT_SESSION_FILE_ENV] as string,
+              ...(env[SOURCE_INTAKE_PARENT_SESSION_ID_ENV] === undefined
+                ? {}
+                : { sessionId: env[SOURCE_INTAKE_PARENT_SESSION_ID_ENV] as string }),
+            },
+          }),
     } as EvidencePublishContext,
     intake,
   };
@@ -190,6 +209,16 @@ function wrapperMisSendNote(preparation: SourceIntakePreparation, message: strin
       ),
   );
   if (matches.length === 0) return '';
+  const deliveries = [...new Set(matches.map((presentation) => JSON.stringify(presentation.envelope_id)))].join(', ');
+  // S122-B-T01 / PO-S122-B-01: a Result body that repeated `herdr-link/1` is
+  // a named double-wrapper mis-send. The nested envelope is never a trusted
+  // inbound record; the remedy is the SAME source-constructed bare single-line
+  // object under the same authorization (E2E-118).
+  const linkMatches = matches.filter((presentation) => presentation.wrapper === 'link_envelope');
+  const linkDeliveries = [...new Set(linkMatches.map((presentation) => JSON.stringify(presentation.envelope_id)))].join(', ');
+  if (linkMatches.length > 0) {
+    return ` — this call's own parent-session source shows the sender delivered this dispatch token's closed ${linkMatches[0].packet_kind} packet inside a second herdr-link/1 envelope (delivery ${linkDeliveries}): Result 正文又套了 herdr-link/1 transport envelope, so it is NOT a trusted inbound record; the original role must resend the same source-constructed bare single-line JSON object under the same authorization (同一授权下重发同源裸单行对象), never an embedded herdr-link/1 envelope`;
+  }
   const shapes = [
     ...new Set(
       matches.map((presentation) =>
@@ -197,7 +226,6 @@ function wrapperMisSendNote(preparation: SourceIntakePreparation, message: strin
       ),
     ),
   ].join(' / ');
-  const deliveries = [...new Set(matches.map((presentation) => JSON.stringify(presentation.envelope_id)))].join(', ');
   return ` — this call's own parent-session source shows the sender delivered this dispatch token's closed ${matches[0].packet_kind} packet inside ${shapes} (delivery ${deliveries}); the intake never unbundles a wrapper, so a wrapped packet is NOT a source record: the sender must send the bare packet itself as the delivery message (for example the stdout of \`proofloop envelope construct --wire\`), never the {kind, payload} CLI body or a CLI result envelope`;
 }
 
@@ -232,16 +260,33 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
     const prepared = resolveEvidencePublishContext(root, process.env, canonicalLocator, publishFocusToken(request));
     try {
       const publishRequest = publishRequestFromCli(request);
-      const result = publishEvidenceUnit(root, publishRequest, prepared.context);
-      if (result.no_write === true) {
-        return errorEnvelope(command, 'EVIDENCE.NO_WRITE', result.no_write_reason ?? 'evidence publish refused (typed no-write)');
+      let releaseWritePhase: () => void;
+      try {
+        releaseWritePhase = acquireTransactionLock(root);
+      } catch (error) {
+        if (error instanceof MesTransactionError) {
+          return errorEnvelope(command, 'EVIDENCE.NO_WRITE', `evidence-publish write phase refused before any write: ${error.message}`);
+        }
+        throw error;
       }
-      // (S88-B-T01 / PO-S88-06 / E2E-93) The EXISTING publish admission + unit
-      // validation has already accepted this result. The result-time guidance is
-      // added AFTER it as a read-only, non-durable pointer; an idempotent replay
-      // records no new arrival and therefore adds none.
-      const guidance = result.idempotent === true ? undefined : deriveResultTimeGuidance(request.payload);
-      return withResultTimeGuidance(okEnvelope(command, result), guidance);
+      try {
+        const result = publishEvidenceUnit(root, publishRequest, {
+          ...prepared.context,
+          writePhaseLock: { release: releaseWritePhase },
+        });
+        if (result.no_write === true) {
+          return errorEnvelope(command, 'EVIDENCE.NO_WRITE', result.no_write_reason ?? 'evidence publish refused (typed no-write)');
+        }
+        // (S131-A-T01 / contracts §1.7) The publish request carries a verdict
+        // only for the Evidence family's own acceptance; it is never an inbound
+        // receipt by itself and must not mint a new arrival guidance. Receipt
+        // guidance is emitted by the verified receive entries (CV materialize /
+        // native SPV & Reviewer receive), while publish keeps its own PVR/PA /
+        // Review report / next_step responsibilities unchanged.
+        return okEnvelope(command, result);
+      } finally {
+        releaseWritePhase?.();
+      }
     } catch (error) {
       if (error instanceof EvidencePublishError) {
         // claim-3 (public failure state): the library's ACTUAL
@@ -271,9 +316,16 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
       return errorEnvelope(command, 'EVIDENCE.RUNTIME_FAILURE', errorMessage(error));
     }
   }
-// read: owner-declared closed `evidence_basis` exact-ref input.
-  if (request.evidence_basis === undefined) {
-    return errorEnvelope(command, 'USAGE', 'evidence read requires the closed evidence_basis input (commit/path/sha256/scope/trusted_source_refs)');
+// read: TWO mutually exclusive closed request forms (S122-C-T01). Exactly one
+  // of the owner-declared `evidence_basis` exact-ref input and the frozen
+  // Worker Result original form (`{result_id, action_token}`) is legal; mixing
+  // them or sending neither is a named refusal owned by
+  // `evidenceReadFormFindings` (the SAME finding the common shape assembly
+  // prints) — never "any field is optional" and never a silent fallback.
+  const formFindings = evidenceReadFormFindings(request);
+  if (formFindings.length > 0) {
+    const finding = formFindings[0];
+    return errorEnvelope(command, finding.code, finding.message);
   }
   // PO-S11-B-14a target-root admission BEFORE any read: public read consumes
   // the SAME T07 legal-target-root ingress as publish. The canonical root's
@@ -312,6 +364,41 @@ export function runEvidenceDomain(root: string, command: CliCommand, request: Cl
       return errorEnvelope(command, 'EVIDENCE.ROOT_UNSAFE', `target root ${JSON.stringify(root)} cannot establish a legal safe-write identity (S11-B-T07 admission ${error.code}: ${error.message}) — typed no-write before any read (PO-S11-B-14a)`);
     }
     throw error;
+  }
+  // S122-C-T01: the frozen Worker Result original form. The SAME target-root
+  // admission above applies (one read ingress), and the retrieval itself is the
+  // shared provenance resolver — no session view is derived, no MES fact and no
+  // Git object is written, so the read stays a true zero-write.
+  if (request.worker_result_original !== undefined) {
+    const shapeError = validateWorkerResultOriginalShape(request.worker_result_original);
+    if (shapeError !== undefined) {
+      return errorEnvelope(
+        command,
+        'EVIDENCE.REQUEST_INVALID',
+        `the "worker_result_original" request shape is not the closed {result_id, action_token} form: ${shapeError}`,
+      );
+    }
+    const readRequest = request.worker_result_original as { result_id: string; action_token: string };
+    const read = readWorkerResultOriginal(
+      root,
+      { resultId: readRequest.result_id, actionToken: readRequest.action_token },
+      process.env,
+    );
+    if (!read.ok) {
+      return errorEnvelope(
+        command,
+        'EVIDENCE.INTAKE_REJECTED',
+        `evidence read could not retrieve the frozen Worker Result original for resultId ${JSON.stringify(readRequest.result_id)} (${read.code}): ${read.reason} — typed no-write; the result is never supplied by another session, a prompt or a model restatement`,
+      );
+    }
+    return okEnvelope(command, {
+      kind: 'worker_result',
+      native_key: read.value.delivery.native_key,
+      result_id: read.value.delivery.result_id,
+      payload_digest: read.value.delivery.payload_digest,
+      canonical_sha256: read.value.delivery.canonical_sha256,
+      result: read.value.original,
+    });
   }
   try {
     const basis = request.evidence_basis as {

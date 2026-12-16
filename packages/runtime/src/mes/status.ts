@@ -137,6 +137,25 @@ function statusAuthorityGap(message: string): never {
   throw new MesStatusError(message, 'authority-gap');
 }
 
+/**
+ * (S119-A-T01 / PO-S119-A-01..04; contracts §1.9「多 Stage 裸读歧义指引」) THE
+ * ONE executable Stage-guidance refusal body. BOTH landings — the ordinary
+ * cycle-filtered projection and the legal-idle backtrack — render THIS
+ * function's output, so the two texts cannot drift into two hand-maintained
+ * copies. The pre-existing reason prefix and Stage ID list are preserved
+ * verbatim; only the guidance sentence is appended. The guidance is addressing
+ * ONLY: it names exactly the two EXISTING read-only queries, never a
+ * `status --stage` scope (that entry does not exist) and never a JSON Stage
+ * field (the request input stays closed).
+ */
+function ambiguousInFlightStageRefusal(stageIds: readonly string[]): string {
+  return (
+    `ambiguous in-flight stage: ${stageIds.length} same-cycle candidate stages without accepted-stage support (${stageIds.join(', ')}) — ` +
+    '按 Stage 查询请用 `proofloop work-item --stage <Sxx>` 或 `proofloop stage-readiness --stage <Sxx>`' +
+    '（Stage 是该入口的 CLI 选项，不写进 JSON 请求）；read: tech-spec/contracts.md#/entities/mes-active-handoff-contract §1.9「CLI 注册」'
+  );
+}
+
 /** True when `value` is a non-negative integer (sparse counter values). */
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
@@ -4211,9 +4230,7 @@ function projectCycleFilteredStatusOf(
         idleOracle.unverifiableFactIds,
       ]);
       if (idleFrontier.inFlight.length > 1) {
-        statusAuthorityGap(
-          `ambiguous in-flight stage: ${idleFrontier.inFlight.length} same-cycle candidate stages without accepted-stage support (${idleFrontier.inFlight.join(', ')})`,
-        );
+        statusAuthorityGap(ambiguousInFlightStageRefusal(idleFrontier.inFlight));
       }
     }
     // (S82-A-T01 / PO-S82-A-01, PO-S82-A-02, PO-S82-A-03, PO-S82-A-04) The C3
@@ -4495,13 +4512,9 @@ function projectCycleFilteredStatusOf(
   // LEGAL work, but a bare call has no single Stage to name — the named refusal
   // carries the internal cycle marker so the CYCLE-level flow judgement can still
   // answer over the whole cycle (`projectFlowStopSignal` / blockers).
-  throw new MesStatusError(
-    `ambiguous in-flight stage: ${inFlight.length} same-cycle candidate stages without accepted-stage support (${inFlight.join(
-      ', ',
-    )})`,
-    'authority-gap',
-    { cycleId: currentCycle },
-  );
+  throw new MesStatusError(ambiguousInFlightStageRefusal(inFlight), 'authority-gap', {
+    cycleId: currentCycle,
+  });
 }
 
 /**

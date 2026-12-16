@@ -15,5 +15,10 @@
       "@proofloop/kernel": ["./packages/kernel/src/index.ts"],
       "@proofloop/runtime": ["./packages/runtime/src/index.ts"]
     }
-  }
+  },
+  "files": [],
+  "references": [
+    { "path": "./packages/kernel" },
+    { "path": "./packages/runtime" }
+  ]
 }

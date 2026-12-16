@@ -45,7 +45,7 @@
  * construct/validate pair.
  */
 import { defineEnvelopeSchema, declaredFieldNames, EnvelopeValidationError } from './mechanism';
-import type { EnvelopePayload, EnvelopePresenceCondition } from './mechanism';
+import type { EnvelopeFieldDeclaration, EnvelopePayload, EnvelopePresenceCondition } from './mechanism';
 import { isCanonicalRootRelativeRef, isCanonicalAuthorityRef } from '../mes/binding';
 import { isCanonicalStageId } from '@proofloop/kernel';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
@@ -327,6 +327,79 @@ const observationReasonPresence: EnvelopePresenceCondition = (received) =>
 // by the shared executor in BOTH construct and validate.
 // ---------------------------------------------------------------------------
 
+const MAINTENANCE_BINDING_FIELD_DECLS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'frozenSnapshotRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'frozenSnapshotSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+  { name: 'frozenFactCount', presence: 'required', kind: { kind: 'check', check: isPositiveFactCount } },
+  { name: 'forensicRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'forensicSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+  { name: 'auditRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'auditSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+];
+
+/**
+ * Stage Review 组包材料字段声明（唯一 owner：stage-review.md「Review materials
+ * schema」；tech-spec/contracts.md#/entities/review-materials-contract）。
+ * 闭合形态由同一 mechanism 在 construct/validate 执行；语义上的 Plan 覆盖、
+ * 快照与证据归属验证归 evidence/stage-review-materials.ts。
+ */
+const REVIEW_MATERIAL_PLAN_FIELDS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'ref', presence: 'required', kind: { kind: 'check', check: isGitHead } },
+  { name: 'path', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'sha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+];
+
+const REVIEW_MATERIAL_SNAPSHOT_EVIDENCE_FIELDS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'commit', presence: 'required', kind: { kind: 'check', check: isGitHead } },
+  { name: 'path', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'sha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
+];
+
+/** `gap` 恰在 `evidence_refs` 为空时必填；有证据时禁止携带。 */
+const reviewMaterialGapPresence: EnvelopePresenceCondition = (received) =>
+  Array.isArray(received.evidence_refs) && received.evidence_refs.length > 0 ? 'forbidden' : 'required';
+
+const REVIEW_MATERIAL_OBLIGATION_FIELDS: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'obligation_ref', presence: 'required', kind: { kind: 'check', check: isCanonicalObligationRef } },
+  { name: 'evidence_refs', presence: 'required', kind: { kind: 'list', element: { kind: 'string' } } },
+  { name: 'gap', presence: reviewMaterialGapPresence, kind: { kind: 'string' } },
+];
+
+const REVIEW_MAINTENANCE_BINDING_FIELDS: readonly EnvelopeFieldDeclaration[] = [
+  ...MAINTENANCE_BINDING_FIELD_DECLS.map((field) => ({ ...field, presence: 'optional' as const })),
+  { name: 'frozen_snapshot_ref', presence: 'optional', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'frozen_snapshot_sha256', presence: 'optional', kind: { kind: 'check', check: isSha256Digest } },
+  { name: 'frozen_fact_count', presence: 'optional', kind: { kind: 'check', check: isPositiveFactCount } },
+  { name: 'forensic_ref', presence: 'optional', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'forensic_sha256', presence: 'optional', kind: { kind: 'check', check: isSha256Digest } },
+  { name: 'audit_ref', presence: 'optional', kind: { kind: 'check', check: isRootRelativeRef } },
+  { name: 'audit_sha256', presence: 'optional', kind: { kind: 'check', check: isSha256Digest } },
+];
+const REVIEW_MATERIALS_FIELDS_DECL: readonly EnvelopeFieldDeclaration[] = [
+  { name: 'plan', presence: 'required', kind: { kind: 'object', fields: REVIEW_MATERIAL_PLAN_FIELDS } },
+  {
+    name: 'snapshot_evidence_refs',
+    presence: 'optional',
+    kind: { kind: 'list', nonEmpty: true, element: { kind: 'object', fields: REVIEW_MATERIAL_SNAPSHOT_EVIDENCE_FIELDS } },
+  },
+  {
+    name: 'maintenance_binding',
+    presence: 'optional',
+    kind: { kind: 'object', fields: REVIEW_MAINTENANCE_BINDING_FIELDS },
+  },
+  {
+    name: 'obligations',
+    presence: 'required',
+    kind: { kind: 'list', element: { kind: 'object', fields: REVIEW_MATERIAL_OBLIGATION_FIELDS } },
+  },
+];
+
+export const REVIEW_MATERIALS_SCHEMA = defineEnvelopeSchema({
+  name: 'review_materials',
+  fields: REVIEW_MATERIALS_FIELDS_DECL,
+});
+
+export const REVIEW_MATERIALS_FIELDS = declaredFieldNames(REVIEW_MATERIALS_SCHEMA);
 export const REVIEW_SCHEMA = defineEnvelopeSchema({
   name: 'review_result_envelope',
   fields: [
@@ -348,18 +421,7 @@ export const REVIEW_SCHEMA = defineEnvelopeSchema({
     {
       name: 'maintenanceBinding',
       presence: maintenanceBindingPresence,
-      kind: {
-        kind: 'object',
-        fields: [
-          { name: 'frozenSnapshotRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
-          { name: 'frozenSnapshotSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
-          { name: 'frozenFactCount', presence: 'required', kind: { kind: 'check', check: isPositiveFactCount } },
-          { name: 'forensicRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
-          { name: 'forensicSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
-          { name: 'auditRef', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
-          { name: 'auditSha256', presence: 'required', kind: { kind: 'check', check: isSha256Digest } },
-        ],
-      },
+      kind: { kind: 'object', fields: MAINTENANCE_BINDING_FIELD_DECLS },
     },
     {
       name: 'gitBasis',
@@ -398,6 +460,21 @@ export const REVIEW_SCHEMA = defineEnvelopeSchema({
       kind: { kind: 'list', element: { kind: 'check', check: isRootRelativeRef } },
     },
     { name: 'evidence', presence: 'required', kind: { kind: 'string' } },
+    // (S130-A-T02 / review-materials-contract) Per-obligation accepted evidence
+    // table: every current accepted Plan PO / Seam carries exactly one entry with
+    // non-empty accepted evidence_refs OR one named gap (never both). A PASS
+    // envelope may not carry a gap (缺证不能 PASS); coverage against the exact
+    // accepted Plan blob and real evidence attribution are checked by the
+    // publisher / self-check owner.
+    {
+      name: 'obligation_evidence',
+      presence: 'required',
+      kind: {
+        kind: 'list',
+        nonEmpty: true,
+        element: { kind: 'object', fields: REVIEW_MATERIAL_OBLIGATION_FIELDS },
+      },
+    },
     // (B2 / B3 carriers; owner: .agents/contracts/brain/automation/stage-review.md#Envelope schema)
     // `enforcement_points` is required on PASS and `non_blocking_observations` is
     // required (empty allowed) on every verdict: Brain transcribes the two arrays
@@ -582,12 +659,88 @@ function assertEnforcementPointClosure(envelope: EnvelopePayload): void {
 }
 
 /** The single closed-set executor shared by construct and validate. */
-function assertReviewClosedSet(value: unknown): EnvelopePayload {
+/**
+ * Cross-field closure (S130-A-T02): the per-obligation evidence table names
+ * each Plan PO / Seam address at most once, every address must belong to the
+ * envelope's own planRef, and a PASS may not carry an evidence gap.
+ */
+function assertObligationEvidenceClosure(envelope: EnvelopePayload): void {
+  const entries = envelope.obligation_evidence;
+  if (!Array.isArray(entries)) return; // schema presence already failed closed
+  const seen = new Set<string>();
+  for (const [index, entry] of entries.entries()) {
+    const record = entry as Record<string, unknown>;
+    const obligationRef = record.obligation_ref;
+    if (typeof obligationRef !== 'string') continue;
+    const split = splitRootRelativeRef(obligationRef);
+    if (seen.has(obligationRef)) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        `obligation_evidence repeats obligation_ref ${JSON.stringify(obligationRef)} — each Plan PO / Seam obligation is reported exactly once`,
+        [{ path: `review_result_envelope.obligation_evidence[${index}].obligation_ref`, message: 'Duplicate obligation_ref in obligation_evidence' }],
+      );
+    }
+    seen.add(obligationRef);
+    if (envelope.verdict === 'PASS') {
+      const evidenceRefs = record.evidence_refs;
+      if (Array.isArray(evidenceRefs) && evidenceRefs.length === 0) {
+        throw new EnvelopeValidationError(
+          'RESULT_INVALID',
+          `PASS review envelope obligation_evidence[${index}] ${JSON.stringify(obligationRef)} carries no accepted evidence — 缺证不能 PASS`,
+          [{ path: `review_result_envelope.obligation_evidence[${index}].evidence_refs`, message: 'PASS requires non-empty accepted evidence_refs for every obligation' }],
+        );
+      }
+    }
+  }
+}
+
+export interface ReviewEnvelopeCheckOptions {
+  readonly gitRoot?: string;
+  readonly root?: string;
+  readonly projectRoot?: string;
+  readonly deliveryCycleId?: string;
+  readonly delivery_cycle_id?: string;
+  readonly cycleId?: string;
+  readonly plan?: { readonly ref: string; readonly path: string; readonly sha256: string };
+  readonly planBasis?: { readonly ref: string; readonly path: string; readonly sha256: string };
+  readonly expectedPlan?: { readonly ref: string; readonly path: string; readonly sha256: string };
+  readonly acceptedPlan?: { readonly ref: string; readonly path: string; readonly sha256: string };
+}
+
+function assertReviewEnvelopeCurrentStateClosure(envelope: EnvelopePayload, options?: ReviewEnvelopeCheckOptions): void {
+  if (options === undefined) return;
+  const gitRoot = options.gitRoot ?? options.root ?? options.projectRoot;
+  if (typeof gitRoot !== 'string' || gitRoot.length === 0) {
+    throw new EnvelopeValidationError('RESULT_INVALID', 'review envelope semantic self-check requires the project Git root', [
+      { path: 'review_result_envelope.obligation_evidence', message: 'project Git root is required for review envelope verification' },
+    ]);
+  }
+  const deliveryCycleId = options.deliveryCycleId ?? options.delivery_cycle_id ?? options.cycleId;
+  const plan = options.plan ?? options.planBasis ?? options.expectedPlan ?? options.acceptedPlan;
+  // Lazy require keeps the pure envelope module free of a static runtime cycle.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const materials = (module as { require: (id: string) => unknown }).require('../evidence/stage-review-materials') as typeof import('../evidence/stage-review-materials');
+  const result = materials.validateReviewEnvelopeAgainstCurrentState({
+    gitRoot,
+    deliveryCycleId,
+    plan,
+    envelope,
+  });
+  if (!result.ok) {
+    const message = result.message ?? 'review envelope obligation_evidence verification failed';
+    throw new EnvelopeValidationError('RESULT_INVALID', message, [
+      { path: 'review_result_envelope.obligation_evidence', message },
+    ]);
+  }
+}
+function assertReviewClosedSet(value: unknown, options?: ReviewEnvelopeCheckOptions): EnvelopePayload {
   const envelope = REVIEW_SCHEMA.validate(value);
   assertFindingEvidenceRefsClosure(envelope);
   assertScopeModePairing(envelope);
   assertVerdictAxisClosure(envelope);
   assertEnforcementPointClosure(envelope);
+  assertObligationEvidenceClosure(envelope);
+  assertReviewEnvelopeCurrentStateClosure(envelope, options);
   return envelope;
 }
 
@@ -600,8 +753,8 @@ function assertReviewClosedSet(value: unknown): EnvelopePayload {
  *
  * @throws {EnvelopeValidationError} on any closed-set violation.
  */
-export function constructReviewEnvelope(input: unknown): EnvelopePayload {
-  return assertReviewClosedSet(input);
+export function constructReviewEnvelope(input: unknown, options?: ReviewEnvelopeCheckOptions): EnvelopePayload {
+  return assertReviewClosedSet(input, options);
 }
 
 /**
@@ -610,8 +763,8 @@ export function constructReviewEnvelope(input: unknown): EnvelopePayload {
  *
  * @throws {EnvelopeValidationError} on any closed-set violation.
  */
-export function validateReviewEnvelope(value: unknown): EnvelopePayload {
-  return assertReviewClosedSet(value);
+export function validateReviewEnvelope(value: unknown, options?: ReviewEnvelopeCheckOptions): EnvelopePayload {
+  return assertReviewClosedSet(value, options);
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +807,7 @@ export const STAGE_REVIEWER_DISPATCH_SCHEMA = defineEnvelopeSchema({
       presence: 'required',
       kind: { kind: 'list', element: { kind: 'check', check: isSliceEvidenceRef }, nonEmpty: true },
     },
+    { name: 'review_materials', presence: 'required', kind: { kind: 'object', fields: REVIEW_MATERIALS_FIELDS_DECL } },
     { name: 'review_snapshot_ref', presence: 'required', kind: { kind: 'check', check: isRootRelativeRef } },
     { name: 'actionToken', presence: 'required', kind: { kind: 'opaque' } },
     { name: 'verification_type', presence: 'required', kind: { kind: 'enum', values: [...REVIEW_VERIFICATION_TYPES] } },
@@ -724,10 +878,89 @@ function assertSliceEvidenceAttribution(envelope: EnvelopePayload): EnvelopePayl
   return envelope;
 }
 
+/**
+ * Cross-field closure (same-shape logic used by BOTH construct and validate —
+ * single source): the review_materials carrier binds the scope/mode-specific
+ * evidence kind and the dispatch's own Plan path (stage-review.md「Review
+ * materials schema」; contracts review-materials-contract).
+ */
+function assertMaintenanceBindingFieldSet(binding: unknown): void {
+  if (typeof binding !== 'object' || binding === null || Array.isArray(binding)) return;
+  const record = binding as Record<string, unknown>;
+  const camel = ['frozenSnapshotRef', 'frozenSnapshotSha256', 'frozenFactCount', 'forensicRef', 'forensicSha256', 'auditRef', 'auditSha256'];
+  const snake = ['frozen_snapshot_ref', 'frozen_snapshot_sha256', 'frozen_fact_count', 'forensic_ref', 'forensic_sha256', 'audit_ref', 'audit_sha256'];
+  const camelPresent = camel.filter((key) => Object.hasOwn(record, key)).length;
+  const snakePresent = snake.filter((key) => Object.hasOwn(record, key)).length;
+  const camelMissing = camel.filter((key) => !Object.hasOwn(record, key) && record[key] === undefined);
+  const snakeMissing = snake.filter((key) => !Object.hasOwn(record, key) && record[key] === undefined);
+  const camelComplete = camel.every((key) => Object.hasOwn(record, key));
+  const snakeComplete = snake.every((key) => Object.hasOwn(record, key));
+  if (camelComplete && snakePresent === 0) return;
+  if (snakeComplete && camelPresent === 0) return;
+  const missing = snakePresent > camelPresent ? snakeMissing : camelMissing;
+  const style = snakePresent > camelPresent ? 'snake_case' : 'camelCase';
+  throw new EnvelopeValidationError(
+    'RESULT_INVALID',
+    'stage_reviewer_dispatch review_materials.maintenance_binding must be one complete ' + style + ' frozen/forensic/audit binding; missing ' + missing.join(', '),
+    missing.map((key) => ({ path: 'stage_reviewer_dispatch.review_materials.maintenance_binding.' + key, message: 'Required field is missing' })),
+  );
+}
+function assertDispatchReviewMaterialsClosure(envelope: EnvelopePayload): EnvelopePayload {
+  const materials = envelope.review_materials as Record<string, unknown> | undefined;
+  if (materials === undefined || typeof materials !== 'object' || materials === null || Array.isArray(materials)) {
+    return envelope; // schema presence already failed closed
+  }
+  const mode = envelope.execution_mode;
+  const hasSnapshotRefs = Array.isArray(materials.snapshot_evidence_refs);
+  const hasMaintenanceBinding = materials.maintenance_binding !== undefined;
+  if (mode === 'NORMAL') {
+    if (!hasSnapshotRefs || (materials.snapshot_evidence_refs as readonly unknown[]).length === 0) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        'stage_reviewer_dispatch review_materials.snapshot_evidence_refs is required for NORMAL review (the applied verification artifact reference)',
+        [{ path: 'stage_reviewer_dispatch.review_materials.snapshot_evidence_refs', message: 'NORMAL requires the applicable snapshot evidence references' }],
+      );
+    }
+    if (hasMaintenanceBinding) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        'stage_reviewer_dispatch review_materials.maintenance_binding is forbidden for NORMAL review',
+        [{ path: 'stage_reviewer_dispatch.review_materials.maintenance_binding', message: 'NORMAL must not carry a maintenance binding' }],
+      );
+    }
+  } else if (mode === 'MES_MAINTENANCE') {
+    if (!hasMaintenanceBinding) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        'stage_reviewer_dispatch review_materials.maintenance_binding is required for MES_MAINTENANCE review (frozen/forensic/audit evidence)',
+        [{ path: 'stage_reviewer_dispatch.review_materials.maintenance_binding', message: 'MES_MAINTENANCE requires the existing frozen/forensic/audit binding' }],
+      );
+    }
+    assertMaintenanceBindingFieldSet(materials.maintenance_binding);
+    if (hasSnapshotRefs) {
+      throw new EnvelopeValidationError(
+        'RESULT_INVALID',
+        'stage_reviewer_dispatch review_materials.snapshot_evidence_refs is forbidden for MES_MAINTENANCE review — normal integrated snapshot/artifact cannot substitute for maintenance evidence',
+        [{ path: 'stage_reviewer_dispatch.review_materials.snapshot_evidence_refs', message: 'MES_MAINTENANCE must not carry normal snapshot evidence refs' }],
+      );
+    }
+  }
+  const plan = materials.plan as Record<string, unknown> | undefined;
+  if (plan !== undefined && typeof plan.path === 'string' && plan.path !== envelope.plan_ref) {
+    throw new EnvelopeValidationError(
+      'RESULT_INVALID',
+      'stage_reviewer_dispatch review_materials.plan.path ' + JSON.stringify(plan.path) + ' does not equal the dispatch plan_ref ' + JSON.stringify(envelope.plan_ref) + ' — the materials must bind this dispatch\'s Plan',
+      [{ path: 'stage_reviewer_dispatch.review_materials.plan.path', message: 'review_materials.plan.path must equal plan_ref' }],
+    );
+  }
+  return envelope;
+}
 /** The single closed-set executor shared by construct and validate. */
 function assertStageReviewerDispatchClosedSet(value: unknown): EnvelopePayload {
-  return assertSliceEvidenceAttribution(
-    assertDispatchScopeModePairing(STAGE_REVIEWER_DISPATCH_SCHEMA.validate(value)),
+  return assertDispatchReviewMaterialsClosure(
+    assertSliceEvidenceAttribution(
+      assertDispatchScopeModePairing(STAGE_REVIEWER_DISPATCH_SCHEMA.validate(value)),
+    ),
   );
 }
 

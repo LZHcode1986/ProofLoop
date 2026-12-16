@@ -21,17 +21,57 @@ export interface ProtectedScopeInput {
   readonly protectedRoots: readonly string[];
 }
 
-export const CANONICAL_PROTECTED_ROOTS: readonly string[] = [
-  '.proofloop',
-  '.git',
-  'delivery/archive',
-  // `delivery/archive` also carries the current Map archive face
-  // (`project-stage-map-<NN>.md`, ADR-045): only the controlled `map-archive`
-  // pure-rename transaction may create a NEW numbered destination there.
-  // `delivery/stage-map-archive` is the ADR-044 legacy generation-directory
-  // root: a historical snapshot, read-only for EVERY writer.
-  'delivery/stage-map-archive',
-] as const;
+/**
+ * (PO-S125-B-05 / PO-S125-B-06) The ONE owner of "which writer may write a
+ * protected root". Every consumer (Work Packet allowed scope, Integration, the
+ * ordinary boundary kinds, `frontend-merge`) derives its answer from THIS table
+ * — no second list, no per-module copy. An empty `owners` list means "no writer
+ * may write it"; `delivery/frontend` is owned by the controlled
+ * `frontend-merge` boundary alone (its own records), so every other writer is
+ * refused before any write.
+ */
+export type ProtectedWriter = 'work-packet' | 'boundary' | 'integration' | 'frontend-merge';
+
+export interface ProtectedRootRule {
+  readonly root: string;
+  /** The writers allowed to write under this root; empty = nobody. */
+  readonly owners: readonly ProtectedWriter[];
+}
+
+export const PROTECTED_ROOT_RULES: readonly ProtectedRootRule[] = [
+  { root: '.proofloop', owners: [] },
+  { root: '.git', owners: [] },
+  // Read-only archive roots: only the controlled artifact-archive transaction
+  // may write delivery/archive (PO-S32-D-03) — the same root carries the
+  // current Map archive face (ADR-045) — and the ADR-044 legacy Map
+  // generation-directory root is read-only for EVERY writer.
+  { root: 'delivery/archive', owners: [] },
+  { root: 'delivery/stage-map-archive', owners: [] },
+  // The frontend record surface: `delivery/frontend/<cycle>/**` is written by
+  // the ONE controlled `frontend-merge` boundary; no other writer may touch it.
+  { root: 'delivery/frontend', owners: ['frontend-merge'] },
+];
+
+/** Canonical protected roots (root-relative), derived from the ONE rule table. */
+export const CANONICAL_PROTECTED_ROOTS: readonly string[] = PROTECTED_ROOT_RULES.map((rule) => rule.root);
+
+/** The protected root containing `relative`, if any (longest match). */
+export function protectedRootRuleOf(relative: string): ProtectedRootRule | undefined {
+  let hit: ProtectedRootRule | undefined;
+  for (const rule of PROTECTED_ROOT_RULES) {
+    if (relative === rule.root || relative.startsWith(`${rule.root}/`)) {
+      if (hit === undefined || rule.root.length > hit.root.length) hit = rule;
+    }
+  }
+  return hit;
+}
+
+/** True when THIS writer may not write `relative` (root match + ownership). */
+export function isProtectedForWriter(relative: string, writer: ProtectedWriter): boolean {
+  const rule = protectedRootRuleOf(relative);
+  if (rule === undefined) return false;
+  return !rule.owners.includes(writer);
+}
 
 function fail(code: VNextHandoffError['code'], message: string): never {
   throw new VNextHandoffError(code, message);

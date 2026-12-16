@@ -78,8 +78,13 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { validateSpvDispatchEnvelope, validateSpvResultEnvelope } from '../envelope/spv-result';
+import { SPV_MAP_VERDICTS, SPV_VERDICTS, validateSpvDispatchEnvelope, validateSpvResultEnvelope } from '../envelope/spv-result';
 import { isNonEmptyString } from '../mes/semantic-event-common';
+import type {
+  ResultTimeGuidance,
+  ResultTimeGuidanceDiagnostic,
+  ResultTimeGuidanceScope,
+} from '../mes/work-item-result-guidance';
 import { canonicalStringify } from '../canonical';
 import { computeResultPayloadDigest, validateWorkerTaskResult } from '../execute/task-result';
 import type { ValidatedWorkerTaskResult } from '../execute/task-result';
@@ -210,7 +215,7 @@ export type SourceIntakePreparation =
       /**
        * Wrapper mis-send observations of this call's own parent-session source
        * (S43-B-T01 / PO-S43-B-02). Pure in-memory evidence about the deliveries
-       * that hid a closed packet inside a CLI wrapper: never a record, never
+       * that hid a closed packet inside a wrapper (CLI wrapper or repeated transport envelope): never a record, never
        * persisted, never a new source.
        */
       readonly wrapper_presentations: readonly SourceIntakeWrapperPresentation[];
@@ -499,29 +504,75 @@ export function dispatchFactsFrom(
       // not the flow-declared dispatch packet
     }
   }
-  if (packets.length !== 1) return undefined;
-  const packet = packets[0];
+  if (packets.length === 1) {
+    const packet = packets[0];
+    const stageId = packet.stage_id;
+    const mapRef = packet.project_stage_map_ref;
+    const gitBasis = asRecord(packet.git_basis);
+    const scope = asRecord(packet.scope);
+    const head = gitBasis?.head;
+    const candidateRef = packet.candidate_plan_ref;
+    if (!sameProjectRoot(projectRoot, packet.project_root)) return undefined;
+    if (!isNonEmptyString(stageId) || scope?.stage !== stageId) return undefined;
+    if (mapRef !== `delivery/project-stage-map.md#${stageId}`) return undefined;
+    if (!isNonEmptyString(head) || !isNonEmptyString(candidateRef)) return undefined;
+    if (!isNonEmptyString(packet.actionToken) || !isNonEmptyString(packet.expected_result)) return undefined;
+    const digest = deriveExactBlobDigest(projectRoot, head, candidateRef);
+    if (digest === undefined) return undefined;
+    return {
+      kind: 'dispatch',
+      native_key: `dispatch:${toolCallId}`,
+      dispatch_token: packet.actionToken,
+      candidate_ref: candidateRef,
+      candidate_digest: digest,
+      verdict: packet.expected_result,
+      git_head: head,
+      stage_id: stageId,
+      recipient,
+    };
+  }
+  if (packets.length > 1) return undefined;
+  // S130-A-T02: the Brain→Stage Reviewer dispatch is the "original dispatch
+  // binding" a Review Result must correspond to. It has no dispatch envelope
+  // family in source-intake before S130; capture its exact Plan triple,
+  // integration snapshot and token here (same shape, never a second source).
+  let reviewerPackets: EntryRecord[] = [];
+  try {
+    // Lazy require avoids a static cycle through review-envelope.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const reviewerEnvelope = (module as { require: (id: string) => unknown }).require('../envelope/review-envelope') as typeof import('../envelope/review-envelope');
+    for (const carried of carriedObjects(message)) {
+      try {
+        const validated = reviewerEnvelope.validateStageReviewerDispatchEnvelope(carried as unknown);
+        if (validated !== undefined) reviewerPackets.push(validated as EntryRecord);
+      } catch {
+        // not the flow-declared Stage Reviewer dispatch packet
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  if (reviewerPackets.length !== 1) return undefined;
+  const packet = reviewerPackets[0];
   const stageId = packet.stage_id;
-  const mapRef = packet.project_stage_map_ref;
-  const gitBasis = asRecord(packet.git_basis);
-  const scope = asRecord(packet.scope);
-  const head = gitBasis?.head;
-  const candidateRef = packet.candidate_plan_ref;
-  if (!sameProjectRoot(projectRoot, packet.project_root)) return undefined;
-  if (!isNonEmptyString(stageId) || scope?.stage !== stageId) return undefined;
-  if (mapRef !== `delivery/project-stage-map.md#${stageId}`) return undefined;
-  if (!isNonEmptyString(head) || !isNonEmptyString(candidateRef)) return undefined;
-  if (!isNonEmptyString(packet.actionToken) || !isNonEmptyString(packet.expected_result)) return undefined;
-  const digest = deriveExactBlobDigest(projectRoot, head, candidateRef);
-  if (digest === undefined) return undefined;
+  const planRef = packet.plan_ref;
+  const snapshotRef = packet.review_snapshot_ref;
+  const materials = asRecord(packet.review_materials);
+  const plan = asRecord(materials?.plan);
+  if (!isNonEmptyString(stageId) || !isNonEmptyString(packet.actionToken) || !isNonEmptyString(planRef)) return undefined;
+  if (!isNonEmptyString(snapshotRef)) return undefined;
+  if (!isNonEmptyString(plan?.path) || !isNonEmptyString(plan?.sha256) || !isNonEmptyString(plan?.ref)) return undefined;
+  if (plan.path !== planRef) return undefined;
+  const digest = deriveExactBlobDigest(projectRoot, plan.ref, plan.path);
+  if (digest === undefined || digest !== plan.sha256) return undefined;
   return {
     kind: 'dispatch',
     native_key: `dispatch:${toolCallId}`,
     dispatch_token: packet.actionToken,
-    candidate_ref: candidateRef,
+    candidate_ref: planRef,
     candidate_digest: digest,
-    verdict: packet.expected_result,
-    git_head: head,
+    verdict: 'REVIEW',
+    git_head: snapshotRef,
     stage_id: stageId,
     recipient,
   };
@@ -584,20 +635,15 @@ function wholeJsonValue(text: string): unknown {
 }
 
 /**
- * The texts one delivery can PRESENT a Result in: its own body, plus (recursively,
- * bounded) the `message` of any `herdr-link/1` envelope it is. A real delivery is
- * normally an envelope whose `message` is the peer's own content.
+ * The text one delivery can PRESENT a Result in: its own body (the peer's own
+ * send content). A `herdr-link/1` envelope carried INSIDE that body is a
+ * nested transport envelope, never a trusted inbound carrier: it is
+ * deliberately NOT unwrapped here. `wrapperPresentationsFrom` names it as a
+ * mis-send observation when it hides a closed packet for this dispatch
+ * (S122-B-T01 / E2E-118).
  */
 function inboundPayloadTexts(body: string): string[] {
-  const texts: string[] = [];
-  let current = body;
-  for (let depth = 0; depth < 3; depth += 1) {
-    texts.push(current);
-    const whole = wholeJsonValue(current);
-    if (!isLinkEnvelope(whole)) return texts;
-    current = whole.message;
-  }
-  return texts;
+  return [body];
 }
 
 /**
@@ -617,11 +663,14 @@ function payloadSegments(text: string): CarriedSpan[] {
 
 /**
  * The closed wrapper shapes a delivery can carry a constructed packet inside.
- * Both are mistakes of the SENDER's transport, never ProofLoop schemas: the CLI
- * `{kind, payload}` request body and the canonical CLI result envelope
- * (`{ok, command, result, …}`). The intake never unbundles either of them.
+ * The two CLI wrappers are mistakes of the SENDER's transport, never ProofLoop
+ * schemas: the `{kind, payload}` request body and the canonical CLI result
+ * envelope (`{ok, command, result, …}`). The third is a delivery whose Result
+ * body repeated the `herdr-link/1` transport envelope: the inner envelope's
+ * `message` is the peer's actual send content. The intake never unbundles any
+ * of them into a trusted inbound record.
  */
-export type SourceIntakeWrapperKind = 'kind_payload' | 'cli_envelope';
+export type SourceIntakeWrapperKind = 'kind_payload' | 'cli_envelope' | 'link_envelope';
 
 /**
  * ONE real inbound delivery that presented a CLOSED packet for this branch ONLY
@@ -640,6 +689,13 @@ export interface SourceIntakeWrapperPresentation extends SourceIntakeCorresponde
 function wrapperInnerPayload(value: unknown): { readonly wrapper: SourceIntakeWrapperKind; readonly inner: unknown } | undefined {
   const record = asRecord(value);
   if (record === undefined) return undefined;
+  // A Result body that repeated the transport envelope: the inner `message` is
+  // the peer's actual send content. An absent / non-JSON message is never
+  // claimed as a wrapper mis-send (only a closed packet is named below).
+  if (isLinkEnvelope(record)) {
+    const inner = wholeJsonValue(record.message);
+    return inner === undefined ? undefined : { wrapper: 'link_envelope', inner };
+  }
   // The CLI request wrapper is EXACTLY `{kind, payload}`.
   if (isNonEmptyString(record.kind) && asRecord(record.payload) !== undefined && Object.keys(record).length === 2) {
     return { wrapper: 'kind_payload', inner: record.payload };
@@ -671,6 +727,9 @@ function wrapperPresentationsFrom(body: string, envelope: SourceIntakeLinkEnvelo
       const wrapper = wrapperInnerPayload(span.value);
       if (wrapper === undefined) continue;
       for (const [packetKind, validate] of WRAPPER_CARRIED_PACKETS) {
+        // A repeated transport envelope is a Result-body mistake only; a nested
+        // dispatch envelope is never named as this Result mis-send.
+        if (wrapper.wrapper === 'link_envelope' && packetKind !== 'spv_result') continue;
         let packet: EntryRecord | undefined;
         try {
           packet = asRecord(validate(wrapper.inner));
@@ -831,7 +890,7 @@ export type SourceIntakeReplayResult =
       readonly facts: readonly SourceIntakeNativeFacts[];
       /**
        * Wrapper mis-send observations of THIS branch (S43-B-T01 / PO-S43-B-02):
-       * deliveries that hid a closed packet inside a CLI wrapper. Observations
+       * deliveries that hid a closed packet inside a wrapper (CLI or repeated transport envelope). Observations
        * only — they add no fact and change no counting.
        */
       readonly wrapper_presentations: readonly SourceIntakeWrapperPresentation[];
@@ -1350,7 +1409,17 @@ function frozenWorkerResultOriginal(data: unknown): SourceIntakeWorkerResultOrig
  *    fails closed typed before any durable write and names the missing input.
  */
 export type SourceIntakeWorkerResultProvenance =
-  | { readonly state: 'no_link_context'; readonly reason: string }
+  | {
+      readonly state: 'no_link_context';
+      /**
+       * WHAT made this branch unable to answer. The accept path treats every
+       * cause as "the interlock does not apply to this library seam"; the
+       * explicit read entry (S122-C-T01) must name the cause instead, so the
+       * one resolver exposes it here rather than letting a caller parse reasons.
+       */
+      readonly cause: 'no_parent_session' | 'foreign_workspace' | 'no_original';
+      readonly reason: string;
+    }
   | { readonly state: 'resolved'; readonly original: SourceIntakeWorkerResultOriginal }
   | { readonly state: 'unresolved'; readonly code: SourceIntakeErrorCode; readonly reason: string };
 
@@ -1365,6 +1434,7 @@ export function resolveWorkerResultProvenance(
   if (!isNonEmptyString(sessionFile) || !isNonEmptyString(sessionIdentity)) {
     return {
       state: 'no_link_context',
+      cause: 'no_parent_session',
       reason: `no parent session context (${SOURCE_INTAKE_PARENT_SESSION_FILE_ENV} / ${SOURCE_INTAKE_PARENT_SESSION_ID_ENV}) — the original is never read from a workspace "latest session"`,
     };
   }
@@ -1410,6 +1480,7 @@ export function resolveWorkerResultProvenance(
   if (path.resolve(parsed.value.cwd) !== resolvedRoot) {
     return {
       state: 'no_link_context',
+      cause: 'foreign_workspace',
       reason: `the parent session header cwd ${JSON.stringify(parsed.value.cwd)} is not this accept root ${JSON.stringify(resolvedRoot)} — another workspace's session never carries this root's Link chain`,
     };
   }
@@ -1461,6 +1532,7 @@ export function resolveWorkerResultProvenance(
   if (originals.length === 0 && otherRoundDeliveries.length === 0) {
     return {
       state: 'no_link_context',
+      cause: 'no_original',
       reason: `this call's own branch carries no inbound Link Worker Result original — the interlock applies only where the Result really arrived over Link`,
     };
   }
@@ -1491,10 +1563,141 @@ export function resolveWorkerResultProvenance(
   return { state: 'resolved', original: [...distinct.values()][0] };
 }
 
+/**
+ * S122-C-T01 — the explicit read entry's resolution of ONE frozen Worker Result
+ * original (contracts §9.1 `worker-result-original-read`).
+ *
+ * It reuses `resolveWorkerResultProvenance` verbatim — the SAME root / session
+ * branch / identity / canonical-digest verification the accept provenance
+ * interlock performs — and adds only the read-entry obligations:
+ *  - every `no_link_context` cause becomes a NAMED refusal (an explicit read has
+ *    no "not applicable" library seam);
+ *  - the delivered original must have been sent under the CURRENT authorization
+ *    this call presents (`action_token`): an expired/superseded authorization
+ *    never retrieves the delivery;
+ *  - the frozen entry's own payload digest is recomputed through the existing
+ *    Result seam, so the returned canonical content and digests are the
+ *    delivered ones.
+ * It writes NOTHING: no session view, no MES fact, no Git object.
+ */
+export interface WorkerResultOriginalReadValue {
+  readonly delivery: {
+    readonly native_key: string;
+    readonly result_id: string;
+    readonly payload_digest: string;
+    readonly canonical_sha256: string;
+  };
+  readonly original: Readonly<Record<string, unknown>>;
+}
+
+export type WorkerResultOriginalReadResult =
+  | { readonly ok: true; readonly value: WorkerResultOriginalReadValue }
+  | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+export function readWorkerResultOriginal(
+  projectRoot: string,
+  focus: SourceIntakeWorkerResultFocus,
+  env: SourceIntakeEnv = process.env,
+): WorkerResultOriginalReadResult {
+  const provenance = resolveWorkerResultProvenance(projectRoot, focus, env);
+  if (provenance.state === 'no_link_context') {
+    const code: SourceIntakeErrorCode =
+      provenance.cause === 'foreign_workspace'
+        ? 'INTAKE.CWD_MISMATCH'
+        : provenance.cause === 'no_parent_session'
+          ? 'INTAKE.NO_LOCATOR'
+          : 'INTAKE.RECORD_MISSING';
+    return { ok: false, code, reason: provenance.reason };
+  }
+  if (provenance.state === 'unresolved') {
+    return { ok: false, code: provenance.code, reason: provenance.reason };
+  }
+  const original = provenance.original;
+  if (original.action_token !== focus.actionToken) {
+    return {
+      ok: false,
+      code: 'INTAKE.RECORD_FACT_MISMATCH',
+      reason: `the frozen original ${JSON.stringify(original.native_key)} for resultId ${JSON.stringify(focus.resultId)} was delivered under a different Slice-lane authorization than the one this read presents — an expired or foreign authorization never retrieves the delivery`,
+    };
+  }
+  let payloadDigest: string;
+  try {
+    payloadDigest = computeResultPayloadDigest(validateWorkerTaskResult(original.result));
+  } catch {
+    return {
+      ok: false,
+      code: 'INTAKE.UNREADABLE',
+      reason: `the frozen original ${JSON.stringify(original.native_key)} no longer passes the Worker Result validator — its canonical content cannot be returned as a directly acceptable original`,
+    };
+  }
+  if (payloadDigest !== original.payload_digest) {
+    return {
+      ok: false,
+      code: 'INTAKE.UNREADABLE',
+      reason: `the frozen original ${JSON.stringify(original.native_key)} declares payload digest ${original.payload_digest} but its own bytes derive ${payloadDigest} — a rewritten original never becomes a source`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      delivery: {
+        native_key: original.native_key,
+        result_id: original.result_id,
+        payload_digest: original.payload_digest,
+        canonical_sha256: original.canonical_sha256,
+      },
+      original: original.result,
+    },
+  };
+}
+
 /** One named member of the interlock's byte comparison (never a generic "invalid"). */
 export interface WorkerResultProvenanceMismatch {
   readonly member: 'resultId' | 'payload' | 'stageSlice' | 'taskId' | 'actionToken' | 'gitBasis';
+  /**
+   * S122-C-T01 boundary: the FIRST differing member PATH inside the closed
+   * object (e.g. `payload.summary`, `payload.changedFiles[0]`), or the missing
+   * member. It is a locator only — the refusal never echoes the delivered text.
+   */
+  readonly path?: string;
   readonly detail: string;
+}
+
+/**
+ * The FIRST member path at which two closed JSON values differ (member locator
+ * only; no delivered value is ever echoed by the refusal).
+ */
+function firstDifferingPath(original: unknown, submitted: unknown, prefix: string): string | undefined {
+  const originalRecord = isRecordObject(original) ? original : undefined;
+  const submittedRecord = isRecordObject(submitted) ? submitted : undefined;
+  if (originalRecord !== undefined && submittedRecord !== undefined) {
+    const keys = [...new Set([...Object.keys(originalRecord), ...Object.keys(submittedRecord)])].sort();
+    for (const key of keys) {
+      const next = `${prefix}.${key}`;
+      if (!(key in originalRecord)) return `${next} (not in the delivered original)`;
+      if (!(key in submittedRecord)) return `${next} (missing from the submitted Result)`;
+      const nested = firstDifferingPath(originalRecord[key], submittedRecord[key], next);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  }
+  if (Array.isArray(original) && Array.isArray(submitted)) {
+    const length = Math.max(original.length, submitted.length);
+    for (let index = 0; index < length; index += 1) {
+      const next = `${prefix}[${index}]`;
+      if (index >= original.length) return `${next} (not in the delivered original)`;
+      if (index >= submitted.length) return `${next} (missing from the submitted Result)`;
+      const nested = firstDifferingPath(original[index], submitted[index], next);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  }
+  if (canonicalStringify(original) === canonicalStringify(submitted)) return undefined;
+  return prefix.length > 0 ? prefix : '(root)';
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -1543,27 +1746,42 @@ export function compareWorkerResultToFrozenOriginal(
     };
   }
   const payloadDigest = computeResultPayloadDigest(validated);
+  const firstPath = firstDifferingPath(original.result, submitted, 'payload');
   if (payloadDigest !== original.payload_digest) {
     return {
       member: 'payload',
+      ...(firstPath === undefined ? {} : { path: firstPath }),
       detail: `submitted payload digest ${payloadDigest} is not the delivered ${original.payload_digest}`,
     };
   }
   return {
     member: 'payload',
+    ...(firstPath === undefined ? {} : { path: firstPath }),
     detail: `the submitted Worker Result bytes (${submittedDigest}) are not the delivered bytes (${original.canonical_sha256})`,
   };
 }
 
+/** The validated parent Host session original: identity, root and active branch. */
+export interface ParentSessionSource {
+  readonly session_id: string;
+  readonly project_root: string;
+  readonly session_root: string;
+  readonly file: string;
+  readonly branch: readonly Record<string, unknown>[];
+}
+
+export type ParentSessionSourceRead =
+  | { readonly ok: true; readonly value: ParentSessionSource }
+  | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
 /**
- * Prepare THIS call's intake context from the parent Pi session's own native
- * branch + minimal capture entries (on demand, no persistence of the locator).
+ * Read the parent Pi session's own native branch with the SAME locator /
+ * root-bound / identity / cwd judgments the source intake uses. Addressing
+ * only: no source record is derived here. A missing locator keeps the intake
+ * `INTAKE.NO_LOCATOR` shape so a caller can distinguish "no Host session
+ * context" from a present but unreadable original.
  */
-export function prepareParentSessionSource(
-  projectRoot: string,
-  env: SourceIntakeEnv,
-  focusToken?: string,
-): SourceIntakePreparation {
+export function readParentSessionSource(projectRoot: string, env: SourceIntakeEnv): ParentSessionSourceRead {
   const resolvedRoot = path.resolve(projectRoot);
   const sessionFile = env[SOURCE_INTAKE_PARENT_SESSION_FILE_ENV];
   const sessionIdentity = env[SOURCE_INTAKE_PARENT_SESSION_ID_ENV];
@@ -1621,7 +1839,1016 @@ export function prepareParentSessionSource(
       `the parent session header cwd ${JSON.stringify(parsed.value.cwd)} does not equal the project root ${JSON.stringify(resolvedRoot)}`,
     );
   }
-  const replay = replaySessionFacts(parsed.value.branch, resolvedRoot, focusToken);
+  return {
+    ok: true,
+    value: {
+      session_id: parsed.value.session_identity,
+      project_root: resolvedRoot,
+      session_root: resolvedSessionRoot,
+      file: resolvedFile,
+      branch: parsed.value.branch,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// S131-A-T01 — native SPV / Stage Reviewer receipt receive projection.
+//
+// SPV and Stage Reviewer results arrive as native `herdr-link/1` deliveries in
+// Brain's own active branch. This read-only projection binds each receipt to a
+// SUCCESSFUL original dispatch on that same branch (family owner validate +
+// exact family correspondence), then hands the VERIFIED result identity to the
+// shared `deriveVerifiedResultTimeGuidance` projection. It writes nothing: a
+// replay / side branch / failed send / wrapper / restatement never becomes a
+// new arrival, and reopening the session re-derives the same output from the
+// original dispatch + original receipt bytes.
+// ---------------------------------------------------------------------------
+
+export type NativeResultReceiveKind = 'spv_result' | 'review_result_envelope';
+
+export interface NativeResultReceiveAccepted {
+  readonly status: 'accepted';
+  readonly envelope_id: string;
+  readonly result_kind: NativeResultReceiveKind;
+  readonly verdict: string;
+  readonly scope: ResultTimeGuidanceScope;
+  readonly guidance?: ResultTimeGuidance;
+  readonly diagnostic?: ResultTimeGuidanceDiagnostic;
+}
+
+export interface NativeResultReceiveRejected {
+  readonly status: 'rejected';
+  readonly envelope_id: string;
+  readonly code: string;
+  readonly message: string;
+  readonly result_kind?: NativeResultReceiveKind;
+  readonly verdict?: string;
+  readonly scope?: ResultTimeGuidanceScope;
+  readonly mismatch_fields?: readonly string[];
+}
+
+export interface NativeResultReceiveReplay {
+  readonly status: 'replay';
+  readonly envelope_id: string;
+  readonly result_kind?: NativeResultReceiveKind;
+}
+
+export interface NativeResultReceiveNotResult {
+  readonly status: 'not_a_result';
+}
+
+export type NativeResultReceiveOutcome =
+  | NativeResultReceiveAccepted
+  | NativeResultReceiveRejected
+  | NativeResultReceiveReplay
+  | NativeResultReceiveNotResult;
+
+export interface NativeResultReceiveRecord {
+  readonly message_id?: string;
+  readonly envelope_id: string;
+  readonly outcome: NativeResultReceiveOutcome;
+}
+
+export type NativeResultReceivesRead =
+  | { readonly ok: true; readonly session_id: string; readonly receives: readonly NativeResultReceiveRecord[] }
+  | { readonly ok: false; readonly code: SourceIntakeErrorCode; readonly reason: string };
+
+interface NativeOriginalDispatch {
+  readonly native_key: string;
+  readonly kind: 'spv_dispatch' | 'stage_reviewer_dispatch';
+  readonly recipient: string;
+  readonly packet?: EntryRecord;
+  readonly facts?: SourceIntakeDispatchFacts;
+  readonly invalid_reason?: string;
+}
+
+interface NativeReceiveContext {
+  readonly projectRoot: string;
+  readonly dispatches: readonly NativeOriginalDispatch[];
+}
+
+interface NativeReceiveState {
+  readonly seenEnvelope: Map<string, { readonly body: string; readonly result_kind?: NativeResultReceiveKind }>;
+  readonly closedDispatch: Map<
+    string,
+    { readonly result_kind: NativeResultReceiveKind; readonly canonical_result: string }
+  >;
+}
+
+interface NativeSuccessfulSend {
+  readonly tool_call_id: string;
+  readonly recipient: string;
+  readonly message: string;
+}
+
+function resultGuidanceModule(): typeof import('../mes/work-item-result-guidance') {
+  // Lazy require breaks the semantic-event catalog → source-intake session →
+  // work-item-result-guidance → semantic-event cycle during catalog init.
+  return (module as { require: (id: string) => unknown }).require('../mes/work-item-result-guidance') as typeof import('../mes/work-item-result-guidance');
+}
+
+function reviewEnvelopeModule(): typeof import('../envelope/review-envelope') | undefined {
+  try {
+    // Lazy require avoids a static cycle through review-envelope.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return (module as { require: (id: string) => unknown }).require('../envelope/review-envelope') as typeof import('../envelope/review-envelope');
+  } catch {
+    return undefined;
+  }
+}
+
+function stageReviewMaterialsModule(): typeof import('./stage-review-materials') | undefined {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return (module as { require: (id: string) => unknown }).require('./stage-review-materials') as typeof import('./stage-review-materials');
+  } catch {
+    return undefined;
+  }
+}
+
+function sendCallArguments(args: unknown): { readonly to?: string; readonly message?: string } {
+  const record = asRecord(args);
+  if (record === undefined) return {};
+  const nested = record.action === 'send' ? asRecord(record.arguments) : undefined;
+  const to =
+    typeof record.to === 'string'
+      ? record.to
+      : nested !== undefined && typeof nested.to === 'string'
+        ? nested.to
+        : undefined;
+  const message =
+    typeof record.message === 'string'
+      ? record.message
+      : nested !== undefined && typeof nested.message === 'string'
+        ? nested.message
+        : undefined;
+  return {
+    ...(to === undefined ? {} : { to }),
+    ...(message === undefined ? {} : { message }),
+  };
+}
+
+function nativeSuccessfulSends(branch: readonly EntryRecord[]): readonly NativeSuccessfulSend[] {
+  const sentByToolCallId = new Map<string, unknown>();
+  for (const entry of branch) {
+    const message = entryRecordMessage(entry);
+    if (message?.role !== 'toolResult' || !SEND_TOOL_NAMES.has(String(message.toolName))) continue;
+    if (message.isError === true) continue;
+    const toolCallId = message.toolCallId;
+    if (!isNonEmptyString(toolCallId)) continue;
+    if (!sentByToolCallId.has(toolCallId)) sentByToolCallId.set(toolCallId, message.content);
+  }
+  const sends: NativeSuccessfulSend[] = [];
+  const seen = new Set<string>();
+  for (const entry of branch) {
+    const message = entryRecordMessage(entry);
+    if (message === undefined || message.role !== 'assistant' || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      const call = asRecord(block);
+      if (call === undefined || call.type !== 'toolCall' || !SEND_TOOL_NAMES.has(String(call.name))) continue;
+      const toolCallId = call.id;
+      if (!isNonEmptyString(toolCallId) || seen.has(toolCallId)) continue;
+      const args = sendCallArguments(call.arguments);
+      if (args.message === undefined || args.to === undefined) continue;
+      const sent = sentResultRecipient(sentByToolCallId.get(toolCallId));
+      if (sent === undefined || sent !== args.to) continue;
+      seen.add(toolCallId);
+      sends.push({ tool_call_id: toolCallId, recipient: args.to, message: args.message });
+    }
+  }
+  return sends;
+}
+
+function nativeOriginalDispatches(
+  branch: readonly EntryRecord[],
+  projectRoot: string,
+): readonly NativeOriginalDispatch[] {
+  const byKey = new Map<string, NativeOriginalDispatch>();
+  for (const entry of branch) {
+    if (entry.type !== 'custom' || entry.customType !== SOURCE_INTAKE_CAPTURE_ENTRY_TYPE) continue;
+    const data = entry.data;
+    if (!isNativeFacts(data) || data.kind !== 'dispatch') continue;
+    const kind = data.verdict === 'REVIEW' ? 'stage_reviewer_dispatch' : 'spv_dispatch';
+    if (!byKey.has(data.native_key)) {
+      byKey.set(data.native_key, {
+        native_key: data.native_key,
+        kind,
+        recipient: data.recipient,
+        facts: data,
+      });
+    }
+  }
+  const reviewModule = reviewEnvelopeModule();
+  for (const send of nativeSuccessfulSends(branch)) {
+    const key = `dispatch:${send.tool_call_id}`;
+    const spvPackets: EntryRecord[] = [];
+    for (const object of carriedObjects(send.message)) {
+      try {
+        const validated = asRecord(validateSpvDispatchEnvelope(object));
+        if (validated !== undefined) spvPackets.push(validated);
+      } catch {
+        // not the SPV dispatch packet
+      }
+    }
+    let packet: EntryRecord | undefined;
+    let kind: 'spv_dispatch' | 'stage_reviewer_dispatch' | undefined;
+    if (spvPackets.length === 1) {
+      kind = 'spv_dispatch';
+      packet = spvPackets[0];
+    } else if (spvPackets.length === 0 && reviewModule !== undefined) {
+      const reviewerPackets: EntryRecord[] = [];
+      for (const object of carriedObjects(send.message)) {
+        try {
+          const validated = asRecord(reviewModule.validateStageReviewerDispatchEnvelope(object));
+          if (validated !== undefined) reviewerPackets.push(validated);
+        } catch {
+          // not the Stage Reviewer dispatch packet
+        }
+      }
+      if (reviewerPackets.length === 1) {
+        kind = 'stage_reviewer_dispatch';
+        packet = reviewerPackets[0];
+      }
+    }
+    if (packet === undefined || kind === undefined) continue;
+
+    let invalidReason: string | undefined;
+    if (kind === 'spv_dispatch') {
+      const stageId = packet.stage_id;
+      const mapRef = packet.project_stage_map_ref;
+      const gitBasis = asRecord(packet.git_basis);
+      const scope = asRecord(packet.scope);
+      const head = gitBasis?.head;
+      const candidateRef = packet.candidate_plan_ref;
+      if (!sameProjectRoot(projectRoot, packet.project_root)) {
+        invalidReason = 'spv_dispatch.project_root does not equal the active project root';
+      } else if (!isNonEmptyString(stageId) || scope?.stage !== stageId) {
+        invalidReason = 'spv_dispatch scope.stage does not equal stage_id';
+      } else if (mapRef !== `delivery/project-stage-map.md#${stageId}`) {
+        invalidReason = 'spv_dispatch.project_stage_map_ref must be delivery/project-stage-map.md#<stage_id>';
+      } else if (!isNonEmptyString(head) || !isNonEmptyString(packet.actionToken) || !isNonEmptyString(packet.expected_result)) {
+        invalidReason = 'spv_dispatch misses actionToken / git_basis.head / expected_result';
+      } else if (packet.expected_result === 'MAP_READY') {
+        if (candidateRef !== null) invalidReason = 'Map-only spv_dispatch requires candidate_plan_ref null';
+      } else if (packet.expected_result === 'PLAN_READY') {
+        if (!isNonEmptyString(candidateRef)) invalidReason = 'Plan spv_dispatch requires a candidate Plan ref';
+        else if (deriveExactBlobDigest(projectRoot, head, candidateRef) === undefined) {
+          invalidReason = `candidate Plan ${JSON.stringify(candidateRef)} is unreadable at dispatched basis ${JSON.stringify(head)}`;
+        }
+      } else {
+        invalidReason = `spv_dispatch expected_result ${JSON.stringify(packet.expected_result)} is not a declared branch`;
+      }
+    } else {
+      const materials = asRecord(packet.review_materials);
+      const plan = asRecord(materials?.plan);
+      if (!isNonEmptyString(packet.stage_id) || !isNonEmptyString(packet.actionToken)) {
+        invalidReason = 'stage_reviewer_dispatch misses stage_id / actionToken';
+      } else if (
+        !isNonEmptyString(packet.plan_ref) ||
+        !isNonEmptyString(plan?.path) ||
+        plan.path !== packet.plan_ref ||
+        !isNonEmptyString(plan?.ref) ||
+        !isNonEmptyString(plan?.sha256)
+      ) {
+        invalidReason = 'stage_reviewer_dispatch review_materials.plan is not bound to plan_ref';
+      } else if (!isNonEmptyString(packet.review_snapshot_ref)) {
+        invalidReason = 'stage_reviewer_dispatch misses review_snapshot_ref';
+      } else {
+        const digest = deriveExactBlobDigest(projectRoot, plan.ref, plan.path);
+        if (digest === undefined || digest !== plan.sha256) {
+          invalidReason = 'stage_reviewer_dispatch review_materials.plan does not match the exact Plan blob at its basis';
+        }
+      }
+    }
+    const record: NativeOriginalDispatch = {
+      native_key: key,
+      kind,
+      recipient: send.recipient,
+      packet,
+      ...(invalidReason === undefined ? {} : { invalid_reason: invalidReason }),
+    };
+    const existing = byKey.get(key);
+    if (existing === undefined || existing.packet === undefined) byKey.set(key, record);
+  }
+  return [...byKey.values()];
+}
+
+function resultKindOfObject(value: unknown): NativeResultReceiveKind | undefined {
+  const record = asRecord(value);
+  if (record === undefined || !('verdict' in record)) return undefined;
+  const looksReview = [
+    'review_scope',
+    'reviewSnapshotRef',
+    'outcome_verdict',
+    'composition_verdict',
+    'authority_verdict',
+    'obligation_evidence',
+    'maintenanceBinding',
+  ].some((key) => key in record);
+  if (looksReview) return 'review_result_envelope';
+  const looksSpv =
+    'project_stage_map_ref' in record ||
+    'candidate_plan_ref' in record ||
+    ('accepted_plan_ref' in record && 'verdict' in record);
+  if (looksSpv) return 'spv_result';
+  return undefined;
+}
+
+function envelopeErrorOf(error: unknown): { readonly code: string; readonly message: string } {
+  const record = asRecord(error);
+  const code = record !== undefined && isNonEmptyString(record.code) ? record.code : 'RESULT_INVALID';
+  const message = error instanceof Error ? error.message : String(error);
+  return { code, message };
+}
+
+function wrappedResultKind(inner: unknown, depth = 0): NativeResultReceiveKind | undefined {
+  const kind = resultKindOfObject(inner);
+  if (kind !== undefined) return kind;
+  try {
+    validateSpvResultEnvelope(inner);
+    return 'spv_result';
+  } catch {
+    // not SPV
+  }
+  const reviewModule = reviewEnvelopeModule();
+  if (reviewModule !== undefined) {
+    try {
+      reviewModule.validateReviewEnvelope(inner);
+      return 'review_result_envelope';
+    } catch {
+      // not Review
+    }
+  }
+  if (depth >= 4) return undefined;
+  const record = asRecord(inner);
+  if (record === undefined) return undefined;
+  const nested = wrapperInnerPayload(record);
+  if (nested === undefined) return undefined;
+  return wrappedResultKind(nested.inner, depth + 1);
+}
+
+type InboundPresentation =
+  | { readonly kind: 'none' }
+  | {
+      readonly kind: 'rejected';
+      readonly code: string;
+      readonly message: string;
+      readonly result_kind?: NativeResultReceiveKind;
+      readonly verdict?: string;
+    }
+  | {
+      readonly kind: 'result';
+      readonly result_kind: NativeResultReceiveKind;
+      readonly result: EntryRecord;
+      readonly validated: EntryRecord;
+    };
+
+function inboundResultPresentation(body: string): InboundPresentation {
+  const reviewModule = reviewEnvelopeModule();
+  const attempts: {
+    readonly result_kind: NativeResultReceiveKind;
+    readonly value: EntryRecord;
+    validated?: EntryRecord;
+    error?: { readonly code: string; readonly message: string };
+  }[] = [];
+  let wrapperAttempt: { readonly wrapper: string; readonly result_kind: NativeResultReceiveKind } | undefined;
+  let unreadable = false;
+  for (const span of payloadSegments(body)) {
+    if (!span.ok) {
+      if (
+        RESULT_VERDICT_MARKER_RE.test(span.text) &&
+        /"(actionToken|stage_id|stage|reviewSnapshotRef|candidate_plan_ref|project_stage_map_ref)"\s*:/.test(span.text)
+      ) {
+        unreadable = true;
+      }
+      continue;
+    }
+    const record = asRecord(span.value);
+    if (record === undefined) continue;
+    const wrapped = wrapperInnerPayload(record);
+    if (wrapped !== undefined) {
+      const kind = wrappedResultKind(wrapped.inner);
+      if (kind !== undefined) wrapperAttempt = { wrapper: wrapped.wrapper, result_kind: kind };
+      continue;
+    }
+    const kind = resultKindOfObject(record);
+    if (kind === undefined) continue;
+    const attempt: {
+      readonly result_kind: NativeResultReceiveKind;
+      readonly value: EntryRecord;
+      validated?: EntryRecord;
+      error?: { readonly code: string; readonly message: string };
+    } = { result_kind: kind, value: record };
+    if (kind === 'spv_result') {
+      try {
+        attempt.validated = asRecord(validateSpvResultEnvelope(record)) ?? record;
+      } catch (error) {
+        attempt.error = envelopeErrorOf(error);
+      }
+    } else if (reviewModule === undefined) {
+      attempt.error = { code: 'RESULT_INVALID', message: 'the review envelope validator is unavailable' };
+    } else {
+      try {
+        attempt.validated = asRecord(reviewModule.validateReviewEnvelope(record)) ?? record;
+      } catch (error) {
+        attempt.error = envelopeErrorOf(error);
+      }
+    }
+    attempts.push(attempt);
+  }
+  if (attempts.length > 1) {
+    return {
+      kind: 'rejected',
+      code: 'INTAKE.RECORD_AMBIGUOUS',
+      message: `the inbound delivery presents ${attempts.length} result envelopes — exactly one is required`,
+    };
+  }
+  if (wrapperAttempt !== undefined && attempts.length === 1) {
+    return {
+      kind: 'rejected',
+      code: 'INTAKE.RECORD_AMBIGUOUS',
+      message: `the inbound delivery presents a result both at top level and hidden inside a ${wrapperAttempt.wrapper} wrapper — exactly one is required`,
+      result_kind: wrapperAttempt.result_kind,
+    };
+  }
+  if (attempts.length === 1) {
+    const attempt = attempts[0];
+    if (attempt.error !== undefined || attempt.validated === undefined) {
+      return {
+        kind: 'rejected',
+        code: attempt.error?.code ?? 'RESULT_INVALID',
+        message: attempt.error?.message ?? 'the presented result envelope is not closed',
+        result_kind: attempt.result_kind,
+        ...(typeof attempt.value.verdict === 'string' ? { verdict: attempt.value.verdict } : {}),
+      };
+    }
+    return {
+      kind: 'result',
+      result_kind: attempt.result_kind,
+      result: attempt.value,
+      validated: attempt.validated,
+    };
+  }
+  if (wrapperAttempt !== undefined) {
+    return {
+      kind: 'rejected',
+      code: 'RESULT_INVALID',
+      message: `the inbound delivery hid a closed ${wrapperAttempt.result_kind} inside a ${wrapperAttempt.wrapper} wrapper — the receive entry never unwraps a wrapper`,
+      result_kind: wrapperAttempt.result_kind,
+    };
+  }
+  if (unreadable) {
+    return {
+      kind: 'rejected',
+      code: 'INTAKE.UNREADABLE',
+      message: 'the inbound delivery presents an unreadable result body (truncated or non-JSON result presentation)',
+    };
+  }
+  return { kind: 'none' };
+}
+
+function dispatchTokenOf(candidate: NativeOriginalDispatch): string | undefined {
+  if (candidate.packet !== undefined && typeof candidate.packet.actionToken === 'string') {
+    return candidate.packet.actionToken;
+  }
+  return candidate.facts?.dispatch_token;
+}
+
+function dispatchKindFor(resultKind: NativeResultReceiveKind): 'spv_dispatch' | 'stage_reviewer_dispatch' {
+  return resultKind === 'spv_result' ? 'spv_dispatch' : 'stage_reviewer_dispatch';
+}
+
+function spvExpectedResultOf(candidate: NativeOriginalDispatch): string | undefined {
+  if (candidate.packet !== undefined && typeof candidate.packet.expected_result === 'string') {
+    return candidate.packet.expected_result;
+  }
+  return candidate.facts?.verdict;
+}
+
+function spvMismatchFields(
+  candidate: NativeOriginalDispatch,
+  envelope: SourceIntakeLinkEnvelope,
+  result: EntryRecord,
+): readonly string[] {
+  const mismatches: string[] = [];
+  if (candidate.recipient !== envelope.from) mismatches.push('sender');
+  const resultHead = asRecord(result.git_basis)?.head;
+  const stageId = typeof result.stage_id === 'string' ? result.stage_id : '';
+  const mapRef = result.project_stage_map_ref;
+  const candidateRef = result.candidate_plan_ref;
+  const verdict = typeof result.verdict === 'string' ? result.verdict : '';
+  const checkBranch = (expected: string | undefined): void => {
+    if (expected === 'MAP_READY') {
+      if (!(SPV_MAP_VERDICTS as readonly string[]).includes(verdict)) {
+        mismatches.push('expected_result', 'verdict');
+      }
+      if (candidateRef !== null) mismatches.push('candidate_plan_ref');
+      if (mapRef !== `delivery/project-stage-map.md#${stageId}`) mismatches.push('project_stage_map_ref');
+    } else if (expected === 'PLAN_READY') {
+      if (!(SPV_VERDICTS as readonly string[]).includes(verdict)) {
+        mismatches.push('expected_result', 'verdict');
+      }
+      if (candidateRef === null) mismatches.push('candidate_plan_ref');
+      if (mapRef !== `delivery/project-stage-map.md#${stageId}`) mismatches.push('project_stage_map_ref');
+    } else {
+      mismatches.push('expected_result');
+    }
+  };
+  if (candidate.packet !== undefined) {
+    const packet = candidate.packet;
+    if (packet.stage_id !== result.stage_id) mismatches.push('stage_id');
+    if (packet.project_stage_map_ref !== mapRef) mismatches.push('project_stage_map_ref');
+    if (packet.candidate_plan_ref !== candidateRef) mismatches.push('candidate_plan_ref');
+    if (asRecord(packet.git_basis)?.head !== resultHead) mismatches.push('git_basis.head');
+    checkBranch(typeof packet.expected_result === 'string' ? packet.expected_result : undefined);
+  } else if (candidate.facts !== undefined) {
+    const facts = candidate.facts;
+    if (facts.stage_id !== result.stage_id) mismatches.push('stage_id');
+    if (facts.candidate_ref !== candidateRef) mismatches.push('candidate_plan_ref');
+    if (facts.git_head !== resultHead) mismatches.push('git_basis.head');
+    checkBranch(facts.verdict);
+  }
+  return [...new Set(mismatches)];
+}
+
+function reviewerMismatchFields(
+  candidate: NativeOriginalDispatch,
+  envelope: SourceIntakeLinkEnvelope,
+  result: EntryRecord,
+): readonly string[] {
+  const mismatches: string[] = [];
+  if (candidate.recipient !== envelope.from) mismatches.push('sender');
+  const resultHead = asRecord(result.gitBasis)?.head;
+  if (candidate.packet !== undefined) {
+    const packet = candidate.packet;
+    if (result.stage !== packet.stage_id) mismatches.push('stage');
+    if (result.planRef !== packet.plan_ref) mismatches.push('planRef');
+    if (result.review_scope !== packet.review_scope) mismatches.push('review_scope');
+    if (result.execution_mode !== packet.execution_mode) mismatches.push('execution_mode');
+    if (result.verification_type !== packet.verification_type) mismatches.push('verification_type');
+    if (result.reviewSnapshotRef !== packet.review_snapshot_ref) mismatches.push('reviewSnapshotRef');
+    if (result.execution_mode === 'NORMAL' && resultHead !== packet.review_snapshot_ref) {
+      mismatches.push('gitBasis.head');
+    }
+  } else if (candidate.facts !== undefined) {
+    const facts = candidate.facts;
+    if (result.stage !== facts.stage_id) mismatches.push('stage');
+    if (result.planRef !== facts.candidate_ref) mismatches.push('planRef');
+    if (result.reviewSnapshotRef !== facts.git_head) mismatches.push('reviewSnapshotRef');
+    if (result.execution_mode === 'NORMAL' && resultHead !== facts.git_head) mismatches.push('gitBasis.head');
+  }
+  return [...new Set(mismatches)];
+}
+
+function spvScopeFrom(
+  candidate: NativeOriginalDispatch,
+  result: EntryRecord,
+): ResultTimeGuidanceScope {
+  const expected = spvExpectedResultOf(candidate);
+  return {
+    stage_id: String(result.stage_id),
+    project_stage_map_ref: String(result.project_stage_map_ref),
+    candidate_plan_ref: result.candidate_plan_ref === null ? null : String(result.candidate_plan_ref),
+    ...(expected === undefined ? {} : { expected_result: expected }),
+    validation_scope: expected === 'MAP_READY' ? 'Map-only' : 'Plan',
+  };
+}
+
+function reviewerScopeFrom(result: EntryRecord): ResultTimeGuidanceScope {
+  return {
+    stage_id: String(result.stage),
+    plan_ref: String(result.planRef),
+    review_scope: String(result.review_scope),
+    review_snapshot_ref: String(result.reviewSnapshotRef),
+    execution_mode: String(result.execution_mode),
+    validation_scope: result.review_scope === 'maintenance' ? 'maintenance' : 'stage',
+  };
+}
+
+function rejectedOutcome(
+  envelopeId: string,
+  code: string,
+  message: string,
+  extra: {
+    readonly result_kind?: NativeResultReceiveKind;
+    readonly verdict?: string;
+    readonly scope?: ResultTimeGuidanceScope;
+    readonly mismatch_fields?: readonly string[];
+  } = {},
+): NativeResultReceiveRejected {
+  return {
+    status: 'rejected',
+    envelope_id: envelopeId,
+    code,
+    message,
+    ...(extra.result_kind === undefined ? {} : { result_kind: extra.result_kind }),
+    ...(extra.verdict === undefined ? {} : { verdict: extra.verdict }),
+    ...(extra.scope === undefined ? {} : { scope: extra.scope }),
+    ...(extra.mismatch_fields === undefined ? {} : { mismatch_fields: extra.mismatch_fields }),
+  };
+}
+
+function malformedKnownDispatchOutcome(
+  envelope: SourceIntakeLinkEnvelope,
+  context: NativeReceiveContext,
+  state: NativeReceiveState,
+): NativeResultReceiveOutcome | undefined {
+  const byToken = new Map<string, NativeOriginalDispatch>();
+  for (const dispatch of context.dispatches) {
+    const token = dispatchTokenOf(dispatch);
+    if (token !== undefined && !byToken.has(token)) byToken.set(token, dispatch);
+  }
+  for (const span of payloadSegments(envelope.message)) {
+    if (!span.ok) continue;
+    const record = asRecord(span.value);
+    if (record === undefined || wrapperInnerPayload(record) !== undefined) continue;
+    const token = record.actionToken;
+    const verdict = record.verdict;
+    if (typeof token !== 'string' || typeof verdict !== 'string') continue;
+    const dispatch = byToken.get(token);
+    if (dispatch === undefined) continue;
+    const kind: NativeResultReceiveKind =
+      dispatch.kind === 'spv_dispatch' ? 'spv_result' : 'review_result_envelope';
+    let error: { readonly code: string; readonly message: string } | undefined;
+    if (kind === 'spv_result') {
+      try {
+        validateSpvResultEnvelope(record);
+      } catch (caught) {
+        error = envelopeErrorOf(caught);
+      }
+    } else {
+      const reviewModule = reviewEnvelopeModule();
+      if (reviewModule === undefined) {
+        error = { code: 'RESULT_INVALID', message: 'the review envelope validator is unavailable' };
+      } else {
+        try {
+          reviewModule.validateReviewEnvelope(record);
+        } catch (caught) {
+          error = envelopeErrorOf(caught);
+        }
+      }
+    }
+    if (error === undefined) continue;
+    state.seenEnvelope.set(envelope.id, { body: envelope.message, result_kind: kind });
+    return rejectedOutcome(envelope.id, error.code, error.message, { result_kind: kind, verdict });
+  }
+  return undefined;
+}
+
+function judgeInboundEnvelope(
+  envelope: SourceIntakeLinkEnvelope,
+  context: NativeReceiveContext,
+  state: NativeReceiveState,
+): NativeResultReceiveOutcome {
+  const priorEnvelope = state.seenEnvelope.get(envelope.id);
+  if (priorEnvelope !== undefined) {
+    if (priorEnvelope.body === envelope.message) {
+      return {
+        status: 'replay',
+        envelope_id: envelope.id,
+        ...(priorEnvelope.result_kind === undefined ? {} : { result_kind: priorEnvelope.result_kind }),
+      };
+    }
+    return rejectedOutcome(
+      envelope.id,
+      'INTAKE.RECORD_AMBIGUOUS',
+      `envelope id ${JSON.stringify(envelope.id)} was delivered twice with different result bodies`,
+      priorEnvelope.result_kind === undefined ? {} : { result_kind: priorEnvelope.result_kind },
+    );
+  }
+  const presentation = inboundResultPresentation(envelope.message);
+  if (presentation.kind === 'none') {
+    const malformed = malformedKnownDispatchOutcome(envelope, context, state);
+    return malformed ?? { status: 'not_a_result' };
+  }
+  if (presentation.kind === 'rejected') {
+    state.seenEnvelope.set(envelope.id, {
+      body: envelope.message,
+      ...(presentation.result_kind === undefined ? {} : { result_kind: presentation.result_kind }),
+    });
+    return rejectedOutcome(envelope.id, presentation.code, presentation.message, {
+      ...(presentation.result_kind === undefined ? {} : { result_kind: presentation.result_kind }),
+      ...(presentation.verdict === undefined ? {} : { verdict: presentation.verdict }),
+    });
+  }
+  const resultKind = presentation.result_kind;
+  const result = presentation.validated;
+  const verdict = typeof result.verdict === 'string' ? result.verdict : '';
+  state.seenEnvelope.set(envelope.id, { body: envelope.message, result_kind: resultKind });
+
+  const token = typeof result.actionToken === 'string' ? result.actionToken : '';
+  const dispatchKind = dispatchKindFor(resultKind);
+  const matching = context.dispatches.filter(
+    (candidate) => candidate.kind === dispatchKind && dispatchTokenOf(candidate) === token,
+  );
+  if (matching.length === 0) {
+    const other = context.dispatches.find((candidate) => dispatchTokenOf(candidate) === token);
+    if (other !== undefined) {
+      return rejectedOutcome(
+        envelope.id,
+        'INTAKE.DISPATCH_MISMATCH',
+        `the ${resultKind} actionToken matches a ${other.kind} original dispatch, not a ${dispatchKind} — role/token swap rejected`,
+        { result_kind: resultKind, verdict },
+      );
+    }
+    return rejectedOutcome(
+      envelope.id,
+      'INTAKE.RECORD_MISSING',
+      `no successful original ${dispatchKind} dispatch in the active branch carries actionToken ${JSON.stringify(token)}`,
+      { result_kind: resultKind, verdict },
+    );
+  }
+  if (matching.length > 1) {
+    return rejectedOutcome(
+      envelope.id,
+      'INTAKE.RECORD_AMBIGUOUS',
+      `${matching.length} successful ${dispatchKind} dispatches carry actionToken ${JSON.stringify(token)} — the original dispatch is ambiguous`,
+      { result_kind: resultKind, verdict },
+    );
+  }
+  const candidate = matching[0];
+  const closedKey = candidate.native_key;
+  const canonicalResult = canonicalStringify(result);
+  const priorClosed = state.closedDispatch.get(closedKey);
+  if (priorClosed !== undefined) {
+    if (priorClosed.result_kind === resultKind && priorClosed.canonical_result === canonicalResult) {
+      return { status: 'replay', envelope_id: envelope.id, result_kind: resultKind };
+    }
+    return rejectedOutcome(
+      envelope.id,
+      'INTAKE.RECORD_AMBIGUOUS',
+      `a different ${resultKind} result already closed the original ${dispatchKind} dispatch ${JSON.stringify(closedKey)}`,
+      { result_kind: resultKind, verdict },
+    );
+  }
+  if (candidate.invalid_reason !== undefined) {
+    return rejectedOutcome(
+      envelope.id,
+      'DISPATCH_INVALID',
+      `the original ${dispatchKind} dispatch ${JSON.stringify(candidate.native_key)} is invalid: ${candidate.invalid_reason}`,
+      { result_kind: resultKind, verdict },
+    );
+  }
+
+  if (resultKind === 'spv_result') {
+    const mismatches = spvMismatchFields(candidate, envelope, result);
+    if (mismatches.length > 0) {
+      return rejectedOutcome(
+        envelope.id,
+        'RESULT_BINDING_MISMATCH',
+        `the spv_result does not correspond to its original spv_dispatch (${mismatches.join(', ')})`,
+        { result_kind: resultKind, verdict, mismatch_fields: mismatches },
+      );
+    }
+    const scope = spvScopeFrom(candidate, result);
+    const projected = resultGuidanceModule().deriveVerifiedResultTimeGuidance({ kind: 'spv_result', result: verdict, scope });
+    state.closedDispatch.set(closedKey, { result_kind: resultKind, canonical_result: canonicalResult });
+    return projected.ok
+      ? {
+          status: 'accepted',
+          envelope_id: envelope.id,
+          result_kind: resultKind,
+          verdict,
+          scope,
+          guidance: projected.guidance,
+        }
+      : {
+          status: 'accepted',
+          envelope_id: envelope.id,
+          result_kind: resultKind,
+          verdict,
+          scope,
+          diagnostic: projected.diagnostic,
+        };
+  }
+
+  // Stage Reviewer: original dispatch correspondence + S130 current-state check.
+  const mismatches = reviewerMismatchFields(candidate, envelope, result);
+  if (mismatches.length > 0) {
+    return rejectedOutcome(
+      envelope.id,
+      'RESULT_BINDING_MISMATCH',
+      `the review_result_envelope does not correspond to its original stage_reviewer_dispatch (${mismatches.join(', ')})`,
+      { result_kind: resultKind, verdict, mismatch_fields: mismatches },
+    );
+  }
+  if (candidate.packet !== undefined) {
+    const materialsModule = stageReviewMaterialsModule();
+    if (materialsModule === undefined) {
+      return rejectedOutcome(
+        envelope.id,
+        'RUNTIME.INPUT_INVALID',
+        'the Stage Review current-state validator is unavailable',
+        { result_kind: resultKind, verdict },
+      );
+    }
+    const dispatchCheck = materialsModule.validateStageReviewerDispatchReviewMaterials(candidate.packet, {
+      gitRoot: context.projectRoot,
+    });
+    if (!dispatchCheck.ok) {
+      return rejectedOutcome(
+        envelope.id,
+        'DISPATCH_INVALID',
+        `the original stage_reviewer_dispatch ${JSON.stringify(candidate.native_key)} fails its review_materials check: ${dispatchCheck.message ?? 'invalid review_materials'}`,
+        { result_kind: resultKind, verdict },
+      );
+    }
+  }
+  const materialsModule = stageReviewMaterialsModule();
+  if (materialsModule === undefined) {
+    return rejectedOutcome(
+      envelope.id,
+      'RUNTIME.INPUT_INVALID',
+      'the Stage Review current-state validator is unavailable',
+      { result_kind: resultKind, verdict },
+    );
+  }
+  const checked = materialsModule.validateReviewEnvelopeAgainstCurrentState({
+    gitRoot: context.projectRoot,
+    envelope: result,
+  });
+  if (!checked.ok) {
+    return rejectedOutcome(
+      envelope.id,
+      checked.code ?? 'RESULT_INVALID',
+      `REVIEW_INVALID: ${checked.message ?? 'the review envelope fails the current-state obligation check'}`,
+      { result_kind: resultKind, verdict },
+    );
+  }
+  const scope = reviewerScopeFrom(result);
+  const projected = resultGuidanceModule().deriveVerifiedResultTimeGuidance({ kind: 'review_result_envelope', result: verdict, scope });
+  state.closedDispatch.set(closedKey, { result_kind: resultKind, canonical_result: canonicalResult });
+  return projected.ok
+    ? {
+        status: 'accepted',
+        envelope_id: envelope.id,
+        result_kind: resultKind,
+        verdict,
+        scope,
+        guidance: projected.guidance,
+      }
+    : {
+        status: 'accepted',
+        envelope_id: envelope.id,
+        result_kind: resultKind,
+        verdict,
+        scope,
+        diagnostic: projected.diagnostic,
+      };
+}
+
+function inboundMessageEnvelope(entry: EntryRecord): SourceIntakeLinkEnvelope | undefined {
+  const message = entryRecordMessage(entry);
+  if (message === undefined || message.role !== 'user') return undefined;
+  const text = textOf(message);
+  if (text === undefined) return undefined;
+  return extractLinkEnvelope(text);
+}
+
+function emptyReceiveState(): NativeReceiveState {
+  return { seenEnvelope: new Map(), closedDispatch: new Map() };
+}
+
+/**
+ * Read-only receive projection of ONE active branch: every native `herdr-link/1`
+ * delivery that presents an SPV / Stage Reviewer result becomes a deterministic
+ * outcome keyed by its native envelope id. Replays / duplicates yield no new
+ * guidance; nothing is written.
+ */
+export function deriveNativeResultReceives(
+  entries: readonly unknown[],
+  projectRoot: string,
+): readonly NativeResultReceiveRecord[] {
+  const branch = selectActiveSessionBranch(entries);
+  const context: NativeReceiveContext = {
+    projectRoot: path.resolve(projectRoot),
+    dispatches: nativeOriginalDispatches(branch, projectRoot),
+  };
+  const state = emptyReceiveState();
+  const records: NativeResultReceiveRecord[] = [];
+  for (const entry of branch) {
+    const envelope = inboundMessageEnvelope(entry);
+    if (envelope === undefined) continue;
+    const outcome = judgeInboundEnvelope(envelope, context, state);
+    if (outcome.status === 'not_a_result') continue;
+    records.push({
+      ...(isNonEmptyString(entry.id) ? { message_id: entry.id } : {}),
+      envelope_id: envelope.id,
+      outcome,
+    });
+  }
+  return records;
+}
+
+/**
+ * Judge the CURRENT inbound message against the active branch history (all
+ * earlier entries), then the current delivery. The current message is not
+ * required to be in the branch yet.
+ */
+export function nativeResultReceiveForMessage(
+  branchEntries: readonly unknown[],
+  currentMessage: unknown,
+  projectRoot: string,
+): NativeResultReceiveOutcome {
+  const branch = [...selectActiveSessionBranch(branchEntries)];
+  const context: NativeReceiveContext = {
+    projectRoot: path.resolve(projectRoot),
+    dispatches: nativeOriginalDispatches(branch, projectRoot),
+  };
+  const state = emptyReceiveState();
+  const current = asRecord(currentMessage);
+  const currentEnvelope =
+    current !== undefined && current.role === 'user'
+      ? (() => {
+          const text = textOf(current);
+          return text === undefined ? undefined : extractLinkEnvelope(text);
+        })()
+      : undefined;
+  const history = branch;
+  for (const entry of history) {
+    const envelope = inboundMessageEnvelope(entry);
+    if (envelope === undefined) continue;
+    judgeInboundEnvelope(envelope, context, state);
+  }
+  if (currentEnvelope === undefined) return { status: 'not_a_result' };
+  return judgeInboundEnvelope(currentEnvelope, context, state);
+}
+
+/**
+ * Reopen a parent Brain session (read-only) and re-derive its native SPV /
+ * Reviewer receives from the original dispatch + original receipt bytes. Uses
+ * the SAME locator / root-bound addressing as source intake; writes no view.
+ */
+export function readNativeResultReceives(
+  projectRoot: string,
+  env: SourceIntakeEnv,
+): NativeResultReceivesRead {
+  const source = readParentSessionSource(projectRoot, env);
+  if (!source.ok) return { ok: false, code: source.code, reason: source.reason };
+  return {
+    ok: true,
+    session_id: source.value.session_id,
+    receives: deriveNativeResultReceives(source.value.branch, source.value.project_root),
+  };
+}
+
+/**
+ * Render ONE receive outcome as the non-durable Brain-facing attachment. A
+ * replay / non-result yields no block (no new arrival); an accepted receipt
+ * carries `result_time_guidance` or its typed pointer-gap; a rejection is a
+ * named refusal with NO guidance.
+ */
+export function nativeResultReceivePayload(
+  outcome: NativeResultReceiveOutcome,
+): Record<string, unknown> | undefined {
+  if (outcome.status === 'accepted') {
+    const base: Record<string, unknown> = {
+      envelope_id: outcome.envelope_id,
+      result_kind: outcome.result_kind,
+      verdict: outcome.verdict,
+      scope: outcome.scope,
+    };
+    if (outcome.guidance !== undefined) {
+      if (outcome.guidance.work_item !== undefined) base.work_item = outcome.guidance.work_item;
+      base.result_time_guidance = outcome.guidance.sentence;
+    } else if (outcome.diagnostic !== undefined) {
+      base.result_time_guidance_diagnostic = outcome.diagnostic;
+    }
+    return base;
+  }
+  if (outcome.status === 'rejected') {
+    const base: Record<string, unknown> = {
+      envelope_id: outcome.envelope_id,
+      rejected: {
+        code: outcome.code,
+        message: outcome.message,
+        ...(outcome.mismatch_fields === undefined ? {} : { mismatch_fields: outcome.mismatch_fields }),
+      },
+    };
+    if (outcome.result_kind !== undefined) base.result_kind = outcome.result_kind;
+    if (outcome.verdict !== undefined) base.verdict = outcome.verdict;
+    if (outcome.scope !== undefined) base.scope = outcome.scope;
+    return base;
+  }
+  return undefined;
+}
+
+/**
+ * Prepare THIS call's intake context from the parent Pi session's own native
+ * branch + minimal capture entries (on demand, no persistence of the locator).
+ */
+export function prepareParentSessionSource(
+  projectRoot: string,
+  env: SourceIntakeEnv,
+  focusToken?: string,
+): SourceIntakePreparation {
+  const source = readParentSessionSource(projectRoot, env);
+  if (!source.ok) return source;
+  const resolvedRoot = source.value.project_root;
+  const resolvedSessionRoot = source.value.session_root;
+  const sessionIdentity = source.value.session_id;
+  const resolvedFile = source.value.file;
+  const replay = replaySessionFacts(source.value.branch, resolvedRoot, focusToken);
   if (!replay.ok) return failure(replay.code, replay.reason);
   const records = projectSourceRecords(replay.facts);
   const viewFile = deriveSessionViewPath(resolvedSessionRoot, sessionIdentity);

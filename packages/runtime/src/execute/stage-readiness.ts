@@ -500,7 +500,7 @@ export function readRunnableSliceObservations(query: RunnableSliceObservationQue
     }
     throw error;
   }
-  const readiness = new Map(answer.slices.map((slice) => [slice.slice_id, slice.ready]));
+  const readiness = new Map(answer.slices.map((slice) => [slice.slice_id, slice]));
   const declared = Object.keys(fingerprints.slices);
   const declaredSet = new Set(declared);
   // Both halves come from the SAME digest-verified blob, so a Slice the
@@ -514,13 +514,14 @@ export function readRunnableSliceObservations(query: RunnableSliceObservationQue
     );
   }
   const slices: RunnableSlicePlanEntry[] = declared.map((sliceId) => {
-    const obligationSatisfied = readiness.get(sliceId);
-    if (obligationSatisfied === undefined) {
+    const conclusion = readiness.get(sliceId);
+    if (conclusion === undefined) {
       throw new LaneProgressionError(
         'PLAN_GAP',
         `planned Slice ${JSON.stringify(sliceId)} of the accepted Plan ${JSON.stringify(answer.accepted_plan_ref)} has no per-Slice readiness conclusion — the runnable set cannot be proven`,
       );
     }
+    const obligationSatisfied = conclusion.ready;
     const dependsOn = fingerprints.slices[sliceId].depends_on;
     for (const dependency of dependsOn) {
       if (declaredSet.has(dependency)) continue;
@@ -540,6 +541,10 @@ export function readRunnableSliceObservations(query: RunnableSliceObservationQue
       // decide a Slice's several dependency-ready Tasks by the stable declared
       // order instead of a member-level gap that would blind the runnable set.
       task_ids: [...fingerprints.slices[sliceId].task_ids],
+      // (S121-A-T02 / PO-S121-A-04) The SAME readiness conclusion carries the
+      // decided-unavailable Tasks; the work-item frontier offers their redo through
+      // the existing execute.task.start item (OUTPUT_UNAVAILABLE_REDO).
+      ...(conclusion.redo_task_ids === undefined ? {} : { redo_task_ids: [...conclusion.redo_task_ids] }),
     };
   });
   // (S107-B-T01 / `tech-spec/contracts.md#/entities/work-item-query-contract`

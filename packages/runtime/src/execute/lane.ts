@@ -33,7 +33,7 @@ import { validateMesFactEnvelope, isExecuteResult } from '../mes/validate';
 // Git-backed read. Read-side only: it never becomes a durable fact and never
 // proves Task / Result / Work / Integration / seam.
 import { isOwnerDerivedPlanningRelationView } from '../evidence/evidence-binding';
-import { MES_LANE_WORK_ID_RE } from './constants';
+import { MES_LANE_WORK_ID_RE, laneWorkIdFactForm } from './constants';
 import {
   EffectiveOutcomeError,
   crossCheckAcceptedOutcomes,
@@ -61,7 +61,10 @@ import {
 import {
   isDependencySatisfiedInConsumerBasis,
   isLaneBasisActuallyCheckedOut,
+  observeAcceptedIntegratedOutputGaps,
   observeHistoricalSliceOutputAvailability,
+  type HistoricalProducedOutputTaskObservation,
+  type HistoricalSliceOutputAvailability,
   SuccessorBarrierError,
 } from './successor-barrier';
 import { readGitHead } from '../git-source';
@@ -476,7 +479,7 @@ export function buildLaneWorkFact(value: unknown): MesFactEnvelope {
   const suppliedFactId = readInputField(input, 'fact_id', 'factId');
   const factId = suppliedFactId === undefined
     ? workId.startsWith('mes:work:')
-      ? workId.replace(/^mes:work:/, 'mes:fact:work:')
+      ? laneWorkIdFactForm(workId)
       : `mes:fact:work:${stageId}:${sliceId}:${workId}`
     : nonEmptyString(suppliedFactId, 'lane Work fact.fact_id');
 
@@ -1077,7 +1080,7 @@ function existingSeamSatisfied(
  */
 type HistoricalIntegrationOutcome =
   | { readonly kind: 'carried' }
-  | { readonly kind: 'impacted' }
+  | { readonly kind: 'impacted'; readonly detail?: string }
   | { readonly kind: 'unprovable'; readonly detail: string };
 
 /**
@@ -1936,7 +1939,7 @@ function proveDerivedHistoricalOutputUsable(
   const carriedCandidates = [...resolution.entries()].filter(([, outcome]) => outcome.kind === 'carried');
   const establishedAvailable = new Set<string>();
   const settled = new Set<string>();
-  const lastDetail = new Map<string, string>();
+  const lastAvailability = new Map<string, HistoricalSliceOutputAvailability>();
   let progress = true;
   while (progress) {
     progress = false;
@@ -1963,7 +1966,7 @@ function proveDerivedHistoricalOutputUsable(
         taskIds: implementationTasks,
         establishedCarriedSlices: [...establishedAvailable],
       });
-      lastDetail.set(sliceId, availability.detail);
+      lastAvailability.set(sliceId, availability);
       if (!availability.proven) continue;
       establishedAvailable.add(sliceId);
       settled.add(sliceId);
@@ -1975,14 +1978,72 @@ function proveDerivedHistoricalOutputUsable(
       gated.set(sliceId, outcome);
       continue;
     }
+    const finalAvailability = lastAvailability.get(sliceId);
+    const unavailableDetail = unavailableProducedOutputDetail(finalAvailability);
+    if (unavailableDetail !== undefined) {
+      // (S121-A-T02 / PO-S121-A-03, PO-S121-A-04) 产出已 DETERMINED 不可用 ⇒ 该 Slice
+      // 仍是当前代所需义务，按既有 Task 重做路径返回 `IMPACTED`（`OUTPUT_UNAVAILABLE_REDO`），
+      // 绝不再谎报为「§2.0 carry-forward 未能证明」的 typed gap；只有 `unproven` 才落
+      // 既有 fail-closed 缺口。
+      gated.set(sliceId, {
+        kind: 'impacted',
+        detail: `the historical produced output of Slice ${sliceId} is DETERMINED UNAVAILABLE in the current consumer execution basis, so the still-required Task(s) are redoable (OUTPUT_UNAVAILABLE_REDO) — this is NOT a §2.0 carry-forward gap: ${unavailableDetail}`,
+      });
+      continue;
+    }
     gated.set(sliceId, {
       kind: 'unprovable',
       detail: `the produced output of the unchanged historical Slice is NOT proven usable in the current consumer execution basis, so the §2.0 carry-forward classification is not a carry conclusion: ${
-        lastDetail.get(sliceId) ?? 'the availability owner could not prove it'
+        finalAvailability?.detail ?? 'the availability owner could not prove it'
       }`,
     });
   }
   return gated;
+}
+
+/** The UNAVAILABLE produced-output entries of ONE historical Slice observation. */
+function unavailableProducedOutputTasks(
+  availability: HistoricalSliceOutputAvailability | undefined,
+): readonly HistoricalProducedOutputTaskObservation[] {
+  // (S121-A-T02 repair / PO-S121-A-03) Ordered by Task id, so the conclusion — and
+  // the `redo_task_ids` a consumer offers — never depends on the Task declaration
+  // order: the exact same durable facts / bytes answer identically either way
+  // (contracts「不得因遍历顺序、另一 Task 的证据缺口或上层分类而丢失该结论」).
+  return (availability?.tasks ?? [])
+    .filter((task) => task.availability === 'unavailable')
+    .slice()
+    .sort((left, right) => (left.task_id < right.task_id ? -1 : left.task_id > right.task_id ? 1 : 0));
+}
+
+/** The real reason of ONE observation’s unavailable entries (Task + paths + digests + basis). */
+function unavailableProducedOutputDetail(
+  availability: HistoricalSliceOutputAvailability | undefined,
+): string | undefined {
+  const unavailable = unavailableProducedOutputTasks(availability);
+  if (unavailable.length === 0) return undefined;
+  return unavailable.map((task) => task.detail).join('; ');
+}
+
+/**
+ * (S121-A-T02 repair / PO-S121-A-03) The NAMED evidence gap of ONE observation’s
+ * `unproven` entries. It is reported NEXT TO the decided redo conclusion, never
+ * instead of it and never folded into it: a Slice whose Task set carries both a
+ * DECIDED `unavailable` output and a genuinely unprovable one keeps BOTH readable
+ * conclusions (the redo names the redoable Task, this clause names the missing
+ * input). Ordered by Task id, so the same durable facts answer identically for any
+ * Task declaration order.
+ */
+function unprovenProducedOutputDetail(
+  availability: HistoricalSliceOutputAvailability | undefined,
+): string | undefined {
+  const unproven = (availability?.tasks ?? [])
+    .filter((task) => task.availability === 'unproven')
+    .slice()
+    .sort((left, right) => (left.task_id < right.task_id ? -1 : left.task_id > right.task_id ? 1 : 0));
+  if (unproven.length === 0) return undefined;
+  return `independently unproven (the existing typed evidence gap, NOT a redo conclusion): ${unproven
+    .map((task) => task.detail)
+    .join('; ')}`;
 }
 
 // (S93-A-T01 / PO-S93-A-01, PO-S93-A-02) The ONE per-Slice outcome token of the
@@ -1991,6 +2052,40 @@ function proveDerivedHistoricalOutputUsable(
 // cases only makes the answer locatable (which Slice, which reason) for the
 // read-only `proofloop stage-readiness` query. It adds no second judgement.
 type PlannedSliceOutcome = 'ready' | 'PENDING_INTEGRATION' | 'IMPACTED';
+
+/**
+ * (S121-A-T02 / PO-S121-A-03..05) The readiness conclusion of ONE planned Slice:
+ * the existing outcome token PLUS the read-side detail a decided `unavailable`
+ * produced output must carry (Task / paths / exact consumer Git basis / reason)
+ * and the redo Task ids that make the Task dispatchable through the EXISTING
+ * `execute.task.start` frontier (`OUTPUT_UNAVAILABLE_REDO`). Purely read-side:
+ * no durable field, no second availability judgement.
+ */
+interface PlannedSliceConclusion {
+  readonly outcome: PlannedSliceOutcome;
+  readonly detail?: string;
+  readonly redoTaskIds?: readonly string[];
+}
+
+/** The DECIDED-UNAVAILABLE redo conclusion of ONE Slice (Task ids + real reason), if any. */
+function redoImpactConclusion(
+  sliceId: string,
+  availability: HistoricalSliceOutputAvailability | undefined,
+): PlannedSliceConclusion | undefined {
+  const unavailable = unavailableProducedOutputTasks(availability);
+  if (unavailable.length === 0) return undefined;
+  return {
+    outcome: 'IMPACTED',
+    detail: `Slice ${sliceId} is IMPACTED: the produced output of the still-required Task(s) ${unavailable
+      .map((task) => task.task_id)
+      .join(', ')} is DETERMINED UNAVAILABLE in the current consumer execution basis, so it must be redone through the existing start entry (OUTPUT_UNAVAILABLE_REDO): ${unavailableProducedOutputDetail(availability)}${
+      unprovenProducedOutputDetail(availability) === undefined
+        ? ''
+        : ` — ${unprovenProducedOutputDetail(availability)}`
+    }`,
+    redoTaskIds: unavailable.map((task) => task.task_id),
+  };
+}
 
 /**
  * Evaluate ONE planned Slice against the accepted-Plan obligation
@@ -2015,10 +2110,11 @@ function evaluatePlannedSliceOutcome(
   historicalResolution: ReadonlyMap<string, HistoricalIntegrationOutcome> | undefined,
   narrowCarry: ReadonlyMap<string, NarrowCarryOutcome> | undefined,
   fullProjectionFailure: string | undefined,
-): PlannedSliceOutcome {
+  historicalOutputAvailability: ReadonlyMap<string, HistoricalSliceOutputAvailability> | undefined,
+): PlannedSliceConclusion {
   // Retained legacy: no accepted-Plan classification was supplied, so every
   // planned Slice stays IMPLEMENTATION_MISSING and needs a real integration.
-  if (graph === undefined) return integrated.has(sliceId) ? 'ready' : 'PENDING_INTEGRATION';
+  if (graph === undefined) return { outcome: integrated.has(sliceId) ? 'ready' : 'PENDING_INTEGRATION' };
 
   const sliceTasks = graph.task_ids.filter((taskId) => taskSliceOf(taskId) === sliceId);
   if (sliceTasks.length === 0) {
@@ -2049,6 +2145,10 @@ function evaluatePlannedSliceOutcome(
       // Carried: the durable integration evidence stands as-is.
     } else {
       const outcome = historicalResolution?.get(sliceId);
+      // (S121-A-T02 / PO-S121-A-04) The ONE decided-unavailable conclusion of THIS
+      // Slice (Task ids + real reason), computed once and consumed below; `unproven`
+      // never reaches it (it keeps the existing typed gap).
+      const redo = redoImpactConclusion(sliceId, historicalOutputAvailability?.get(sliceId));
       if (outcome?.kind === 'carried') {
         // Provably unaffected older integration under the §2.0 pairwise
         // classification: the Slice's own durable integration evidence is
@@ -2058,7 +2158,24 @@ function evaluatePlannedSliceOutcome(
       } else if (outcome?.kind === 'impacted') {
         // Genuine §2.0 impact: the older integration does not stand, so the
         // Slice must be re-implemented and re-integrated normally (not ready now).
-        return 'IMPACTED';
+        //
+        // (S121-A-T02 / PO-S121-A-04) The decided-unavailable Tasks of THIS Slice
+        // ride along so the work-item frontier can offer their redo; the detail
+        // prefers the per-Task availability reason (Task / paths / exact basis).
+        return {
+          outcome: 'IMPACTED',
+          ...(redo?.detail === undefined
+            ? outcome.detail === undefined
+              ? {}
+              : { detail: outcome.detail }
+            : { detail: redo.detail }),
+          ...(redo === undefined ? {} : { redoTaskIds: redo.redoTaskIds }),
+        };
+      } else if (redo !== undefined) {
+        // (S121-A-T02 / PO-S121-A-04) A DECIDED `unavailable` produced output is never
+        // reported as a §2.0 carry-forward gap: the output IS determined unusable and
+        // the still-required Task is redoable through the existing start entry.
+        return redo;
       } else if (outcome?.kind === 'unprovable') {
         laneFail(
           'PLAN_GAP',
@@ -2090,11 +2207,11 @@ function evaluatePlannedSliceOutcome(
           `execution_milestone planned Slice ${sliceId} needs new implementation but its only durable integration Git fact binds a different accepted Plan generation than the supplied accepted graph — the unchanged-outcome carry-forward requires the §2.0 FULL projection (previous + candidate accepted-Plan projection facts), derived mechanically from the durable facts + the two exact digest-verified Plan blobs; calling no derivation entry, hand-assembling the projection is forbidden (self-manufactured evidence) and silently degrading to \`unknown\` is forbidden too. The historical fact stays legitimate and is not invalidated by digest alone. Typed gap: no carry-forward is guessed, no forged-history finding is claimed, and no business write happens on this path. Recovery is the existing structural-order rule — exclude the light paths (bounded repair / in-place fix) first, and only a genuine "Plan revision after the Stage's first Slice integration" is a replan; this seam never decides one${narrowCarrySuffix}${fullProjectionSuffix}`,
         );
       } else {
-        return 'PENDING_INTEGRATION';
+        return { outcome: 'PENDING_INTEGRATION' };
       }
     }
   }
-  if (seamTaskIds.length === 0) return 'ready';
+  if (seamTaskIds.length === 0) return { outcome: 'ready' };
 
   // Every existing seam of the Slice is re-proven at the CURRENT integrated
   // snapshot basis; a missing read basis is a bounded gap, never a grant.
@@ -2104,9 +2221,11 @@ function evaluatePlannedSliceOutcome(
       `execution_milestone Slice ${sliceId} carries EXISTING_SEAM obligations but no gitRoot / integratedBasis read basis was supplied — the seam is not proven actually available in the integrated code reality (fail closed; a caller boolean is never evidence)`,
     );
   }
-  return seamTaskIds.every((taskId) => existingSeamSatisfied(taskId, facts, graph, gitRoot, integratedBasis))
-    ? 'ready'
-    : 'PENDING_INTEGRATION';
+  return {
+    outcome: seamTaskIds.every((taskId) => existingSeamSatisfied(taskId, facts, graph, gitRoot, integratedBasis))
+      ? 'ready'
+      : 'PENDING_INTEGRATION',
+  };
 }
 
 /**
@@ -2119,6 +2238,23 @@ export interface ExecutionReadinessSliceView {
   readonly slice_id: string;
   readonly ready: boolean;
   readonly reason?: 'PENDING_INTEGRATION' | 'IMPACTED';
+  /**
+   * (S121-A-T02 / PO-S121-A-03..05) The real reason of a non-ready conclusion:
+   * for a DECIDED unavailable produced output it names the Task, the produced
+   * paths / acceptance digests, the exact consumer Git basis and why the
+   * evidence failed — never a generic cause and never a §2.0 gap when the output
+   * is determined unusable. (S126-A-T01) On a READY accepted+integrated Slice it
+   * carries the Stage-Review output-gap observation instead: the produced path,
+   * the Slice's integration baseline and the existing Stage Review entry — still
+   * read-side only (never a durable field, never a redo or new Plan generation).
+   */
+  readonly detail?: string;
+  /**
+   * (S121-A-T02 / PO-S121-A-04) The still-required Tasks whose produced output is
+   * DETERMINED unavailable here; their redo is offered by the existing work-item
+   * Task frontier / ready selection as `OUTPUT_UNAVAILABLE_REDO`. Read-side only.
+   */
+  readonly redo_task_ids?: readonly string[];
 }
 
 /** The EXISTING Stage readiness judgement plus its per-Slice answer. */
@@ -2423,9 +2559,84 @@ function evaluateExecutionReadiness(value: unknown): ExecutionReadinessView {
     }
   }
 
+  // (S121-A-T02 / PO-S121-A-03..05) ONE per-Slice, per-Task tri-state read over
+  // the SAME durable facts / exact accepted identity / ACTUAL integrated basis the
+  // narrow-carry and §2.0 faces consume (the ONE availability owner — no second
+  // algorithm). It is what keeps a DECIDED `unavailable` output from being folded
+  // into a §2.0 typed gap: readiness reports `IMPACTED` + the named Task / paths /
+  // basis, and the existing start entry offers the redo; `unproven` keeps the
+  // existing typed gap.
+  const historicalOutputAvailability = new Map<string, HistoricalSliceOutputAvailability>();
+  // (S121-A-T02 repair / PO-S121-A-03) A DECIDED `unavailable` may only be decided on
+  // a basis that IS the real checked-out integrated reality — the SAME precondition
+  // the §2.0 impact classification already enforces above. On any other basis the
+  // observation is an UNREADABLE basis (contracts「Git 无法读取 ⇒ unproven」), never
+  // a decided unavailability: observing there would turn the existing typed
+  // carry-forward gap into a fabricated redo conclusion. The existing typed gap is
+  // therefore kept byte for byte for such a basis.
+  const availabilityBasisIsReal =
+    gitRoot !== undefined && integratedBasis !== undefined && isLaneBasisActuallyCheckedOut(gitRoot, integratedBasis);
+  if (graph !== undefined && gitRoot !== undefined && integratedBasis !== undefined && availabilityBasisIsReal) {
+    const establishedCarried = new Set<string>();
+    if (narrowCarry !== undefined) {
+      for (const [sliceId, outcome] of narrowCarry) if (outcome.kind === 'carried') establishedCarried.add(sliceId);
+    }
+    if (historicalResolution !== undefined) {
+      for (const [sliceId, outcome] of historicalResolution) if (outcome.kind === 'carried') establishedCarried.add(sliceId);
+    }
+    for (const sliceId of historicalCohorts.keys()) {
+      const implementationTasks = graph.task_ids.filter(
+        (taskId) =>
+          taskSliceOf(taskId) === sliceId &&
+          graph.task_obligations[taskId]?.obligation_state !== 'EXISTING_SEAM',
+      );
+      historicalOutputAvailability.set(
+        sliceId,
+        observeHistoricalSliceOutputAvailability({
+          facts: relationFacts,
+          gitRoot,
+          consumerBasis: integratedBasis,
+          acceptedPlanRef: graph.accepted_plan_ref,
+          acceptedPlanDigest: graph.accepted_plan_digest,
+          taskIds: implementationTasks,
+          establishedCarriedSlices: [...establishedCarried],
+        }),
+      );
+    }
+  }
+  // (S126-A-T01 / `tech-spec/contracts.md#/entities/historical-output-availability-and-redo`
+  // 「已接纳且已集成的 Slice」) The accepted+integrated Slice's prerequisite is
+  // settled by its OWN trusted integration baseline; a produced path REALLY
+  // ABSENT from the current integrated tree with no later corresponding Task
+  // acceptance is a named Stage-Review observation (NOT a redo). It is reported
+  // through the EXISTING per-Slice `detail` cell — no new field / state / route.
+  const acceptedIntegratedReviewGaps = new Map<string, string[]>();
+  if (graph !== undefined && gitRoot !== undefined && integratedBasis !== undefined && availabilityBasisIsReal) {
+    const implementationTaskIdsBySlice = new Map<string, string[]>();
+    for (const taskId of graph.task_ids) {
+      if (graph.task_obligations[taskId]?.obligation_state === 'EXISTING_SEAM') continue;
+      const sliceId = taskSliceOf(taskId);
+      const list = implementationTaskIdsBySlice.get(sliceId) ?? [];
+      list.push(taskId);
+      implementationTaskIdsBySlice.set(sliceId, list);
+    }
+    for (const observation of observeAcceptedIntegratedOutputGaps({
+      facts: relationFacts,
+      gitRoot,
+      integratedHead: integratedBasis.head,
+      acceptedPlanRef: graph.accepted_plan_ref,
+      acceptedPlanDigest: graph.accepted_plan_digest,
+      taskIdsBySlice: implementationTaskIdsBySlice,
+    })) {
+      const list = acceptedIntegratedReviewGaps.get(observation.slice_id) ?? [];
+      list.push(observation.detail);
+      acceptedIntegratedReviewGaps.set(observation.slice_id, list);
+    }
+  }
+
   // 4) Per-Slice readiness (pure / mixed / implementation classification).
   const slices = planned.map((sliceId) => {
-    const outcome = evaluatePlannedSliceOutcome(
+    const conclusion = evaluatePlannedSliceOutcome(
       sliceId,
       graph,
       relationFacts,
@@ -2436,10 +2647,22 @@ function evaluateExecutionReadiness(value: unknown): ExecutionReadinessView {
       historicalResolution,
       narrowCarry,
       fullProjectionFailure,
+      historicalOutputAvailability,
     );
-    return outcome === 'ready'
-      ? { slice_id: sliceId, ready: true as const }
-      : { slice_id: sliceId, ready: false as const, reason: outcome };
+    const reviewGaps = acceptedIntegratedReviewGaps.get(sliceId);
+    return conclusion.outcome === 'ready'
+      ? {
+          slice_id: sliceId,
+          ready: true as const,
+          ...(reviewGaps === undefined ? {} : { detail: reviewGaps.join(' | ') }),
+        }
+      : {
+          slice_id: sliceId,
+          ready: false as const,
+          reason: conclusion.outcome,
+          ...(conclusion.detail === undefined ? {} : { detail: conclusion.detail }),
+          ...(conclusion.redoTaskIds === undefined ? {} : { redo_task_ids: [...conclusion.redoTaskIds] }),
+        };
   });
   return {
     state: 'EXECUTION_READY_FOR_REVIEW',

@@ -528,10 +528,16 @@ export interface ParsedCliArgs {
    * behavior unchanged.
    */
   readonly evidenceBasis?: string | undefined;
+  /**
+   * `--catalog`: boolean flag of the read-only `shape query` entry —
+   * request the ONE flow request-shape quick reference (contracts §1.10).
+   * It keeps the existing six-surface single-step query untouched.
+   */
+  readonly catalog?: boolean;
 }
 
 const VALUE_FLAGS = new Set(['--project-root', '--root', '--request', '--stage', '--evidence-basis']);
-const BOOLEAN_FLAGS = new Set(['--help', '--version', '--detail', '--wire']);
+const BOOLEAN_FLAGS = new Set(['--help', '--version', '--detail', '--wire', '--catalog']);
 
 /**
  * Parse the closed flag set only.  Unknown flags / missing values throw; the
@@ -549,6 +555,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let detail = false;
   let jsonOutput = false;
   let wire = false;
+  let catalog = false;
   let index = 0;
   while (index < argv.length) {
     const token = argv[index];
@@ -563,6 +570,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         if (flag === '--version') version = true;
         if (flag === '--detail') detail = true;
         if (flag === '--wire') wire = true;
+        if (flag === '--catalog') catalog = true;
         index += 1;
         continue;
       }
@@ -619,6 +627,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     detail,
     jsonOutput,
     wire,
+    catalog,
     evidenceBasis,
   };
 }
@@ -666,6 +675,20 @@ export interface CliRequestInput {
   readonly paths?: readonly string[] | undefined;
   readonly description?: string | undefined;
   readonly expected_branch?: string | undefined;
+  /**
+   * `frontend-merge` (S125-B-T01 / PO-S125-B-01) closed form / binding face:
+   * the form discriminator, the accepted handoff binding and each form's own
+   * address fields. The ONE owner (`frontend-merge.ts`) judges them; the
+   * request-root layer only carries them.
+   */
+  readonly frontend_form?: string | undefined;
+  readonly handoff_commit?: string | undefined;
+  readonly handoff_blob_sha256?: string | undefined;
+  readonly batch_id?: string | undefined;
+  readonly batch_head?: string | undefined;
+  readonly review_ref?: string | undefined;
+  readonly finish_commit?: string | undefined;
+  readonly confirmation_entry_id?: string | undefined;
   /**
    * artifact-archive full-Stage form ONLY: the trusted archive cycle-key
    * (canonical path segment) naming `delivery/archive/<archive_cycle_key>/<stage>/`.
@@ -733,6 +756,15 @@ export interface CliRequestInput {
   readonly subject?: Record<string, unknown> | undefined;
   readonly basis?: readonly { ref?: string; path?: string; sha256?: string }[] | undefined;
   readonly evidence_basis?: Record<string, unknown> | undefined;
+  /**
+   * S122-C-T01 (contracts §9.1 `worker-result-original-read`): the SECOND,
+   * mutually exclusive `evidence read` request form — the current Slice-lane
+   * authorization token plus the delivered `resultId` of the ONE frozen Worker
+   * Result original this call retrieves from its own parent session branch.
+   * Closed members: `result_id` + `action_token`; never a Result body, a model
+   * restatement or a locator for another session.
+   */
+  readonly worker_result_original?: Record<string, unknown> | undefined;
   readonly expected_git_basis?: Record<string, unknown> | undefined;
   /**
    * S68-B-T01 (§9.1 U16/O-S5): the REAL Role Result carried as its own family's
@@ -824,6 +856,18 @@ export const REQUEST_KNOWN_FIELDS_BY_DOMAIN: Readonly<Record<string, ReadonlySet
     'expected_branch',
     'archive_cycle_key',
     'expected_worktree',
+    // (S125-B-T01 / PO-S125-B-01) the ONE added boundary kind's closed form /
+    // binding face (`frontend-merge`): the form discriminator, the accepted
+    // handoff binding and each form's own address fields.
+    'frontend_form',
+    'delivery_cycle_id',
+    'handoff_commit',
+    'handoff_blob_sha256',
+    'batch_id',
+    'batch_head',
+    'review_ref',
+    'finish_commit',
+    'confirmation_entry_id',
   ]),
   // Integration apply (dedicated mechanical Integration transaction):
   // candidate_ref / candidate_base_ref are Git refs of the CV `PASS`
@@ -919,9 +963,14 @@ export const REQUEST_KNOWN_FIELDS_BY_OPERATION: Readonly<Record<string, Readonly
     'event_kind', 'payload', 'binding', 'expected_git_basis', 'role_result',
     'review_report',
   ]),
-  // Flow Evidence read: only the owner-declared closed `evidence_basis`
-  // observation input (exact-ref shape, PO-S11-A-14).
-  'evidence:read': new Set(['domain', 'operation', 'evidence_basis']),
+  // Flow Evidence read: TWO mutually exclusive closed request forms, both
+  // registered here (never "any field is optional"):
+  //  - `evidence_basis` — the owner-declared exact-ref observation input
+  //    (PO-S11-A-14), unchanged;
+  //  - `worker_result_original` — the S122-C-T01 Worker Result original form
+  //    (`{result_id, action_token}`, contracts §9.1 `worker-result-original-read`).
+  // `evidenceReadFormFindings` below is the ONE owner of "exactly one of them".
+  'evidence:read': new Set(['domain', 'operation', 'evidence_basis', 'worker_result_original']),
   // WOL coordination shell (S61-A-T01 / contracts §1.2): each operation's
   // request root IS the existing owner closed set, forwarded verbatim — no
   // second field list, no `caller` / `role` / `agent` / `actor` identity field.
@@ -1072,6 +1121,72 @@ function collectEvidenceBasisShapeFindings(value: unknown, prefix = ''): readonl
 /** The pre-patch first-fail projection of this owner (`--evidence-basis` flags). */
 export function validateEvidenceBasisShape(value: unknown): string | undefined {
   return collectEvidenceBasisShapeFindings(value)[0];
+}
+
+/**
+ * S122-C-T01 (contracts §9.1 `worker-result-original-read`): the closed shape
+ * of the `evidence read` Worker Result original request form. Exactly two
+ * members — the delivered `resultId` and the CURRENT Slice-lane authorization
+ * token the caller presents — both non-empty control-free strings. This is an
+ * ADDRESS, never a Result body: the frozen object itself is only ever returned
+ * by the read, never supplied by the caller.
+ */
+const WORKER_RESULT_ORIGINAL_FIELDS = new Set(['result_id', 'action_token']);
+
+export function collectWorkerResultOriginalShapeFindings(value: unknown): readonly string[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return ['must be a closed {result_id, action_token} object'];
+  }
+  const record = value as Record<string, unknown>;
+  const findings: string[] = [];
+  for (const key of Object.keys(record)) {
+    if (!WORKER_RESULT_ORIGINAL_FIELDS.has(key)) findings.push(`unknown field "${key}"`);
+  }
+  for (const member of WORKER_RESULT_ORIGINAL_FIELDS) {
+    const memberValue = record[member];
+    if (typeof memberValue !== 'string' || memberValue.length === 0) {
+      findings.push(`${member} must be a non-empty string`);
+    } else if (EVIDENCE_BASIS_CONTROL_RE.test(memberValue)) {
+      findings.push(`${member} must be a control-free string`);
+    }
+  }
+  return findings;
+}
+
+/** First-fail projection of the Worker Result original request shape. */
+export function validateWorkerResultOriginalShape(value: unknown): string | undefined {
+  return collectWorkerResultOriginalShapeFindings(value)[0];
+}
+
+/**
+ * S122-C-T01: `evidence read`'s ONE owner of the two mutually exclusive closed
+ * request forms. Exactly one of `evidence_basis` (exact Evidence unit read) and
+ * `worker_result_original` (frozen Worker Result original read) is legal; both
+ * together or neither is a named refusal. The SAME findings are printed by the
+ * common request-shape assembly and by the `runEvidenceDomain` entry (like the
+ * pre-existing publish requirement), so the rule never has a second wording.
+ */
+export const EVIDENCE_READ_FORM_REQUIREMENT =
+  'evidence read requires exactly ONE closed request form: "evidence_basis" (commit/path/sha256/scope/trusted_source_refs) or "worker_result_original" ({result_id, action_token})';
+
+export function evidenceReadFormFindings(
+  request: CliRequestInput,
+  rootRejectedFields: ReadonlySet<string> = new Set(),
+): readonly CliFinding[] {
+  const hasBasis = request.evidence_basis !== undefined || rootRejectedFields.has('evidence_basis');
+  const hasOriginal = request.worker_result_original !== undefined || rootRejectedFields.has('worker_result_original');
+  if (hasBasis && hasOriginal) {
+    return [
+      {
+        code: 'EVIDENCE.REQUEST_INVALID',
+        message: `${EVIDENCE_READ_FORM_REQUIREMENT} — BOTH "evidence_basis" and "worker_result_original" were supplied; the two forms are mutually exclusive (typed no-write)`,
+      },
+    ];
+  }
+  if (!hasBasis && !hasOriginal) {
+    return [{ code: 'USAGE', message: EVIDENCE_READ_FORM_REQUIREMENT }];
+  }
+  return [];
 }
 
 /** The request-root layer's own refusal code (unchanged typed family). */
@@ -1241,6 +1356,12 @@ export function parseClosedRequestObject(value: unknown, domain: string, operati
         }
         return;
       }
+      if (key === 'worker_result_original') {
+        for (const memberError of collectWorkerResultOriginalShapeFindings(record[key])) {
+          findings.push(shapeFinding(`request field "worker_result_original" is not the closed Worker Result original request shape: ${memberError}`));
+        }
+        return;
+      }
       if (key === 'expected_git_basis') {
         if (!isClosedJsonObject(record[key])) {
           findings.push(shapeFinding('request field "expected_git_basis" must be a closed {head, branch, worktree} object'));
@@ -1303,6 +1424,14 @@ export function parseClosedRequestObject(value: unknown, domain: string, operati
       : undefined,
     description: record.description as string | undefined,
     expected_branch: record.expected_branch as string | undefined,
+    frontend_form: record.frontend_form as string | undefined,
+    handoff_commit: record.handoff_commit as string | undefined,
+    handoff_blob_sha256: record.handoff_blob_sha256 as string | undefined,
+    batch_id: record.batch_id as string | undefined,
+    batch_head: record.batch_head as string | undefined,
+    review_ref: record.review_ref as string | undefined,
+    finish_commit: record.finish_commit as string | undefined,
+    confirmation_entry_id: record.confirmation_entry_id as string | undefined,
     archive_cycle_key: record.archive_cycle_key as string | undefined,
     candidate_ref: record.candidate_ref as string | undefined,
     candidate_base_ref: record.candidate_base_ref as string | undefined,
@@ -1330,6 +1459,7 @@ export function parseClosedRequestObject(value: unknown, domain: string, operati
       ? (record.basis as { ref?: string; path?: string; sha256?: string }[])
       : undefined,
     evidence_basis: record.evidence_basis === undefined ? undefined : (record.evidence_basis as Record<string, unknown>),
+    worker_result_original: record.worker_result_original === undefined ? undefined : (record.worker_result_original as Record<string, unknown>),
     expected_git_basis: record.expected_git_basis === undefined ? undefined : (record.expected_git_basis as Record<string, unknown>),
     role_result: record.role_result === undefined ? undefined : (record.role_result as Record<string, unknown>),
     review_report: record.review_report === undefined ? undefined : (record.review_report as Record<string, unknown>),
@@ -1531,17 +1661,18 @@ export function publishRequestFromCli(request: CliRequestInput): EvidencePublish
  *    the request, mapped onto the code that same command path prints. A member
  *    the request-root layer already refused (object-ness / family enum) is not
  *    reported twice: the root layer owns it.
- *  - `read`: nothing beyond the request-root layer — the `evidence_basis`
- *    exact-ref closure IS that layer's own collected shape, and every other
- *    read refusal is target-root admission (identity/admission), which can only
- *    be judged against the real root and therefore keeps its own first-fail
- *    position inside the handler.
+ *  - `read`: the two mutually exclusive closed request forms (`evidence_basis`
+ *    or `worker_result_original`) are ONE owner rule (`evidenceReadFormFindings`);
+ *    every other read refusal is target-root admission (identity/admission),
+ *    which can only be judged against the real root and therefore keeps its own
+ *    first-fail position inside the handler.
  */
 export function collectEvidenceRequestShapeFindings(
   command: CliCommand,
   request: CliRequestInput,
   rootRejectedFields: ReadonlySet<string> = new Set(),
 ): readonly CliFinding[] {
+  if (command.operation === 'read') return evidenceReadFormFindings(request, rootRejectedFields);
   if (command.operation !== 'publish') return [];
   // (S94-E-T01 / PO-S94-E-01, round-3 CV) A field the request-root layer already
   // refused is NOT a missing field: its own finding stands (one owner per field),

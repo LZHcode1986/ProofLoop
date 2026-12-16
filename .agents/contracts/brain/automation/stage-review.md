@@ -116,16 +116,47 @@ Packet 改为 ref-first；`review_scope: stage` 使用 accepted Plan + Technical
 - actionToken
 - verification_type (initial | recheck)
 - Clean-room requirement (yes / no)
+- 组包材料 `review_materials`（绑定本派发 Plan 的全地址两张有序全集、逐项证据/缺口、NORMAL 集成工件或 maintenance 冻结/取证/审计绑定；见下「Review materials schema」）
 
-以下 ```text 块是本小节既有 12 个条目的 **machine-consumed 声明**：字段名（exact case，逐条恰一个字段，不合并 / 不拆分 / 不新增条目）与 `review_scope` ↔ `execution_mode` 条件以本小节上文条目为唯一来源；Runtime 同源入口 `packages/runtime/src/envelope/review-envelope.ts` 的 `STAGE_REVIEWER_DISPATCH_FIELDS` / `STAGE_REVIEWER_DISPATCH_SCOPE_MODE_PAIRS` 与该块逐项相等（PO-S15-F-05），本小节不改变语义。
+以下 ```text 块是本小节 13 个条目的 **machine-consumed 声明**：字段名（exact case，逐条恰一个字段，不合并 / 不拆分）与 `review_scope` ↔ `execution_mode` 条件以本小节上文条目为唯一来源；Runtime 同源入口 `packages/runtime/src/envelope/review-envelope.ts` 的 `STAGE_REVIEWER_DISPATCH_FIELDS` / `STAGE_REVIEWER_DISPATCH_SCOPE_MODE_PAIRS` 与该块逐项相等（PO-S15-F-05 / PO-S130-A-01），本小节不改变其余条目语义。
 
 ```text
-stage_reviewer_dispatch_fields: review_scope, execution_mode, stage_id, plan_ref, project_stage_map_ref, authority_refs, branch_ref, slice_evidence_refs, review_snapshot_ref, actionToken, verification_type, clean_room_requirement
+stage_reviewer_dispatch_fields: review_scope, execution_mode, stage_id, plan_ref, project_stage_map_ref, authority_refs, branch_ref, slice_evidence_refs, review_materials, review_snapshot_ref, actionToken, verification_type, clean_room_requirement
 stage_reviewer_dispatch_scope_mode_pairs: stage/NORMAL, maintenance/MES_MAINTENANCE
 ```
 
 **派发通行码可推导**：NORMAL `stage_reviewer_dispatch` 的 `actionToken` 按 `tech-spec/contracts.md#/entities/derivable-action-token-contract` §2.1.7 由该 Stage 的已核验 readiness / accepted binding 派生——`subject = [delivery_cycle_id, stage_id]`、`basis = [verification_result_ref, integrated_head]`；Brain 构造前用 `packages/runtime/src/envelope/dispatch-token.ts` 的只读 `deriveStageReviewDispatchActionToken` 取得，`review_result_envelope` 回显该派发值。匹配通行码只证明身份关联：Review PASS 的发布仍按 `.agents/contracts/brain/automation/runtime.md#/entities/flow-evidence-owner` 核对真实现场记录与 ref / digest / verdict。
 
+
+### Review materials schema
+
+`review_materials` 是 `stage_reviewer_dispatch` 的必填闭集组包字段；字段名、条件与嵌套键只以本段及 Runtime 同源声明 `packages/runtime/src/envelope/review-envelope.ts` 的 `REVIEW_MATERIALS_SCHEMA` 为 owner（语义覆盖、快照与证据归属由 `packages/runtime/src/evidence/stage-review-materials.ts` 只读派生/校验）。材料必须绑定本次派发 `plan_ref` 的准确 Plan 三元组与两张有序全集（`proof_obligations` 先、`seams` 后，逐项 `<plan_ref>#<anchor>`）；证据不足时保留该项空 `evidence_refs` 并给出具名 `gap`，不得少项。
+
+```yaml
+review_materials:
+  plan:
+    ref: <Git commit id of the exact Plan basis>
+    path: <root-relative Plan path; equals dispatch plan_ref>
+    sha256: <exact Plan blob SHA-256>
+  snapshot_evidence_refs:  # NORMAL only; required non-empty; forbidden for MES_MAINTENANCE
+    - commit: <Git commit id of the integrated snapshot>
+      path: <root-relative delivery/verification/<tree_digest>.json>
+      sha256: <exact artifact blob SHA-256>
+  maintenance_binding:  # MES_MAINTENANCE only; required; forbidden for NORMAL
+    frozen_snapshot_ref: <root-relative frozen MES snapshot>
+    frozen_snapshot_sha256: <exact-source-sha256>
+    frozen_fact_count: <positive integer>
+    forensic_ref: <root-relative immutable incident ref>
+    forensic_sha256: <exact-incident-sha256>
+    audit_ref: <root-relative read-only audit ref>
+    audit_sha256: <exact-audit-sha256>
+  obligations:  # required; one entry per Plan proof_obligation then per Plan Seam, in Plan order
+    - obligation_ref: <plan_ref#anchor>
+      evidence_refs: [<readable accepted/applicable evidence ref>, ...]
+      gap: <required exactly when evidence_refs is empty; forbidden otherwise>
+```
+
+`review_materials` 的逐项语义：普通（initial / bounded recheck）材料绑定当前唯一已接纳 Plan 与当前集成快照的 v2 验证工件（缺件、错树、陈旧或变异工件具名拒绝）；维护材料只绑定准确恢复候选 Plan 与既有冻结/取证/审计绑定，不得用普通集成快照/工件或普通模式串用。
 
 ### Envelope schema
 ```yaml
@@ -163,6 +194,10 @@ review_result_envelope:
   affected_outcomes: [<item>, ...]
   affected_artifacts: [<root-relative ref>, ...]
   evidence: <narrative description; not durable>
+  obligation_evidence:  # required；当前 Stage 已接纳计划的全部 PO / Seam 一条（有序全地址；缺证以具名 gap 表达，缺证不能 PASS）
+    - obligation_ref: <accepted Plan PO/Seam ref；tech-spec entity ref 不是合法取值>
+      evidence_refs: [<non-empty accepted/re-readable evidence ref>, ...]  # non-empty OR gap, exactly one
+      gap: <required exactly when evidence_refs is empty; forbidden otherwise>
   enforcement_points:  # required on PASS；当前 Stage 已接纳计划的全部 PO / Seam 一条（B2 载体）
     - obligation_ref: <accepted Plan PO/Seam ref；tech-spec entity ref 不是合法取值>
       enforcement_point: <代码校验入口 / 静态腿 / 行内断言；root-relative 路径 + 符号>
@@ -244,7 +279,7 @@ Review `FINDINGS` 的 route 顺序（Brain 在写 durable `FINDING_DISPOSITION` 
 2. **再判 bounded repair**：当前 accepted Plan 已覆盖该缺陷，且 Stage Goal / Technical Authority (tech-spec) / Plan-Slice partition / material scope 未变、能够在现有授权内给出有界 allowed/forbidden scope → 按既有 bounded repair 继续（General 走其 one-shot `direct-fix`，不建 candidate、不产生 `READY_TO_INTEGRATE`、不跑 Slice CV、不调 Integration；Worker 不在本条 route 内），修复后按 Reviewer binding 决定 recheck 范围。**原 Execute Task 已完成或已 `TASK_COMPLETE` 不使 post-Review 修复授权失效**：该授权来自本 Review 分支的 Brain 判断与 packet 的 explicit allowed/forbidden scope，不来自 Task 级 `execution_scope`；不得仅因"当前执行图无该路径的 current writer"而升级为 Replan。
 3. **仅当确实缺少 Plan 义务**（例如必须新增 Task/Slice 写路径才能合法修改）**或修复会改变 material Plan 范围**时，才走既有 Planning/Replan（或相应上游）route。
 
-两条 route 都不新增 Gate/state/Schema；Plan material revision 之后按既有规则在新 exact tuple 上做 fresh full SPV。
+两条 route 都不新增 Gate/state/Schema；Plan material revision 之后按 reset 规则（`.agents/contracts/brain/automation/planning.md` §2.3）决定同一 SPV 的 bounded recheck 或 fresh full initial。
 
 一旦 Goal / Technical Authority (tech-spec) / Plan/Slice partition / material scope 发生实质变化，退出 bounded Review repair，继续走既有 Replan / Propose / Research / fresh-review 路由；不新增 Review 专用 phase、state、Gate、Receipt 或 recovery 机制。
 即使 repair 产生新 Git snapshot，也不自动要求 fresh Reviewer。

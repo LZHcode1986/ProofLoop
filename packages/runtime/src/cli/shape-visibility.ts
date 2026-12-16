@@ -125,6 +125,12 @@ import {
   BOUNDARY_TYPES,
 } from '../git-boundary';
 import type { BoundaryType } from '../git-boundary';
+import {
+  FRONTEND_MERGE_BOUNDARY_TYPE,
+  FRONTEND_MERGE_FORM_FIELD,
+  FRONTEND_MERGE_FORM_FIELDS,
+  FRONTEND_MERGE_FORMS,
+} from '../frontend-merge';
 import { STAGE_ARCHIVE_EXACT_REF_FIELDS, STAGE_ARCHIVE_REQUEST_KEYS } from '../stage-archive';
 import { ACCEPTANCE_BASES } from '../stage-operation-authorization';
 import { WOL_OPERATIONS, WOL_REQUEST_KEYS_BY_OPERATION } from '../wol';
@@ -453,6 +459,26 @@ function boundaryExpectedWorktreeNote(kind: string): string | undefined {
  * (`presence: required` / `presence: forbidden`). Everything outside the two
  * columns stays `conditional`: the owner validator decides per request.
  */
+/**
+ * (S125-B-T01 / PO-S125-B-01) The `frontend-merge` TWO-form columns are rendered
+ * from the ONE form declaration (`frontend-merge.ts#FRONTEND_MERGE_FORM_FIELDS`)
+ * at call time: the read-only query and the request validator therefore can not
+ * disagree about the required / forbidden members of `batch` / `adoption`, and
+ * the discriminator's closed value set is the same owner constant.
+ */
+function frontendMergeFormNotes(kind: string): { readonly notes: string[]; readonly valueSets: (readonly string[])[] } {
+  if (kind !== FRONTEND_MERGE_BOUNDARY_TYPE) return { notes: [], valueSets: [] };
+  const notes: string[] = [];
+  for (const entry of FRONTEND_MERGE_FORM_FIELDS) {
+    notes.push(
+      `形态 ${entry.form}（条件：request.${FRONTEND_MERGE_FORM_FIELD} = ${entry.form}）：必填 ${entry.required.join(', ')}；禁填 ${entry.forbidden.join(', ')}`,
+    );
+  }
+  const forms: string[] = [];
+  for (const form of FRONTEND_MERGE_FORMS) forms.push(form);
+  return { notes, valueSets: [forms] };
+}
+
 function renderBoundaryRequestRootLayer(kind: string): ShapeLayerDescription {
   const columns = boundaryPresenceColumns(kind);
   const fields: ShapeFieldDescription[] = [];
@@ -463,12 +489,14 @@ function renderBoundaryRequestRootLayer(kind: string): ShapeLayerDescription {
     fields.push({ name, presence });
   }
   const worktreeNote = boundaryExpectedWorktreeNote(kind);
+  const forms = frontendMergeFormNotes(kind);
+  const notes = worktreeNote === undefined ? [BOUNDARY_PRESENCE_NOTE] : [BOUNDARY_PRESENCE_NOTE, worktreeNote];
   return {
     layer: 'request-root',
     fields,
     unknown_fields_allowed: false,
-    closed_value_sets: [],
-    notes: worktreeNote === undefined ? [BOUNDARY_PRESENCE_NOTE] : [BOUNDARY_PRESENCE_NOTE, worktreeNote],
+    closed_value_sets: forms.valueSets,
+    notes: [...notes, ...forms.notes],
   };
 }
 

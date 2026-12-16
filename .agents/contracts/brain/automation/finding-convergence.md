@@ -136,7 +136,7 @@ Brain synthesis 至少必须回答：
 | Pair | Brain 的 owner/action | basis current 时 | basis changed 或无法重建时 |
 |---|---|---|---|
 | Worker / CV | 既有 bounded Worker repair | 同一 CV continuation 做 bounded recheck | 按既有 lifecycle reset/recovery，fresh initial CV |
-| Planner / SPV | Planner 完整 candidate replan（Stage-level PLAN_GAP 影响 Map 时 owner 仍为 Planner） | Planner semantic Planning basis 仍 current 时（含 Project Stage Map ref / current entry），Planner lifecycle 可 continuation；不复用 SPV verdict | 任一 Plan 或 Map material revision，或 candidate Plan / referenced Map entry / Authority / Git tuple 变化 → fresh full initial SPV；同名 Agent 只复用 transport。相同 candidate blob 的机械 `stage-plan` boundary 不单独使 Planner 失效 |
+| Planner / SPV | Planner 完整 candidate replan（Stage-level PLAN_GAP 影响 Map 时 owner 仍为 Planner） | Planner semantic Planning basis 仍 current 时（含 Project Stage Map ref / current entry），Planner lifecycle 可 continuation；不复用 SPV verdict | 同一 SPV 在新 tuple 上做 bounded recheck（可重开任意检查面、不得只核差异、结论须新出具）；仅 reset 三条（`.agents/contracts/brain/automation/planning.md` §2.3）→ fresh full initial SPV。相同 candidate blob 的机械 `stage-plan` boundary 不单独使 Planner 失效 |
 | Stage Reviewer | 既有 bounded repair/replan route（General 或 Worker 决定 bounded HOW） | 同一 Reviewer 做 bounded recheck | `REVIEW_RESET_REQUIRED` 或既有 recovery 后 fresh Reviewer |
 
 此表只规定 convergence core 选择 adapter 的信息；各 Role Skill、lifecycle Contract 和 packet Template 继续拥有具体步骤、binding 与 schema。

@@ -75,10 +75,10 @@ SPV 独立初审顺序与 challenge 方法的唯一来源是 `.agents/skills/sta
 
 - SPV 的 exact tuple：candidate Plan + `project_stage_map_ref` 引用的 current Stage Map entry
   （同一 candidate Git basis）+ canonical Authority verification basis + exact candidate Git
-  tuple。SPV 的 exact tuple 绑定不受 Planner 侧 semantic currentness 影响：Planner 绑定是否仍有效，不改变 SPV 对当前完整候选 tuple 做 fresh full initial 验证的要求；不复用旧 verdict。
-- 任何 Plan 或 Map material revision，或 Plan/Map/Authority/Git tuple 任一要素变化，都必须
-  重新建立 fresh full initial 验证（不复用旧 verdict、不存在默认 bounded recheck）；同一 Agent continuation 只
-  作为重新建立的 fresh 验证。
+  tuple。SPV 的 exact tuple 绑定不受 Planner 侧 semantic currentness 影响：Planner 绑定是否仍有效，不改变 SPV 对**当前完整 tuple 新出具结论**的要求（实例可复用）；不复用旧 verdict。
+- 任何 Plan 或 Map 修订，或 Plan/Map/Authority/Git tuple 任一要素变化，都必须在新 tuple 上
+  重新验证：**默认由同一 SPV 做 bounded recheck**（可重开任意检查面、不得只核差异、结论须
+  新出具）；仅 reset 三条（`.agents/contracts/brain/automation/planning.md` §2.3）⇒ fresh full initial。
 - future Thin Plan shape 下，Task 级只保留 task-specific facts，共享 protected/forbidden scope 与
   机械 metadata 提升为 Stage/Slice 级默认；SPV 仍逐 Task 验证 task-specific `code_paths`/`test_paths`
   各自可空、合并非空（owner：`tech-spec/contracts.md` 4.1）、root-bound、无 forbidden overlap，且 candidate Plan 正文不含 mutable acceptance/progress
@@ -124,7 +124,7 @@ resume_target:
 
 Map-only Result：以 `candidate_plan_ref: null` 判别。必填 `execution_mode / actionToken / verdict / stage_id / candidate_plan_ref / project_stage_map_ref / accepted_plan_ref / prd_refs / authority_refs / git_basis{head} / claimed_route_code / summary`；`verdict` 闭集 `MAP_READY | FINDINGS | BLOCKED`（不得用 `PLAN_READY`）；`MAP_READY` ⇒ `claimed_route_code: null` 且不带非成功条件字段；`FINDINGS` / `BLOCKED` 的条件字段与 `claimed_route_code` 闭集沿用 Plan 分支；`resultRef` 禁止出现。Map Result 是 evidence-only：不改写 Map、不输出 producer instruction、不发布 PVR、不生成 durable finding，也不替代候选 Plan 的 fresh full SPV。
 
-- 机械接口：SPV Result 的发送前构造与接收端校验经 `packages/runtime/src/envelope/spv-result.ts` 同源入口（同一 schema 驱动 construct/validate，发送内容=通过校验的那一份）；上方「Result envelope」canonical 声明是该入口的唯一 schema owner，本模板不复制第二份字段清单，字段语义不变。SPV FINDINGS/BLOCKED 路径：raw finding 只是 evidence、由 Brain 裁决/Replan，SPV 不产生 durable finding（见 Planning Flow Contract `.agents/contracts/brain/automation/planning.md` §2.3）。
+- 机械接口：SPV Result 的发送前构造与接收端校验经 `packages/runtime/src/envelope/spv-result.ts` 同源入口（同一 schema 驱动 construct/validate）；**发送内容 = 该同源 construct 通过同一 validate 的那一份裸单行 JSON 对象本身**，不含 `kind`，不得再用 `{kind, payload}`、CLI result envelope 或 `herdr-link/1` 传输信封包裹（传输信封由 Herdr Link 自行添加）；`summary` 等单行字段沿用既有校验。上方「Result envelope」canonical 声明是该入口的唯一 schema owner，本模板不复制第二份字段清单，字段语义不变。SPV FINDINGS/BLOCKED 路径：raw finding 只是 evidence、由 Brain 裁决/Replan，SPV 不产生 durable finding（见 Planning Flow Contract `.agents/contracts/brain/automation/planning.md` §2.3）。
 ## claimed_route_code 语义
 
 - `PLAN_GAP`：Plan 自身缺口（Plan 与 Map 不一致、缺必填字段、路径冲突或不可行假设）。

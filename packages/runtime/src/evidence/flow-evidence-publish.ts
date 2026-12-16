@@ -31,7 +31,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { readGitHead, resolveGitRoot } from '../git-source';
 import { assertEvidencePurposeClean, assertEvidencePurposeScope, commitEvidencePurpose, GitBoundaryError } from '../git-boundary';
-import { EVIDENCE_FAMILY_KEYS, EvidenceError, deriveEvidenceUnitPath, isEvidenceFamilyKey, parseEvidenceUnitPath, type EvidenceBasisRef, type EvidenceFamilyKey, type EvidenceRelation, type EvidenceSubject, type EvidenceUnit } from './flow-evidence';
+import { EVIDENCE_FAMILY_KEYS, EvidenceError, deriveEvidenceUnitPath, isEvidenceFamilyKey, parseEvidenceUnitPath, serializeEvidenceUnit, type EvidenceBasisRef, type EvidenceFamilyKey, type EvidenceRelation, type EvidenceSubject, type EvidenceUnit } from './flow-evidence';
 import { ARCHIVE_LAYOUT_PREFIX, mapArchivedStagePath, mergeEvidenceViews, resolveArchivedUnitLocations, resolveCrossSourceOccupancy, resolveEvidenceBindingViews, executionFamilyError } from './evidence-binding';
 import { loadFamilyAdapter } from './family-registry';
 import { assertLegalTargetRoot, SourceAdmissionError } from './source-admission';
@@ -50,7 +50,7 @@ import { MES_SEMANTIC_EVENT_CATALOG } from '../mes/semantic-event';
 import { resolvePublicationHistoryAdmissionError, resolveTransactionBindingError } from '../mes/relation-validation';
 import { resolvePlanAcceptanceGenerationTips, verifyPlanAcceptanceSupport, verifyPlanAcceptanceSuccessionGraphError } from '../mes/binding';
 import { readMesSnapshotFacts } from '../mes/bootstrap';
-import { createMesTransactionLayer } from '../mes/transaction';
+import { createMesTransactionLayer, MesTransactionError } from '../mes/transaction';
 import { isDurableAcceptedStageSupport, verifyProjectReadySupportError } from '../mes/terminal';
 import { createSupportClosureScope, isCycleClosed } from '../mes/cycle';
 import { canonicalStringify } from '../canonical';
@@ -67,6 +67,22 @@ import {
   validateReviewReport,
   type ReviewReport,
 } from './review-report';
+import {
+  FRONTEND_OBSERVATION_FACT_KIND,
+  observeFrontendDelivery,
+  serializeFrontendObservation,
+  type FrontendObservation,
+} from './frontend-handoff';
+import {
+  FULL_REGRESSION_FACT_KIND,
+  resolveFullRegressionReference,
+  serializeFullRegressionReference,
+} from './full-regression';
+import {
+  SOURCE_INTAKE_PARENT_SESSION_FILE_ENV,
+  SOURCE_INTAKE_PARENT_SESSION_ID_ENV,
+  readParentSessionSource,
+} from './source-intake-session';
 
 
 /** Closed publish error surface (publish transaction's own typed codes; the unit-schema closed set is untouched). */
@@ -689,6 +705,27 @@ export interface EvidencePublishContext {
   readonly intake?: {
     readonly env: SourceIntakeEnv;
     readonly host: SourceIntakeHostContext;
+  };
+  /**
+   * (S125-C) THIS call's own parent Host session original, used ONLY to read
+   * the accepted frontend handoff record and the one-time question records of
+   * the current delivery cycle. Addressing only, never authority; absent (the
+   * library / fixture form) means the publish derives NO frontend observation.
+   */
+  readonly hostSession?: {
+    readonly file: string;
+    readonly sessionId?: string;
+  };
+  /**
+   * (S125-C repair / PO-S86-A-13) The public write ingress (`runEvidenceDomain`)
+   * acquires the EXISTING per-canonical-root transaction lock BEFORE it calls
+   * this library, so the lock's fs bookkeeping is outside the publish read face
+   * measured by the S86 read-set observer. The closure is idempotent; this
+   * library releases it at the end of the write phase. Direct library callers
+   * (fixtures / the read-set observer) do not hold the ingress lock.
+   */
+  readonly writePhaseLock?: {
+    readonly release: () => void;
   };
 }
 
@@ -1369,10 +1406,79 @@ function familyUnitId(
 ): string {
   return sha256OfBuffer(
     Buffer.from(
-      canonicalStringify([family, subject, facts.map((fact) => [fact.fact_kind, fact.ref])]),
+      canonicalStringify([
+        family,
+        subject,
+        facts
+          // The two DERIVED-only facts are never part of the unit identity: the
+          // Host frontend observation (S125-C) and the delivery-boundary
+          // full-regression reference (S132-B-T01) are external state, so a
+          // historical unit's own path stays exactly what it always was and an
+          // exact replay reproduces the deployed bytes.
+          .filter(
+            (fact) => fact.fact_kind !== FRONTEND_OBSERVATION_FACT_KIND && fact.fact_kind !== FULL_REGRESSION_FACT_KIND,
+          )
+          .map((fact) => [fact.fact_kind, fact.ref]),
+      ]),
       'utf8',
     ),
   );
+}
+
+/**
+ * (S125-C) Compare two units on their CORE content — everything except the one
+ * optional frontend observation fact. Published evidence is immutable: a later
+ * confirmation (or a later handoff) never rewrites an existing terminal unit,
+ * so an already deployed unit whose core is equal is returned byte-for-byte
+ * with its ORIGINAL observation, while a core difference stays the existing
+ * typed conflict.
+ */
+function sameNonObservationUnitContent(
+  deployed: EvidenceUnit,
+  derived: EvidenceUnit,
+): boolean {
+  const core = (unit: EvidenceUnit): EvidenceUnit => ({
+    ...unit,
+    // The two DERIVED-only facts (the Host frontend observation and the
+    // delivery-boundary full-regression reference) are external state, not part
+    // of the published unit's own identity: a historical unit without them
+    // still replays byte-for-byte, and a later observation/record never rewrites
+    // an already deployed unit.
+    facts: unit.facts.filter(
+      (fact) => fact.fact_kind !== FRONTEND_OBSERVATION_FACT_KIND && fact.fact_kind !== FULL_REGRESSION_FACT_KIND,
+    ),
+  });
+  return serializeEvidenceUnitForCompare(core(deployed)) === serializeEvidenceUnitForCompare(core(derived));
+}
+
+function serializeEvidenceUnitForCompare(unit: EvidenceUnit): string {
+  return serializeEvidenceUnit(unit);
+}
+
+/**
+ * (S125-C) The exact introducing commit of a deployed unit, used as the
+ * idempotent replay's `commit_sha` when the unit carries a frontend
+ * observation. A later confirmation may move the branch HEAD, but the unit's
+ * own published commit/bytes stay the original ones (PO-S125-C-04). For every
+ * other unit the pre-existing `preCommitHead` answer is unchanged.
+ */
+function replayCommitForDeployedUnit(
+  gitRoot: string,
+  preCommitHead: string,
+  unitPath: string,
+  unit: EvidenceUnit,
+): string {
+  if (!unit.facts.some((fact) => fact.fact_kind === FRONTEND_OBSERVATION_FACT_KIND)) return preCommitHead;
+  try {
+    const out = execFileSync('git', ['log', '-1', '--format=%H', preCommitHead, '--', unitPath], {
+      cwd: gitRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    return /^[0-9a-f]{40}$/.test(out) ? out : preCommitHead;
+  } catch {
+    return preCommitHead;
+  }
 }
 
 /**
@@ -1669,6 +1775,160 @@ export function listCyclePlanningCarriers(
       dir,
       carriers,
       fact_kinds: [...factKinds].sort(),
+    },
+  };
+}
+/**
+ * (S123-A-T01 / PO-S123-A-01, PO-S123-A-02) One PUBLISHED generation of a
+ * (Stage, delivery cycle) Planning succession chain, with the exact carrier(s)
+ * that make each of its two durable identities re-readable at the controlled
+ * Git basis.
+ *
+ * A generation has TWO identities, and the contract keeps a NORMAL single unit
+ * (which carries the PA, the PVR and the support edge, so its carrier IS the
+ * PVR identity) apart from a HISTORICAL two-carrier generation (its acceptance
+ * unit's embedded PVR declaration is a PA-local copy and never the verification
+ * carrier). The split below is answered by the SAME exact reader every Evidence
+ * consumer uses — one carrier at a time — so a listing can never offer the
+ * acceptance unit as the support carrier of its own generation.
+ */
+export interface CyclePlanningCarrierGeneration {
+  readonly pa_fact_id: string;
+  readonly predecessor: string | null;
+  readonly verification_result_ref?: string;
+  readonly pa_carriers: readonly CyclePlanningCarrierRef[];
+  readonly pvr_carriers: readonly CyclePlanningCarrierRef[];
+}
+
+/** The read-only carrier chain of ONE (stage, cycle): tip first, then root. */
+export interface CyclePlanningCarrierChainRead {
+  readonly stage_id: string;
+  readonly delivery_cycle_id: string;
+  readonly dir: string;
+  readonly generations: readonly CyclePlanningCarrierGeneration[];
+}
+
+/** Per-carrier re-read result: what one published planning carrier actually provides. */
+interface CarrierFacts {
+  readonly pa: readonly MesFactEnvelope[];
+  readonly pvr: readonly string[];
+}
+
+function readCarrierFacts(
+  gitRoot: string,
+  carrier: CyclePlanningCarrierRef,
+  stageId: string,
+  deliveryCycleId: string,
+  authorityRefs: readonly string[],
+): CarrierFacts {
+  const views = resolveEvidenceBindingViews(
+    gitRoot,
+    { evidence_refs: [carrier], subject: { stage_id: stageId, delivery_cycle_id: deliveryCycleId } },
+    authorityRefs,
+  );
+  return {
+    pa: views.filter((view) => view.fact_kind === 'plan_acceptance'),
+    pvr: views.filter((view) => view.fact_kind === 'planning_verification_result').map((view) => view.fact_id),
+  };
+}
+
+/**
+ * (S123-A-T01) The READ-ONLY published generation chain of ONE explicitly named
+ * (stage, cycle), tip first and root last.
+ *
+ * The scope is the SAME controlled `planning` dir `listCyclePlanningCarriers`
+ * already lists (no Stage/cycle scan, no archive scan beyond the controlled
+ * rename handoff, no worktree discovery), and the identities are read through
+ * the SAME exact reader (`resolveEvidenceBindingViews`, one carrier at a time).
+ * Every step therefore answers "which published carrier provides THIS PA / THIS
+ * PVR" with verified `commit/path/sha256` material; a damaged / out-of-layout /
+ * ambiguous published chain is a typed reason, never a silently truncated
+ * chain. Nothing here authorizes, binds or writes.
+ */
+export function listCyclePlanningCarrierChain(
+  gitRoot: string,
+  head: string | (() => string),
+  stageId: string,
+  deliveryCycleId: string,
+  authorityRefs: readonly string[],
+): { readonly ok: true; readonly read: CyclePlanningCarrierChainRead } | { readonly ok: false; readonly reason: string } {
+  const listed = listCyclePlanningCarriers(gitRoot, head, stageId, deliveryCycleId, authorityRefs);
+  if (!listed.ok) return listed;
+  const paFacts = new Map<string, MesFactEnvelope>();
+  const paCarriers = new Map<string, CyclePlanningCarrierRef[]>();
+  const pvrCarriers = new Map<string, CyclePlanningCarrierRef[]>();
+  for (const carrier of listed.read.carriers) {
+    let facts: CarrierFacts;
+    try {
+      facts = readCarrierFacts(gitRoot, carrier, stageId, deliveryCycleId, authorityRefs);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `published planning carrier ${carrier.commit}:${carrier.path} is not re-readable through the exact reader (${error instanceof Error ? error.message : String(error)}) — a carrier the listing cannot interpret never yields an exact ref`,
+      };
+    }
+    for (const fact of facts.pa) {
+      paFacts.set(fact.fact_id, fact);
+      const refs = paCarriers.get(fact.fact_id);
+      if (refs === undefined) paCarriers.set(fact.fact_id, [carrier]);
+      else refs.push(carrier);
+    }
+    for (const factId of facts.pvr) {
+      const refs = pvrCarriers.get(factId);
+      if (refs === undefined) pvrCarriers.set(factId, [carrier]);
+      else refs.push(carrier);
+    }
+  }
+  const referenced = new Set<string>();
+  for (const fact of paFacts.values()) {
+    const predecessor = fact.supersedes_plan_acceptance_ref;
+    if (typeof predecessor === 'string' && predecessor.length > 0) referenced.add(predecessor);
+  }
+  const tips = [...paFacts.values()].filter((fact) => !referenced.has(fact.fact_id));
+  if (tips.length > 1) {
+    return {
+      ok: false,
+      reason: `published planning carriers of (stage ${JSON.stringify(stageId)}, cycle ${JSON.stringify(deliveryCycleId)}) form ${tips.length} generation tips — an ambiguous published chain is never read as one chain`,
+    };
+  }
+  const generations: CyclePlanningCarrierGeneration[] = [];
+  const seen = new Set<string>();
+  let cursor = tips.length === 1 ? tips[0] : undefined;
+  while (cursor !== undefined) {
+    if (seen.has(cursor.fact_id)) {
+      return {
+        ok: false,
+        reason: `published planning generation chain of (stage ${JSON.stringify(stageId)}, cycle ${JSON.stringify(deliveryCycleId)}) contains a directed cycle through ${JSON.stringify(cursor.fact_id)} — never read as one chain`,
+      };
+    }
+    seen.add(cursor.fact_id);
+    const binding = cursor.plan_binding;
+    const verificationResultRef =
+      binding !== undefined && binding.binding_stage === 'accepted' ? binding.verification_result_ref : undefined;
+    if (typeof verificationResultRef !== 'string' || verificationResultRef.length === 0) {
+      return {
+        ok: false,
+        reason: `published plan_acceptance generation ${JSON.stringify(cursor.fact_id)} carries no accepted verification_result_ref — a malformed published generation is a typed reason, never a guessed support`,
+      };
+    }
+    const predecessorRef = cursor.supersedes_plan_acceptance_ref;
+    generations.push({
+      pa_fact_id: cursor.fact_id,
+      predecessor: typeof predecessorRef === 'string' && predecessorRef.length > 0 ? predecessorRef : null,
+      verification_result_ref: verificationResultRef,
+      pa_carriers: paCarriers.get(cursor.fact_id) ?? [],
+      pvr_carriers: pvrCarriers.get(verificationResultRef) ?? [],
+    });
+    if (typeof predecessorRef !== 'string' || predecessorRef.length === 0) break;
+    cursor = paFacts.get(predecessorRef);
+  }
+  return {
+    ok: true,
+    read: {
+      stage_id: stageId,
+      delivery_cycle_id: deliveryCycleId,
+      dir: listed.read.dir,
+      generations,
     },
   };
 }
@@ -3273,6 +3533,60 @@ function collectHandlerContext(
 }
 
 /**
+ * (S125-C) Derive the ONE terminal frontend observation fact, or `undefined`
+ * when this publish has no Host session context / no accepted frontend scope
+ * at its own basis. The observation is read from the SAME Host session branch
+ * as the handoff record and the controlled main-branch records visible at
+ * `expected_git_basis.head` (the publish's OWN basis, never the live HEAD), so
+ * an exact replay never sees a later confirmation. An unreadable session or
+ * record set produces an honest `unverifiable` observation; it NEVER blocks the
+ * terminal publish or the FR-008 three-set decision.
+ */
+function frontendObservationFactFor(
+  gitRoot: string,
+  request: EvidencePublishRequest,
+  hostSession: EvidencePublishContext['hostSession'],
+): { readonly fact_kind: string; readonly ref: string } | undefined {
+  if (request.family !== 'terminal' || hostSession === undefined) return undefined;
+  const env: SourceIntakeEnv = {
+    [SOURCE_INTAKE_PARENT_SESSION_FILE_ENV]: hostSession.file,
+    ...(hostSession.sessionId === undefined
+      ? {}
+      : { [SOURCE_INTAKE_PARENT_SESSION_ID_ENV]: hostSession.sessionId }),
+  };
+  let observation: FrontendObservation;
+  const source = readParentSessionSource(gitRoot, env);
+  if (!source.ok) {
+    // A session original that belongs to another workspace/identity is not this
+    // publish's Host context at all (never a frontend gap). A present but
+    // unreadable/malformed original IS the fact gap the contract asks to report.
+    if (
+      source.code === 'INTAKE.NO_LOCATOR' ||
+      source.code === 'INTAKE.CWD_MISMATCH' ||
+      source.code === 'INTAKE.SESSION_IDENTITY_MISMATCH'
+    ) {
+      return undefined;
+    }
+    observation = {
+      status: 'unverifiable',
+      delivery_cycle_id: request.subject.delivery_cycle_id,
+      records: [],
+      reason: `the parent Host session original is unreadable (${source.code}): ${source.reason}`,
+    };
+  } else {
+    const derived = observeFrontendDelivery({
+      projectRoot: gitRoot,
+      head: request.expected_git_basis.head,
+      deliveryCycleId: request.subject.delivery_cycle_id,
+      entries: source.value.branch,
+    });
+    if (derived === undefined) return undefined;
+    observation = derived;
+  }
+  return { fact_kind: FRONTEND_OBSERVATION_FACT_KIND, ref: serializeFrontendObservation(observation) };
+}
+
+/**
  * Derive the closed unit of one non-Planning family from its EXISTING catalog
  * handler output, then run the family adapter's `validate` + `rebuild`
  * (owner-admissibility) BEFORE the unit may be persisted. A handler rejection,
@@ -3285,6 +3599,7 @@ function deriveNonPlanningUnit(
   event: EvidencePublishRequest['event'],
   current: readonly MesFactEnvelope[],
   replayCycle?: string,
+  hostSession?: EvidencePublishContext['hostSession'],
 ): { readonly ok: true; readonly unit: EvidenceUnit; readonly unitId: string; readonly content: string; readonly contentSha256: string } | { readonly ok: false; readonly noWrite: string } {
   const handler = MES_SEMANTIC_EVENT_CATALOG.handlers.get(event.event_kind);
   if (handler === undefined) {
@@ -3562,6 +3877,8 @@ function deriveNonPlanningUnit(
     if (isNonEmptyString(predecessor)) {
       relations.push({ kind: 'terminal-succession', source_ref: terminal.fact_id, target_ref: predecessor });
     }
+    const frontendFact = frontendObservationFactFor(gitRoot, request, hostSession);
+    if (frontendFact !== undefined) facts.push(frontendFact);
   } else {
     const resolution = produced.find((fact) => fact.fact_kind === 'human_required_resolution');
     if (resolution === undefined) {
@@ -3687,6 +4004,7 @@ function writeCommitVerifyUnit(
   preCommitHead: string,
   family: EvidenceFamilyKey,
   extras: readonly PublishExtraArtifact[] = [],
+  writePhaseLock?: EvidencePublishContext['writePhaseLock'],
 ): EvidencePublishResult {
   // (S73-A-T01 / PO-S73-A-06, E2E-05) Three states of the SAME artifact path at
   // the pre-commit tree — each one is decided, none is defaulted:
@@ -3762,67 +4080,86 @@ function writeCommitVerifyUnit(
       `cross-source occupancy: durable fact ${JSON.stringify(occupancy.factId)} already exists on the other side (the MES durable snapshot carries the same fact identity) — typed no-write`,
     );
   }
-  // The unit and every extra artifact (the Review PASS report) are written in
-  // one worktree write pass, then committed by the ONE controlled-purpose
-  // entry below: same commit, no second transaction.
-  for (const [relativePath, artifactContent, label] of [
-    [unitPath, content, 'evidence unit'] as const,
-    ...artifactsToWrite.map((extra) => [extra.path, extra.content, 'review report artifact'] as const),
-  ]) {
-    const absolutePath = path.join(gitRoot, ...relativePath.split('/'));
-    // claim-3 (public failure state): an FS partial write (e.g. ENOSPC after a
-    // few bytes) leaves the ACTUAL worktree material behind. It must be closed
-    // as the publish transaction's OWN typed failure carrying the actual
-    // head/index/worktree/published report — never a bare RUNTIME rethrow.
+  // (S125-B-T01 / PO-S125-B-02, revised; S125-C repair / PO-S86-A-13) The
+  // publish WRITE PHASE (worktree material + the ONE Git commit + its
+  // post-commit readback) consumes the EXISTING per-canonical-root transaction
+  // lock (`mes/transaction.ts`: one owner / path / discipline) from BEFORE the
+  // first worktree write. The public ingress (`runEvidenceDomain`) acquires it
+  // before calling this library, so the lock's fs bookkeeping stays OUTSIDE the
+  // publish read face measured by the S86 read-set observer. The closure is
+  // released before this call's own post-commit cycle-anchor materialization,
+  // whose MES transaction acquires the same (non-reentrant) lock.
+  let commitSha: string;
+  let committed: readonly string[];
+  const releasePublishWritePhase: () => void = writePhaseLock?.release ?? (() => {});
+  try {
+    // The unit and every extra artifact (the Review PASS report) are written in
+    // one worktree write pass, then committed by the ONE controlled-purpose
+    // entry below: same commit, no second transaction.
+    for (const [relativePath, artifactContent, label] of [
+      [unitPath, content, 'evidence unit'] as const,
+      ...artifactsToWrite.map((extra) => [extra.path, extra.content, 'review report artifact'] as const),
+    ]) {
+      const absolutePath = path.join(gitRoot, ...relativePath.split('/'));
+      // claim-3 (public failure state): an FS partial write (e.g. ENOSPC after a
+      // few bytes) leaves the ACTUAL worktree material behind. It must be closed
+      // as the publish transaction's OWN typed failure carrying the actual
+      // head/index/worktree/published report — never a bare RUNTIME rethrow.
+      try {
+        fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+        fs.writeFileSync(absolutePath, artifactContent, 'utf8');
+      } catch (error) {
+        fail(
+          'FS_WRITE_FAILED',
+          `${label} worktree write failed for ${JSON.stringify(relativePath)} (${error instanceof Error ? error.message : String(error)}) — partial publish material may exist uncommitted; actual HEAD/index/worktree/published state report`,
+          captureFailureReport(gitRoot, dirPrefix),
+        );
+      }
+    }
+
+    // SINGLE Git mutator: the controlled-purpose commit/post-commit entry
+    // (git-boundary.ts `commitEvidencePurpose`) runs the dirty gate again,
+    // stages the exact path, commits, and post-commit re-reads HEAD + changed
+    // set. A failure after entering the Git transaction is exposed honestly and
+    // never auto-retries, resets or stashes.
     try {
-      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-      fs.writeFileSync(absolutePath, artifactContent, 'utf8');
+      const committedRecord = commitEvidencePurpose(gitRoot, {
+        purpose: 'evidence-publish',
+        exact_paths: exactPaths,
+        expected_head: preCommitHead,
+        commit_message: `evidence-publish: ${family} unit ${unitPath}`,
+      });
+      commitSha = committedRecord.commit_sha;
+      committed = committedRecord.changed_files;
+    } catch (error) {
+      if (error instanceof MesTransactionError) {
+        // A held / owner-dead lock keeps the owner's own message and this
+        // publish's existing closed `NO_WRITE` code (no second code family).
+        fail('NO_WRITE', `evidence-publish commit refused: ${error.message}`, captureFailureReport(gitRoot, dirPrefix));
+      }
+      if (error instanceof GitBoundaryError) {
+        const code: EvidencePublishErrorCode = error.code === 'BOUNDARY.SCOPE_VIOLATION' ? 'SCOPE_VIOLATION' : 'POST_COMMIT_INVALID';
+        fail(code, `evidence-publish commit entry reported in-transaction failure (${error.code}): ${error.message}`, captureFailureReport(gitRoot, dirPrefix));
+      }
+      const report = captureFailureReport(gitRoot, dirPrefix);
+      fail('POST_COMMIT_INVALID', `evidence-publish commit entry raised an in-transaction failure (${error instanceof Error ? error.name : typeof error}: ${error instanceof Error ? error.message : String(error)}) — actual HEAD/index/worktree/published state report`, report);
+    }
+
+    let committedBlob: Buffer;
+    try {
+      committedBlob = readPlanBlob(gitRoot, commitSha, unitPath);
     } catch (error) {
       fail(
-        'FS_WRITE_FAILED',
-        `${label} worktree write failed for ${JSON.stringify(relativePath)} (${error instanceof Error ? error.message : String(error)}) — partial publish material may exist uncommitted; actual HEAD/index/worktree/published state report`,
+        'POST_COMMIT_INVALID',
+        `post-commit unit readback failed after the real commit landed (${error instanceof Error ? error.message : String(error)}) — actual HEAD/index/worktree/published state report`,
         captureFailureReport(gitRoot, dirPrefix),
       );
     }
-  }
-
-  // SINGLE Git mutator: the controlled-purpose commit/post-commit entry
-  // (git-boundary.ts `commitEvidencePurpose`) runs the dirty gate again,
-  // stages the exact path, commits, and post-commit re-reads HEAD + changed
-  // set. A failure after entering the Git transaction is exposed honestly and
-  // never auto-retries, resets or stashes.
-  let commitSha: string;
-  let committed: readonly string[];
-  try {
-    const committedRecord = commitEvidencePurpose(gitRoot, {
-      purpose: 'evidence-publish',
-      exact_paths: exactPaths,
-      expected_head: preCommitHead,
-      commit_message: `evidence-publish: ${family} unit ${unitPath}`,
-    });
-    commitSha = committedRecord.commit_sha;
-    committed = committedRecord.changed_files;
-  } catch (error) {
-    if (error instanceof GitBoundaryError) {
-      const code: EvidencePublishErrorCode = error.code === 'BOUNDARY.SCOPE_VIOLATION' ? 'SCOPE_VIOLATION' : 'POST_COMMIT_INVALID';
-      fail(code, `evidence-publish commit entry reported in-transaction failure (${error.code}): ${error.message}`, captureFailureReport(gitRoot, dirPrefix));
+    if (sha256OfBuffer(committedBlob) !== contentSha256) {
+      fail('POST_COMMIT_INVALID', `committed unit digest drifted from the serialized content (PO-S11-A-11 post-commit re-read)`, captureFailureReport(gitRoot, dirPrefix));
     }
-    const report = captureFailureReport(gitRoot, dirPrefix);
-    fail('POST_COMMIT_INVALID', `evidence-publish commit entry raised an in-transaction failure (${error instanceof Error ? error.name : typeof error}: ${error instanceof Error ? error.message : String(error)}) — actual HEAD/index/worktree/published state report`, report);
-  }
-
-  let committedBlob: Buffer;
-  try {
-    committedBlob = readPlanBlob(gitRoot, commitSha, unitPath);
-  } catch (error) {
-    fail(
-      'POST_COMMIT_INVALID',
-      `post-commit unit readback failed after the real commit landed (${error instanceof Error ? error.message : String(error)}) — actual HEAD/index/worktree/published state report`,
-      captureFailureReport(gitRoot, dirPrefix),
-    );
-  }
-  if (sha256OfBuffer(committedBlob) !== contentSha256) {
-    fail('POST_COMMIT_INVALID', `committed unit digest drifted from the serialized content (PO-S11-A-11 post-commit re-read)`, captureFailureReport(gitRoot, dirPrefix));
+  } finally {
+    releasePublishWritePhase();
   }
 
   // Every extra artifact must be in the SAME commit with the SAME bytes: a
@@ -3899,6 +4236,7 @@ function exactReplayNonPlanningUnit(
   request: EvidencePublishRequest,
   event: EvidencePublishRequest['event'],
   current: readonly MesFactEnvelope[],
+  hostSession?: EvidencePublishContext['hostSession'],
 ): { readonly ok: true; readonly unit: EvidenceUnit; readonly unitId: string; readonly content: string; readonly contentSha256: string } | { readonly ok: false } {
   const subjectCycle = request.subject.delivery_cycle_id;
   if (!isCycleClosed(current, subjectCycle)) return { ok: false };
@@ -3909,16 +4247,30 @@ function exactReplayNonPlanningUnit(
     const cycle = fact.plan_binding?.delivery_cycle_id;
     return cycle === undefined || cycle === subjectCycle;
   });
-  const attempt = deriveNonPlanningUnit(gitRoot, request, event, scoped, subjectCycle);
+  const attempt = deriveNonPlanningUnit(gitRoot, request, event, scoped, subjectCycle, hostSession);
   if (!attempt.ok) return { ok: false };
   const unitPath = deriveEvidenceUnitPath(request.subject, request.family, attempt.unitId);
   const deployed = tryReadGitBlob(gitRoot, preCommitHead, unitPath);
   if (deployed === undefined) return { ok: false };
-  if (sha256OfBuffer(deployed) !== attempt.contentSha256) {
-    fail(
-      'CONFLICT_IDENTITY',
-      `unit identity ${JSON.stringify(unitPath)} already carries DIFFERENT content at HEAD (same identity, different content no-write)`,
-    );
+  const deployedSha = sha256OfBuffer(deployed);
+  if (deployedSha !== attempt.contentSha256) {
+    // (S125-C) Published evidence is immutable: an already deployed unit that
+    // differs ONLY by its frontend observation is returned byte-for-byte with
+    // its ORIGINAL observation. A core difference stays the typed conflict.
+    let deployedUnit: EvidenceUnit | undefined;
+    try {
+      const parsed = JSON.parse(deployed.toString('utf8')) as unknown;
+      deployedUnit = loadFamilyAdapter(request.family).validate(parsed);
+    } catch {
+      deployedUnit = undefined;
+    }
+    if (deployedUnit === undefined || !sameNonObservationUnitContent(deployedUnit, attempt.unit)) {
+      fail(
+        'CONFLICT_IDENTITY',
+        `unit identity ${JSON.stringify(unitPath)} already carries DIFFERENT content at HEAD (same identity, different content no-write)`,
+      );
+    }
+    return { ...attempt, content: deployed.toString('utf8'), contentSha256: deployedSha };
   }
   return attempt;
 }
@@ -4025,6 +4377,14 @@ function resolveReviewReportArtifact(
       'NO_WRITE',
       `the Review report artifact does not resolve at ${JSON.stringify(preCommitHead)}: ${errors.join('; ')} — an acceptance obligation without a real enforcement point is a blocking defect (STATIC-29 supplement), typed no-write`,
     );
+  }
+  for (const [index, entry] of report.obligation_evidence.entries()) {
+    if (!Array.isArray(entry.evidence_refs) || entry.evidence_refs.length === 0 || entry.gap !== undefined) {
+      fail(
+        'REQUEST_INVALID',
+        `a Review PASS report obligation_evidence[${index}] ${JSON.stringify(entry.obligation_ref)} must carry non-empty accepted evidence_refs and no gap — 缺证不能 PASS`,
+      );
+    }
   }
   const subject = request.subject as unknown as { readonly stage_id: string; readonly delivery_cycle_id: string };
   // (S73-A-T01 / PO-S73-A-03) RE-ACCEPTANCE: when this PASS already has its
@@ -4330,6 +4690,8 @@ function publishNonPlanningUnit(
   // ONLY through the byte-identical replay gate below; any new identity/write
   // keeps the existing HEAD_MISMATCH write-safety refusal.
   headMismatch: boolean,
+  hostSession?: EvidencePublishContext['hostSession'],
+  writePhaseLock?: EvidencePublishContext['writePhaseLock'],
 ): EvidencePublishResult {
   const event = request.event;
   // PO-S11-A-11 / PO-S12-B-03: EVERY exact basis ref must be genuinely
@@ -4347,7 +4709,7 @@ function publishNonPlanningUnit(
 
   const contextResult = collectHandlerContext(gitRoot, preCommitHead, request, event);
   if (!contextResult.ok) return noWriteResult(preCommitHead, contextResult.reason);
-  let derived = deriveNonPlanningUnit(gitRoot, request, event, contextResult.current);
+  let derived = deriveNonPlanningUnit(gitRoot, request, event, contextResult.current, undefined, hostSession);
   if (!derived.ok) {
     // An exact replay of the already-deployed canonical content is idempotent
     // even after the cycle closed; every new identity / new generation keeps
@@ -4356,7 +4718,7 @@ function publishNonPlanningUnit(
     // live HEAD is admitted ONLY through that replay: an undeployed identity
     // under a stale basis keeps the existing HEAD_MISMATCH write-safety
     // refusal (never the handler's business no-write, which would blur the two).
-    const replay = exactReplayNonPlanningUnit(gitRoot, preCommitHead, request, event, contextResult.current);
+    const replay = exactReplayNonPlanningUnit(gitRoot, preCommitHead, request, event, contextResult.current, hostSession);
     if (!replay.ok) {
       if (headMismatch) {
         fail('HEAD_MISMATCH', `expected_git_basis.head ${JSON.stringify(request.expected_git_basis.head)} does not match current HEAD ${JSON.stringify(preCommitHead)} and this ${request.family} source identity is NOT a deployed byte-identical replay — a NEW publish must take the current HEAD (typed no-write before any write)`);
@@ -4404,7 +4766,27 @@ function publishNonPlanningUnit(
       );
     }
     if (deployedSha !== derived.contentSha256) {
-      fail('CONFLICT_IDENTITY', `unit identity ${JSON.stringify(unitPath)} already carries DIFFERENT content at HEAD (same identity, different content no-write)`);
+      // (S125-C) A later confirmation never rewrites published evidence: a
+      // deployed unit whose CORE content is equal (its frontend observation is
+      // the only difference) is returned byte-for-byte with the ORIGINAL
+      // observation; a core difference stays the existing typed conflict.
+      let deployedUnit: EvidenceUnit | undefined;
+      try {
+        deployedUnit = loadFamilyAdapter(request.family).validate(JSON.parse(deployed.toString('utf8')) as unknown);
+      } catch {
+        deployedUnit = undefined;
+      }
+      if (deployedUnit === undefined || !sameNonObservationUnitContent(deployedUnit, derived.unit)) {
+        fail('CONFLICT_IDENTITY', `unit identity ${JSON.stringify(unitPath)} already carries DIFFERENT content at HEAD (same identity, different content no-write)`);
+      }
+      return {
+        unit_path: unitPath,
+        commit_sha: replayCommitForDeployedUnit(gitRoot, preCommitHead, unitPath, deployedUnit),
+        pre_commit_head: preCommitHead,
+        changed_files: reviewReportArtifact === undefined ? [unitPath] : [unitPath, reviewReportArtifact.path],
+        content_sha256: deployedSha,
+        idempotent: true,
+      };
     }
     // (S73-A-T01 / PO-S73-A-06) The report is part of the SAME commit as the
     // unit, so a deployed unit is replayed only together with its own artifact:
@@ -4429,7 +4811,7 @@ function publishNonPlanningUnit(
     }
     return {
       unit_path: unitPath,
-      commit_sha: preCommitHead,
+      commit_sha: replayCommitForDeployedUnit(gitRoot, preCommitHead, unitPath, derived.unit),
       pre_commit_head: preCommitHead,
       changed_files: reviewReportArtifact === undefined ? [unitPath] : [unitPath, reviewReportArtifact.path],
       content_sha256: deployedSha,
@@ -4463,6 +4845,54 @@ function publishNonPlanningUnit(
       event.binding.authority_refs,
     );
     if (scopeRefusal !== undefined) return noWriteResult(preCommitHead, scopeRefusal);
+    // (S132-B-T01 / PO-S132-B-01..06; contracts
+    // `tech-spec/contracts.md#/entities/full-regression-contract` "唯一发布检查",
+    // acceptance `tech-spec/acceptance.md#/entities/E2E-109` read set ④) AFTER the
+    // idempotency/conflict gate, the HEAD lock and the §2.6.5 scope
+    // reconciliation, and BEFORE the controlled commit: the new terminal
+    // derives exactly ONE `full_regression` evidence reference from the
+    // complete record at the exact address of THIS locked commit and cycle.
+    // A missing / foreign / incomplete record or an undisposed failure is a
+    // typed no-write that names the gap — zero Git/MES write, no map-archive.
+    const fullRegression = resolveFullRegressionReference({
+      gitRoot,
+      head: preCommitHead,
+      deliveryCycleId: request.subject.delivery_cycle_id,
+      ...(hostSession === undefined ? {} : { hostSession }),
+    });
+    if (!fullRegression.ok) return noWriteResult(preCommitHead, fullRegression.reason);
+    const withFullRegression: EvidenceUnit = {
+      ...derived.unit,
+      facts: [
+        ...derived.unit.facts,
+        {
+          fact_kind: FULL_REGRESSION_FACT_KIND,
+          ref: serializeFullRegressionReference(fullRegression.reference),
+        },
+      ],
+    };
+    let terminalContent: string;
+    try {
+      const terminalAdapter = loadFamilyAdapter(request.family);
+      terminalAdapter.validate(withFullRegression);
+      terminalContent = terminalAdapter.serialize(withFullRegression);
+    } catch (error) {
+      return noWriteResult(
+        preCommitHead,
+        `the derived ${request.family} unit with its full_regression reference is rejected by the single owner (${error instanceof Error ? error.message : String(error)}) — typed no-write before persistence`,
+      );
+    }
+    return writeCommitVerifyUnit(
+      gitRoot,
+      dirPrefix,
+      unitPath,
+      terminalContent,
+      sha256OfBuffer(Buffer.from(terminalContent, 'utf8')),
+      preCommitHead,
+      request.family,
+      reviewReportArtifact === undefined ? [] : [reviewReportArtifact],
+      writePhaseLock,
+    );
   }
   return writeCommitVerifyUnit(
     gitRoot,
@@ -4473,6 +4903,7 @@ function publishNonPlanningUnit(
     preCommitHead,
     request.family,
     reviewReportArtifact === undefined ? [] : [reviewReportArtifact],
+    writePhaseLock,
   );
 }
 
@@ -4839,7 +5270,7 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
     // families derive their unit through the SAME catalog handler over the
     // published-units-derived context and are admitted by the single relation
     // owner before persistence; the shared transaction tail is reused.
-    return publishNonPlanningUnit(gitRoot, preCommitHead, request, headMismatch);
+    return publishNonPlanningUnit(gitRoot, preCommitHead, request, headMismatch, context?.hostSession, context?.writePhaseLock);
   }
   const event = request.event;
   const payload = event.payload as Record<string, unknown>;
@@ -5043,6 +5474,7 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
     if (deployedSha !== canonical.contentSha256) {
       fail('CONFLICT_IDENTITY', `unit identity ${JSON.stringify(unitPath)} already carries content that is OWNER-ADMISSIBLE but NOT this source identity's complete closed published content (byte-exact canonical publish output differs: support/succession/facts/basis/provenance must equal the identity's actual published relations) — typed no-write`);
     }
+    context?.writePhaseLock?.release();
     return attachCycleAnchor(
       gitRoot,
       {
@@ -5302,6 +5734,7 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
   if (existing !== undefined) {
     const existingSha = sha256OfBuffer(existing);
     if (existingSha === contentSha256) {
+      context?.writePhaseLock?.release();
       return attachCycleAnchor(
         gitRoot,
         {
@@ -5328,7 +5761,7 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
   // Git mutator entry + post-commit re-read) is reused unchanged.
   return attachCycleAnchor(
     gitRoot,
-    writeCommitVerifyUnit(gitRoot, dirPrefix, unitPath, content, contentSha256, preCommitHead, PLANNING_FAMILY_KEY),
+    writeCommitVerifyUnit(gitRoot, dirPrefix, unitPath, content, contentSha256, preCommitHead, PLANNING_FAMILY_KEY, [], context?.writePhaseLock),
     cycle,
     event.binding.authority_refs,
   );

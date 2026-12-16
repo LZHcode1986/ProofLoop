@@ -785,7 +785,12 @@ function assertNoProtectedPath(paths: readonly string[], label: string): void {
       entry === 'delivery/archive' ||
       entry.startsWith('delivery/archive/') ||
       entry === 'delivery/stage-map-archive' ||
-      entry.startsWith('delivery/stage-map-archive/')
+      entry.startsWith('delivery/stage-map-archive/') ||
+      // (S125-B-T01 / PO-S125-B-06) the frontend record surface is written by
+      // the ONE controlled `frontend-merge` boundary only: a Work Packet
+      // allowed scope can never carry it.
+      entry === 'delivery/frontend' ||
+      entry.startsWith('delivery/frontend/')
     ) {
       fail('RESULT_INVALID', `${label} must not include a protected path: ${entry}`);
     }
