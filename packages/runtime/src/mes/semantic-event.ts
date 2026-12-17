@@ -94,6 +94,11 @@ import {
   HUMAN_REQUIRED_RESOLUTION_EVENT_KIND,
   humanRequiredResolutionHandler,
 } from './semantic-event-human-required';
+import {
+  INTEGRATION_FAILURE_ENTRY,
+  INTEGRATION_FAILURE_EVENT_KIND,
+  integrationFailureHandler,
+} from './semantic-event-integration';
 
 /**
  * Caller payload fields that are NEVER legal in a Brain-facing semantic event,
@@ -475,6 +480,7 @@ const MES_SEMANTIC_EVENT_CATALOG_ENTRIES: readonly MesSemanticEventCatalogEntry[
   STAGE_REVIEW_ENTRY,
   PROJECT_READY_ENTRY,
   HUMAN_REQUIRED_RESOLUTION_ENTRY,
+  INTEGRATION_FAILURE_ENTRY,
 ];
 
 const MES_SEMANTIC_EVENT_HANDLERS: ReadonlyMap<string, MesSemanticEventHandler> = new Map<
@@ -493,6 +499,7 @@ const MES_SEMANTIC_EVENT_HANDLERS: ReadonlyMap<string, MesSemanticEventHandler> 
   [STAGE_REVIEW_EVENT_KIND, stageReviewHandler],
   [PROJECT_READY_EVENT_KIND, projectReadyHandler],
   [HUMAN_REQUIRED_RESOLUTION_EVENT_KIND, humanRequiredResolutionHandler],
+  [INTEGRATION_FAILURE_EVENT_KIND, integrationFailureHandler],
 ]);
 
 export const MES_SEMANTIC_EVENT_CATALOG: MesSemanticEventCatalog = buildMesSemanticEventCatalog(
