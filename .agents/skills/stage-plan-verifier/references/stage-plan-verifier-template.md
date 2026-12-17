@@ -88,6 +88,8 @@ SPV 独立初审顺序与 challenge 方法的唯一来源是 `.agents/skills/sta
 
 - `EXISTING_SEAM` candidate-basis actual seam 复核的隔离验证 fixture 边界（fixture 局部 Git、对 exact candidate code/basis 的 Runtime/MES 测试调用、当前公共机械 CLI 与子进程 readback 的允许及隔离前置）是单一权威规则，位于 `.agents/contracts/brain/automation/planning-owner.md#/entities/verification-validity-criterion`；本模板只引用、不重复定义。fixture 结果仅实验观察，不写 project 的 Work/Task/Result/Git/PVR/PA/Stage 事实或 admission authority。
 - handoff closure：candidate Plan 的 Stage Goal/Scope 可从 current Map + tech-spec 建立；relevant PRD intent 已被 current tech-spec 完整表达，且 grounded current code/runtime 不反证该 Technical Authority（缺失/矛盾/反证 → `AUTHORITY_GAP`）；Plan/Map 只把 tech-spec refs 带入 downstream，不把 PRD-only obligation 偷渡成 execution requirement；SPV 不输出 producer implementation HOW。
+- 候选结构：用公开只读 `validateCandidatePlanStructure` 核对 exact candidate blob；Task 级 `dependencies`/`blocked_by` 声明（含显式空表、旧语法）与 Slice `depends_on` 的悬空/自依赖/环均为 `PLAN_GAP`；新 Plan 的跨 Slice 依赖只写在消费方 Slice 的 `depends_on`。
+- 真实依赖反查：从每个消费义务反查实际生产方（producer Task / Slice），遗漏真实 Slice 前置、无法指出实际产出的依赖边、以及必须等未来 Task 才能闭合的分解均为 `PLAN_GAP`；结构可机判的 Slice `depends_on` 悬空/自依赖/环由公开校验入口核对，真实产出依赖与 Task 自足性由 SPV 独立复核。
 ## Result envelope
 
 ```yaml

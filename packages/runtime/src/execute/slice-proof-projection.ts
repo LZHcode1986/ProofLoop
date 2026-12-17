@@ -425,11 +425,14 @@ function deriveSide(
         );
       }
       const pointers = projectTaskProofPointers({ entities, taskId: task.task_id });
-      tasks.push({
+      const taskFact: TaskFacts = {
         task_id: task.task_id,
         slice_id: slice.slice_id,
         goal: requireGoal(task.goal, `Task ${task.task_id}`, planRef),
-        dependencies: [...task.dependencies],
+        dependencies: task.dependencies === null ? [] : [...task.dependencies],
+        dependencies_declared: task.dependencies !== null,
+        blocked_by: task.blocked_by === null ? null : [...task.blocked_by],
+        blocked_by_declared: task.blocked_by !== null,
         required_skills: [...task.required_skills],
         proof_obligation_ids: [...pointers.po_ids],
         execution_scope: {
@@ -441,7 +444,8 @@ function deriveSide(
         code_anchors: [...task.code_anchors],
         verification_refs: [...task.verification_refs],
         obligation_state: task.obligation_state,
-      });
+      };
+      tasks.push(taskFact);
     }
   }
 

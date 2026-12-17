@@ -61,7 +61,7 @@ Canonical Authority + Project Stage Map
 - Execute Flow Contract（`.agents/contracts/brain/automation/execute.md` + `worker/references/worker-template.md`）= accepted Plan + current facts → Slice Work Packet / per-Task JIT Read Set；
 - Worker = 被投影 current Task 的 HOW。
 
-**Thin Plan** 只包含：Stage/Slice/Task goals、dependencies、semantic scope、code anchors、verification refs（稳定 verification seams 与独立 expected results）、Task 级 `obligation_state`、done/stop conditions、ownership boundaries、小粒度 tech-spec Authority refs（tech-spec-only）。不承载 Receipt/Gate、不承载 mutable execution state、不存储 producer-internal verification timing。
+**Thin Plan** 只包含：Stage/Slice/Task goals、Slice `depends_on`、Task 声明顺序、semantic scope、code anchors、verification refs（稳定 verification seams 与独立 expected results）、Task 级 `obligation_state`、done/stop conditions、ownership boundaries、小粒度 tech-spec Authority refs（tech-spec-only）。新 candidate Plan 的跨 Slice 依赖只由 Slice `depends_on` 表达；Task 级 `dependencies`/`blocked_by` 声明（含显式空表与旧语法）由 `validateCandidatePlanStructure` 拒绝。不承载 Receipt/Gate、不承载 mutable execution state、不存储 producer-internal verification timing。
 
 **Task 边界**：每个 Task 必须自足（local closure / verification closure / future-HOW independence），自然 TDD（RED → 最小实现 → GREEN）属同一 Task 的 HOW，不跨 Task 切碎。
 
@@ -141,7 +141,7 @@ TRACE 以当前 Stage obligation、Technical Authority entity 与 current MES/Gi
 - 读取 current reality 的目的不是建立文件/路径清单，而是判断它是否足以支撑对应的 Technical Authority requirement。对每个可进入 `COMPOSE SLICES` 的 relevant obligation 闭合：Authority requirement / current reality / classification-route / planning consequence。
 - **结构性前提（structural premise）**：会改变 Slice 边界、依赖、owner 或验证方案的前提。对每个结构性前提先写明「若为假，具体改变哪一项」，再判定证据是否已足以支撑——路径、责任与 oracle 三者齐备才进入分解；完成 bounded grounding 后仍缺技术事实或可行性证据 ⇒ `TECHNICAL_UNKNOWN` 交给 Brain，由 Brain 先按 `.agents/contracts/brain/shared/technical-unknown.md` §Evidence-need routing 二选一（必须真实运行的行为实验 → Prototype；其余技术未决 → Researcher），证据路径（本地代码研究 / 外部资料研究 / 两者对照，见 `.agents/contracts/brain/shared/research.md` §Use when）决定之后派发，Planner 拿到结论后继续 TRACE；PRD 与 Technical Authority 的缺失或矛盾 ⇒ `AUTHORITY_GAP`（分类值域以本步首条为唯一规范）。交出时四项齐备：前提是什么、若为假改变什么、需要哪类证据才算闭合、你建议的路线。`TECHNICAL_UNKNOWN` 是 Plan 之外的交接结果，不是 Plan 里的一条待办。
 - 保持 bounded：这里只闭合会改变 Slice composition 的现实；仅影响 Slice 内部 Task HOW、具体文件分配或局部测试选择的事实，留到 `DECOMPOSE TASKS BY SLICE` 做 slice-local grounding，不扩成 repo-wide scan。
-- 对 `EXISTING_SEAM` / `IMPLEMENTATION_MISSING` 确定可观察 outcome、relevant code/test paths、真实 producer/consumer dependencies 与 test oracle；由 `DECOMPOSE TASKS BY SLICE` 再将这些 reality 分配给所属 Slice 的 Task-specific `code_paths`/`test_paths` 与 Task dependencies；`TECHNICAL_UNKNOWN` / `AUTHORITY_GAP` 直接形成结构化 blocker，不猜测补全。
+- 对 `EXISTING_SEAM` / `IMPLEMENTATION_MISSING` 确定可观察 outcome、relevant code/test paths、真实 producer/consumer dependencies 与 test oracle；由 `DECOMPOSE TASKS BY SLICE` 再将这些 reality 分配给所属 Slice 的 Task-specific `code_paths`/`test_paths`、Slice 级 `depends_on` 与 Task 声明顺序；`TECHNICAL_UNKNOWN` / `AUTHORITY_GAP` 直接形成结构化 blocker，不猜测补全。
 - 需要新增或 materially 改变 verification/test seam 的 obligation：先闭合 observable outcome → stable seam → independent expected result，再交给 `COMPOSE SLICES`；seam 至少直接观察该 obligation 的行为 / durable relation / machine contract / public seam，expected result 来自独立 Contract / invariant / known behavior（不复制 implementation 自己的计算或结构）；semantic-preserving 前提先确认。
 - **verification validity criterion（共享，唯一事实源 `.agents/contracts/brain/automation/planning-owner.md#/entities/verification-validity-criterion`）**：verification object → oracle 识别、machine/static 合法保留、prose consistency 不冒充 behavior proof、mixed test 按 assertion class 拆分、existing verification impact trace 的完整规则见 `.agents/contracts/brain/automation/planning-owner.md#/entities/verification-validity-criterion`；Planner 按该 criterion 设计/更新 verification seam，SPV 按同一 criterion 反证，本 Skill 不复制完整清单。Planner 侧应用要点：设计 seam 时先明确 verification object 与对应 oracle，受影响的既有 fixture 必须落入 Task scope 或显式暴露为缺口。
 - Existing Plan/test patterns 是 code-reality evidence，不是 Planning authority 或自动 precedent：旧 pattern 必须重新通过 current Authority + current Skill + current code reality + current verification-seam validity 才能沿用。
@@ -170,7 +170,7 @@ TRACE 以当前 Stage obligation、Technical Authority entity 与 current MES/Gi
 
 ### 6. DECOMPOSE TASKS BY SLICE
 
-一次聚焦一个 Slice，把该 Slice 的 TRACE reality 与 Slice contract 分解为 Tasks，完成该 Slice 的 local planning closure 后再进入下一个 Slice。只处理当前 Slice 所需的 implementation obligations、`EXISTING_SEAM` satisfied predecessor、Task goals、dependencies、semantic scope、code anchors、task-specific `code_paths`/`test_paths`、verification refs、Proof Obligations、`obligation_state`、done/stop conditions 与 required Skills。
+一次聚焦一个 Slice，把该 Slice 的 TRACE reality 与 Slice contract 分解为 Tasks，完成该 Slice 的 local planning closure 后再进入下一个 Slice。只处理当前 Slice 所需的 implementation obligations、`EXISTING_SEAM` satisfied predecessor、Task goals、Slice `depends_on`、Task 声明顺序、semantic scope、code anchors、task-specific `code_paths`/`test_paths`、verification refs、Proof Obligations、`obligation_state`、done/stop conditions 与 required Skills；不在 Task 级写 `dependencies`/`blocked_by`。
 
 Task decomposition 顺序固定为：Slice outcome → Slice obligations → Task-local outcome → verification closure → ownership boundary → real Task dependency → code/test path allocation。
 
@@ -217,7 +217,7 @@ machine-read grammar、字段与 fail-closed 规则的唯一 owner 是 `.agents/
 组装并冻结 candidate Thin Plan：
 
 - **Working context is not Plan content**：MAP CHECK / BIND / TRACE / Replan 中可知的「candidate 尚未接纳」「第几轮 replan」「SPV history」「TRACE classification」「为何选择某 seam」「当前 planning work / session」都是 working context，FREEZE 时不得自动写入 Thin Plan；
-- **Thin Plan 只保存 downstream Execute 真正需要的 planning facts**：Stage/Slice/Task goals、dependencies、semantic scope、stable authority/verification refs、code anchors、task-specific `code_paths`/`test_paths`、Proof Obligations、done/stop conditions、required skills、真实 cross-boundary binding facts；
+- **Thin Plan 只保存 downstream Execute 真正需要的 planning facts**：Stage/Slice/Task goals、Slice `depends_on`、Task 声明顺序、semantic scope、stable authority/verification refs、code anchors、task-specific `code_paths`/`test_paths`、Proof Obligations、done/stop conditions、required skills、真实 cross-boundary binding facts；
 - **Working context scrub**：清理 MAP/BIND/TRACE narration、「当前尚未接纳」「这是 replan」「map_change:none」之类当前过程状态、SPV finding history、Agent / Link / pane / session / actionToken 元数据、选择 oracle 的 reasoning、复制的 Authority / Contract prose；描述目标系统本身的稳定 lifecycle semantics 可以保留，描述当前 Plan artifact 自己此刻的流程状态则禁止；
 - 采用 Future Thin Plan shape：共享的 protected/forbidden scope、机械 metadata 与重复 Authority refs 提升为共享的 Stage/Slice 默认，不在每个 Task 重复；Task 级只保留 task-specific facts；重复 Authority refs 收窄为稳定小粒度 ref；candidate Plan 正文不记录 mutable acceptance/progress state；经 `project_stage_map_ref` 引用同一 Git basis 下对应的 Project Stage Map entry；
 - 保持现有的四个 invariant，不新增第五个；

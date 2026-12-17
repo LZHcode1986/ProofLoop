@@ -367,7 +367,10 @@ export * from './mes';
 // construction but proves no accepted-reader provenance (FM C3).
 export {
   readAcceptedPlanExecutionGraph,
+  validateCandidatePlanStructure,
   type AcceptedPlanGraphReadInput,
+  type CandidatePlanStructureValidation,
+  type CandidatePlanSliceDependency,
 } from './mes/accepted-plan-reader';
 // Public proofloop CLI seam base (surviving mechanical dispatcher) and the
 // mechanical Git boundary adapter.

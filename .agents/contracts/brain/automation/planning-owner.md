@@ -39,17 +39,14 @@ slices:
         done: <done condition>
         stop: <stop condition>
         obligation_state: IMPLEMENTATION_MISSING | EXISTING_SEAM   # closed; default IMPLEMENTATION_MISSING
-        # task 级 execution-graph fields（本 owner 唯一规范）：
-        # dependencies = 前置 Task identity 闭集（canonical task-id、无重复、可空 []）；
-        # blocked_by = optional ⊆ dependencies；blocked_by 只允许指向本 task 的真实 dependency，
-        # 非依赖 blocked_by 属 malformed execution-graph input → fail closed
-        dependencies: [<task-id>, ...]
-        blocked_by: [<task-id>, ...]   # optional; ⊆ dependencies; default []
+        # (S133-A-T01 / slice-dependency-and-task-order) 新 Plan 的 Task 不声明
+        # dependencies / blocked_by（含显式空表与旧语法）；跨 Slice 依赖只写 Slice 级 depends_on。
     authority_refs: [<tech-spec-file>#<section/entity>, ...]
 ```
 
 规则：
 - 不复制 canonical Authority 正文；不承载 Receipt/Gate 或 mutable execution state。
+- **新 Plan 的 Task 级依赖字段（S133-A-T01）**：新 candidate Plan（含修订）不得在 Task 级声明 `dependencies` / `blocked_by`（包括显式空列表、retained legacy `depends_on` 与跨 Slice 引用）；跨 Slice 依赖只用 Slice 级 `depends_on`。候选结构检查 `validateCandidatePlanStructure` 逐项拒绝并指名 Task 与字段；受控 Planning Evidence 接纳在 PVR/PA 写入前复用同一检查（typed `PLAN_BLOB_MISMATCH`，零写）。未变历史 accepted Plan 的旧 Task 边仅按 exact blob 历史读取保留。
 - **证明实体是带锚 Markdown 实体**：PO / 独立 Seam / Coverage / Slice `interface` 以带锚 Markdown 实体声明在执行图之外，其渲染 grammar、字段与 fail-closed 规则唯一 owner 是 `#/entities/accepted-plan-machine-read`（本节不复制）；本 schema 不新增 YAML 键（`execution_scope` 闭集不变），Task 内不复制 seam 定义。
 - `obligation_state` 是 Task 级闭集：`IMPLEMENTATION_MISSING`（默认；需要新的实现/验证工作）或 `EXISTING_SEAM`（该 obligation 由 current snapshot 的既有实现满足）。`EXISTING_SEAM` 必须同时给出可机器复核的 seam（`verification_refs` 的 test/spec/contract ref 与独立 expected result），并在 candidate Git basis 上由 fresh SPV 复核、在 final Stage Review 的 Outcome 轴对 integrated snapshot 重新证明。把需要新实现的工作标为 `EXISTING_SEAM`、或缺少可复核 seam，属伪造 → `PLAN_GAP`（不是 `AUTHORITY_GAP`）。
 - **机器消费投影 ref 用 entity form（S100 / `tech-spec/contracts.md#/entities/slice-proof-projection-input-contract` H-7 consumed set）**：`authority_refs` / `verification_refs` 的语法与值域不变（仍是 `<tech-spec-file>#<section/entity>`）；意图把 Authority 义务绑入 impact proof boundary 的机器消费项写 marker entity ref（`<Authority-file>#/entities/<id>`，`authority-entity-markers.md` 的下游消费形式 / §6.2 form A）。section anchor 是合法一般 canonical ref 与 prose / authority-hygiene 指针，但非 entity ref：全量投影的解析索引与 reference-binding 分类面按显式闭集排除它（不产生 descriptor、不报 `PLAN_GAP`，非静默降级），其内容变化仍可由同文件其它被引 entity ref 的 file 级 `file_digest` 捕获。两种 anchor 都按既有 `isCitableCanonicalRef` 形状参与合同 digest 列表（Slice `authority_refs`、Task `verification_refs` / `code_anchors`），增删改名仍移动 digest；本纪律不新增 Plan 语法、字段、解析面或 digest 公式。
@@ -133,6 +130,8 @@ operational state: MES owns it（Map 不缓存 operational readiness，不承担
 **B. retained accepted legacy Plan read compatibility（只读）**：对已经合法 `PLAN_ACCEPTANCE` 的历史/存量 accepted Plan，Runtime 允许在不修改 Plan、不重新 SPV、不重新 acceptance 的情况下，从该 accepted generation 的 exact Git-basis blob 机械重建 execution graph，只要它匹配本 entity 明确支持的 retained legacy grammar。只服务"已 accepted Plan 在 Runtime upgrade 后仍可机械读取"。
 
 **Reader 输入边界（闭集）**：输入是可从可靠接纳依据证明的 current accepted Plan identity，其 `accepted_plan_ref`、exact Plan-text `git_basis.head` 与 `plan_digest` 必须唯一、可重读且匹配；读取 exact accepted Git blob，校验 `SHA-256(blob bytes) == plan_digest`。可信 MES records 参与来源/冲突核对，但非关键 relation/projection 未补齐不是独立许可条件。关键接纳来源或 current authorization 不可证明、可靠来源冲突/真实 generation 歧义均暂停相关输入；不得读取 current worktree 文件替代、接受预解析 graph/trusted graph digest、按 filename/newest commit/order 猜 Plan，或把 candidate/narrative 当 accepted。
+
+**Candidate structural check（SEAM-S133-CANDIDATE）**：`validateCandidatePlanStructure`（`packages/runtime/src/mes/accepted-plan-reader.ts`，公开出口 `packages/runtime/src/index.ts`）对 exact candidate Git blob 执行同一只读结构校验：拒绝 Task 级 `dependencies` / `blocked_by` 声明（含显式空表、retained legacy `depends_on`、跨 Slice 引用）并指名 Task 与字段，同时拒绝 Slice `depends_on` 的悬空引用、自依赖与环。SPV 候选验证与受控 Planning Evidence 接纳写前复用此入口；历史 accepted generation 的 exact blob 读取保持原图与 `blocked_by` 子集不变。SPV 独立初审还须从每个消费义务反查真实生产方（producer Task / Slice）并反证 Task 自足性：遗漏真实 Slice 前置、无实际产出依据的依赖边，或必须等未来 Task 才能闭合的分解，均为 `PLAN_GAP`；机器结构反例只覆盖可机判的 Slice `depends_on` 悬空、自依赖与环。
 
 **两个受支持 reader grammar（exactly one，以下均 typed no-write）**：
 1. **Canonical grammar**：当前 canonical Thin Plan machine format（`thin-plan-machine-contract` schema；fenced-YAML 执行图）。

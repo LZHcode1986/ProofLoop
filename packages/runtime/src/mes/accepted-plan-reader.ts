@@ -181,6 +181,10 @@ interface ExecGraphTask {
   readonly task: string;
   readonly dependencies: readonly string[];
   readonly blocked_by?: readonly string[];
+  /** (S133-A-T01) raw declaration presence before normalization: a declared empty list stays distinguishable from an absent field. */
+  readonly dependencies_declared?: boolean;
+  readonly blocked_by_declared?: boolean;
+  readonly dependencies_field?: string;
   readonly obligation_state: PlanTaskObligationState;
   readonly verification_refs: readonly string[];
   /** Task-declared `goal` text of this Task's structural range (S20-A-T01). */
@@ -305,6 +309,9 @@ function finalizeTask(
     task: string;
     dependencies: string[];
     blocked_by?: string[];
+    dependencies_declared?: boolean;
+    blocked_by_declared?: boolean;
+    dependencies_field?: string;
     obligation_state?: string;
     verification_refs?: string[];
     goal?: string;
@@ -356,6 +363,9 @@ function finalizeTask(
     task: task.task,
     dependencies: task.dependencies,
     ...(task.blocked_by !== undefined ? { blocked_by: task.blocked_by } : {}),
+    ...(task.dependencies_declared === true ? { dependencies_declared: true } : {}),
+    ...(task.dependencies_field !== undefined ? { dependencies_field: task.dependencies_field } : {}),
+    ...(task.blocked_by_declared === true ? { blocked_by_declared: true } : {}),
     obligation_state: obligationState,
     verification_refs: refs,
     ...(task.goal !== undefined ? { goal: task.goal } : {}),
@@ -471,6 +481,9 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
     task: string;
     dependencies: string[];
     blocked_by?: string[];
+    dependencies_declared?: boolean;
+    blocked_by_declared?: boolean;
+    dependencies_field?: string;
     obligation_state?: string;
     verification_refs?: string[];
     goal?: string;
@@ -697,10 +710,14 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
         sliceDependsOnIndent = indent;
       } else {
         const sliceDependencyInline = parseInlineArray(sliceDependencyRaw);
-        if (sliceDependencyInline !== undefined) {
-          currentSlice.depends_on = currentSlice.depends_on ?? [];
-          currentSlice.depends_on.push(...sliceDependencyInline);
+        if (sliceDependencyInline === undefined) {
+          materializeFail(
+            'invalid-derived-fact',
+            `candidate Plan ${acceptedPlanRef} Slice ${JSON.stringify(currentSlice.slice)} depends_on must be a block list or an inline array; non-array YAML scalar ${JSON.stringify(sliceDependencyRaw)} is refused (depends_on field) — no-write`,
+          );
         }
+        currentSlice.depends_on = currentSlice.depends_on ?? [];
+        currentSlice.depends_on.push(...sliceDependencyInline);
         sliceDependsOnIndent = null;
       }
       continue;
@@ -779,7 +796,7 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
         materializeFail('invalid-derived-fact', `accepted Plan execution graph carries a non-canonical task id ${JSON.stringify(match[1])} (${acceptedPlanRef})`);
       }
       pushTask();
-      currentTask = { task: match[1], dependencies: [], blocked_by: [] };
+      currentTask = { task: match[1], dependencies: [], dependencies_declared: false, blocked_by_declared: false };
       currentTaskIndent = indent;
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
@@ -987,6 +1004,8 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       expectingTaskBlockedBlock = false;
       expectingTaskVerificationBlock = false;
       currentTask.dependencies = [];
+      currentTask.dependencies_declared = true;
+      currentTask.dependencies_field = 'dependencies';
       continue;
     }
     if (/^blocked_by:\s*$/.test(trimmed) && indent >= 6) {
@@ -994,6 +1013,7 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
       expectingTaskDepBlock = false;
       expectingTaskVerificationBlock = false;
       currentTask.blocked_by = [];
+      currentTask.blocked_by_declared = true;
       continue;
     }
     if (/^verification_refs:\s*$/.test(trimmed) && indent >= 6) {
@@ -1049,8 +1069,14 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
             materializeFail('invalid-derived-fact', `accepted Plan ${key} item ${JSON.stringify(item)} is not a canonical task id (${acceptedPlanRef})`);
           }
         }
-        if (key === 'dependencies') currentTask.dependencies = items;
-        else currentTask.blocked_by = items;
+        if (key === 'dependencies') {
+          currentTask.dependencies = items;
+          currentTask.dependencies_declared = true;
+          currentTask.dependencies_field = 'dependencies';
+        } else {
+          currentTask.blocked_by = items;
+          currentTask.blocked_by_declared = true;
+        }
       }
       expectingTaskDepBlock = false;
       expectingTaskBlockedBlock = false;
@@ -1074,12 +1100,16 @@ function parseFrameworkGraph(block: string, acceptedPlanRef: string): readonly E
 }
 
 /** Extract the executed-graph facts of the legacy Markdown Slice/Task grammar. */
-function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecGraphSlice[] {
+function parseLegacyGraph(text: string, acceptedPlanRef: string, deferTaskEdgeFields = false): readonly ExecGraphSlice[] {
   const slices: ExecGraphSlice[] = [];
   let currentSlice: string | null = null;
   let currentTask: {
     task: string;
     dependencies: string[];
+    dependencies_declared?: boolean;
+    dependencies_field?: string;
+    blocked_by?: string[];
+    blocked_by_declared?: boolean;
     obligation_state?: string;
     verification_refs?: string[];
   } | null = null;
@@ -1210,6 +1240,8 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
       const value = dependsOn[1].trim();
       if (value.length === 0 || value === '—' || value === '-') {
         currentTask.dependencies = [];
+        currentTask.dependencies_declared = true;
+        currentTask.dependencies_field = 'depends_on';
         continue;
       }
       const items = value.split(/[、，,;\s]+/).map((item) => item.trim()).filter((item) => item.length > 0);
@@ -1219,6 +1251,8 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
         }
       }
       currentTask.dependencies = items;
+      currentTask.dependencies_declared = true;
+      currentTask.dependencies_field = 'depends_on';
       continue;
     }
 
@@ -1264,9 +1298,15 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
       continue;
     }
 
-    // Any other bullet with an execution-semantic field name that this grammar
-    // does not understand fails closed (never silently dropped).
     const execField = /^[-*]\s+`?([A-Za-z0-9_]+)`?\s*[：:]/.exec(line);
+    if (deferTaskEdgeFields && execField && (execField[1] === 'dependencies' || execField[1] === 'blocked_by')) {
+      if (execField[1] === 'dependencies') {
+        currentTask.dependencies_declared = true;
+        currentTask.dependencies_field = 'dependencies';
+      }
+      else currentTask.blocked_by_declared = true;
+      continue;
+    }
     if (execField && EXECUTION_SEMANTIC_KEY_RE.test(execField[1]) && execField[1].toLowerCase() !== 'depends_on') {
       materializeFail(
         'invalid-derived-fact',
@@ -1282,8 +1322,41 @@ function parseLegacyGraph(text: string, acceptedPlanRef: string): readonly ExecG
   return slices;
 }
 
+/**
+ * (S133-A-T01 / tech-spec/contracts.md#/entities/slice-dependency-and-task-order)
+ * A NEW candidate Plan (including a revision) expresses cross-Slice dependencies
+ * ONLY through the Slice-level `depends_on`. Any Task-level `dependencies` /
+ * `blocked_by` declaration — including an explicit empty list, the retained
+ * legacy task `depends_on` field, or a cross-Slice reference — is refused by
+ * naming the Task and the field, BEFORE any default normalization can hide it.
+ * Prose that merely mentions the field name never creates an edge (the parse is
+ * structural only).
+ */
+function rejectCandidateTaskEdgeDeclarations(slices: readonly ExecGraphSlice[], acceptedPlanRef: string): void {
+  for (const slice of slices) {
+    for (const task of slice.tasks) {
+      if (task.dependencies_declared === true) {
+        const field = task.dependencies_field ?? 'dependencies';
+        materializeFail(
+          'invalid-derived-fact',
+          `candidate Plan ${acceptedPlanRef} Task ${JSON.stringify(task.task)} declares Task-level field ${JSON.stringify(field)} — a new Plan declares cross-Slice dependencies only through Slice depends_on (a Task-level dependencies / blocked_by declaration is refused, including an empty list, the legacy grammar and cross-Slice references), no-write`,
+        );
+      }
+      if (task.blocked_by_declared === true) {
+        materializeFail(
+          'invalid-derived-fact',
+          `candidate Plan ${acceptedPlanRef} Task ${JSON.stringify(task.task)} declares Task-level field "blocked_by" — a new Plan declares cross-Slice dependencies only through Slice depends_on (a Task-level dependencies / blocked_by declaration is refused, including an empty list, the legacy grammar and cross-Slice references), no-write`,
+        );
+      }
+    }
+  }
+}
 /** Detect exactly one supported grammar; both/neither/duplicate → fail closed. */
-function normalizeExecGraph(text: string, acceptedPlanRef: string): { slices: readonly ExecGraphSlice[] } {
+function normalizeExecGraph(text: string, acceptedPlanRef: string, candidateMode = false): { slices: readonly ExecGraphSlice[]; grammar: 'framework' | 'legacy' } {
+  const finish = (slices: readonly ExecGraphSlice[], grammar: 'framework' | 'legacy'): { slices: readonly ExecGraphSlice[]; grammar: 'framework' | 'legacy' } => {
+    if (candidateMode) rejectCandidateTaskEdgeDeclarations(slices, acceptedPlanRef);
+    return { slices, grammar };
+  };
   // Framework grammar: exactly ONE fenced-YAML block containing a `slices:` execution graph.
   const fencedBlocks: string[] = [];
   let inBlock = false;
@@ -1339,10 +1412,10 @@ function normalizeExecGraph(text: string, acceptedPlanRef: string): { slices: re
     );
   }
   if (graphBlocks.length === 1) {
-    return { slices: parseFrameworkGraph(graphBlocks[0], acceptedPlanRef) };
+    return finish(parseFrameworkGraph(graphBlocks[0], acceptedPlanRef), 'framework');
   }
   if (hasLegacy) {
-    return { slices: parseLegacyGraph(text, acceptedPlanRef) };
+    return finish(parseLegacyGraph(text, acceptedPlanRef, candidateMode), 'legacy');
   }
   materializeFail(
     'invalid-derived-fact',
@@ -1379,7 +1452,7 @@ function readAcceptedPlanBlob(gitRoot: string, gitBasisHead: string, acceptedPla
  * shared by the graph capability and the per-Task execution-scope exposure
  * (S17-A-T02 / PO-S17-A-03): no second parser, no second digest verification.
  */
-function readVerifiedAcceptedPlan(input: AcceptedPlanGraphReadInput): VerifiedAcceptedPlanBlob {
+function readVerifiedAcceptedPlan(input: AcceptedPlanGraphReadInput, candidateMode = false): VerifiedAcceptedPlanBlob {
   const { gitRoot, acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
   if (typeof acceptedPlanRef !== 'string' || !isCanonicalRootRelativeRef(acceptedPlanRef)) {
     materializeFail('invalid-derived-fact', `accepted_plan_ref ${JSON.stringify(acceptedPlanRef)} is not a canonical root-relative ref — no-write`);
@@ -1400,7 +1473,8 @@ function readVerifiedAcceptedPlan(input: AcceptedPlanGraphReadInput): VerifiedAc
   // ONE exact-blob read, ONE digest verification, ONE grammar parse: the graph,
   // the per-Task scope exposure AND the proof-entity read all consume this.
   const text = blob.toString('utf8');
-const slices = normalizeExecGraph(text, acceptedPlanRef).slices;
+const normalized = normalizeExecGraph(text, acceptedPlanRef, candidateMode);
+  const slices = normalized.slices;
   // P10: the same exact-blob read also shape-validates a DECLARED `impact_trace`
   // block (absent ⇒ `undefined`, the existing grammar of older generations is
   // untouched; presence for the current generation is asserted by the static
@@ -1411,13 +1485,14 @@ const slices = normalizeExecGraph(text, acceptedPlanRef).slices;
     acceptedPlanRef,
     existingPaths: gitBasisPathsExist(gitRoot, gitBasisHead, acceptedPlanRef),
   });
-  return { text, slices };
+  return { text, slices, grammar: normalized.grammar };
 }
 
 /** The exact digest-verified accepted Plan text plus its parsed execution graph. */
 interface VerifiedAcceptedPlanBlob {
   readonly text: string;
   readonly slices: readonly ExecGraphSlice[];
+  readonly grammar: 'framework' | 'legacy';
 }
 
 /** Digest-verified execution-graph slices of one accepted Plan (the graph / scope readers' input). */
@@ -1934,6 +2009,102 @@ export function readAcceptedPlanExecutionScopes(input: AcceptedPlanExecutionScop
     task_execution_scopes,
   };
 }
+/** One Slice-level dependency edge of a validated candidate Plan. */
+export interface CandidatePlanSliceDependency {
+  readonly slice_id: string;
+  readonly depends_on: readonly string[];
+}
+
+/** The typed result of the read-only candidate structural check (SEAM-S133-CANDIDATE). */
+export interface CandidatePlanStructureValidation {
+  readonly accepted_plan_ref: string;
+  readonly accepted_plan_digest: string;
+  readonly git_basis_head: string;
+  readonly grammar: 'framework' | 'legacy';
+  /** Canonical Task ids in declaration order (the candidate graph's empty-edge Task set). */
+  readonly task_ids: readonly string[];
+  /** Per-Slice declared depends_on (declaration order, duplicates kept). */
+  readonly slice_dependencies: readonly CandidatePlanSliceDependency[];
+}
+
+/**
+ * (S133-A-T01 / `tech-spec/contracts.md#/entities/slice-dependency-and-task-order`)
+ * THE shared read-only candidate Plan structural check used by BOTH the SPV
+ * candidate validation and the controlled Evidence acceptance write path.
+ *
+ * It reads the EXACT candidate blob at the given Git basis through the module's
+ * SINGLE blob-read + digest-verification + grammar-parse entry (the worktree
+ * file is never substituted, a wrong digest / wrong blob fails closed), then:
+ *   - refuses any Task-level `dependencies` / `blocked_by` declaration —
+ *     including an explicit empty list, the retained legacy Task `depends_on`
+ *     field and a cross-Slice reference — naming the Task and the field
+ *     (before any default normalization can hide the declaration);
+ *   - checks the candidate Slice-level `depends_on` graph: every target must be
+ *     a Slice of the SAME candidate Plan (no dangling reference), no Slice may
+ *     depend on itself, and the graph must be acyclic.
+ * Prose that merely mentions a field name never creates an edge (the parse is
+ * structural only). The returned graph keeps the historical Task edges empty
+ * for a valid candidate (a new Plan declares cross-Slice dependencies only via
+ * Slice `depends_on`).
+ *
+ * @throws {MesMaterializationError} the reader's existing typed no-write.
+ */
+export function validateCandidatePlanStructure(
+  input: AcceptedPlanGraphReadInput,
+): CandidatePlanStructureValidation {
+  const { acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
+  const verified = readVerifiedAcceptedPlan(input, true);
+  const sliceIds = new Set(verified.slices.map((slice) => slice.slice));
+  const sliceDependencies: CandidatePlanSliceDependency[] = [];
+  const adjacency = new Map<string, string[]>();
+  for (const slice of verified.slices) {
+    const dependsOn = [...(slice.depends_on ?? [])];
+    for (const dep of dependsOn) {
+      if (dep === slice.slice) {
+        materializeFail(
+          'invalid-derived-fact',
+          `candidate Plan ${acceptedPlanRef} Slice ${JSON.stringify(slice.slice)} depends_on itself — a candidate Plan Slice dependency graph must be acyclic and non-reflexive, no-write`,
+        );
+      }
+      if (!sliceIds.has(dep)) {
+        materializeFail(
+          'invalid-derived-fact',
+          `candidate Plan ${acceptedPlanRef} Slice ${JSON.stringify(slice.slice)} depends_on ${JSON.stringify(dep)} which is not a Slice of the same candidate Plan — dangling Slice dependency, no-write`,
+        );
+      }
+    }
+    adjacency.set(slice.slice, dependsOn);
+    sliceDependencies.push({ slice_id: slice.slice, depends_on: dependsOn });
+  }
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (node: string): void => {
+    if (visiting.has(node)) {
+      materializeFail(
+        'invalid-derived-fact',
+        `candidate Plan ${acceptedPlanRef} Slice depends_on graph carries a cycle involving ${JSON.stringify(node)} — a candidate Plan Slice dependency graph must be acyclic, no-write`,
+      );
+    }
+    if (visited.has(node)) return;
+    visiting.add(node);
+    for (const next of adjacency.get(node) ?? []) visit(next);
+    visiting.delete(node);
+    visited.add(node);
+  };
+  for (const sliceId of adjacency.keys()) visit(sliceId);
+  const taskIds: string[] = [];
+  for (const slice of verified.slices) {
+    for (const task of slice.tasks) taskIds.push(task.task);
+  }
+  return {
+    accepted_plan_ref: acceptedPlanRef,
+    accepted_plan_digest: expectedPlanDigest,
+    git_basis_head: gitBasisHead,
+    grammar: verified.grammar,
+    task_ids: taskIds,
+    slice_dependencies: sliceDependencies,
+  };
+}
 
 /** The EXACT digest-verified accepted Plan text plus its durable identity (S97 H-1). */
 export interface AcceptedPlanExactText {
@@ -2124,18 +2295,23 @@ export function readAcceptedPlanReaderProvenance(value: unknown): AcceptedPlanRe
  * yet included) are never projected, so this comparison can never widen into a
  * second impact classification.
  *
- * Normalization follows the reader's own rules on BOTH sides: `obligation_state`
+* Normalization follows the reader's own rules on BOTH sides: `obligation_state`
  * defaults to `IMPLEMENTATION_MISSING`, a Task that declares no `authority_refs`
- * inherits its Slice's declared set, an absent list is the empty list, and every
- * list keeps its declared order and duplicates (never re-sorted, never deduped).
+ * inherits its Slice's declared set, and every list keeps its declared order
+ * and duplicates (never re-sorted, never deduped).
+ *
+ * Declaration presence stays inside the two closed fingerprint fields: an
+ * absent `dependencies` / `blocked_by` declaration is `null`, while an explicit
+ * declaration (including an explicit empty table) is its declared string list.
+ * No out-of-closed-set key and no hidden serialization marker is introduced.
  */
 export interface AcceptedPlanTaskObligationFingerprint {
   readonly task_id: string;
   readonly goal: string | null;
   readonly done: string | null;
   readonly stop: string | null;
-  readonly dependencies: readonly string[];
-  readonly blocked_by: readonly string[];
+  readonly dependencies: readonly string[] | null;
+  readonly blocked_by: readonly string[] | null;
   readonly obligation_state: PlanTaskObligationState;
   readonly verification_refs: readonly string[];
   readonly required_skills: readonly string[];
@@ -2179,6 +2355,7 @@ export interface AcceptedPlanObligationFingerprints {
 export function readAcceptedPlanSliceObligationFingerprints(
   input: AcceptedPlanGraphReadInput,
 ): AcceptedPlanObligationFingerprints {
+
   const { acceptedPlanRef, expectedPlanDigest, gitBasisHead } = input;
   const slices = readVerifiedAcceptedPlanSlices(input);
   const bySlice: Record<string, AcceptedPlanSliceObligationFingerprint> = {};
@@ -2197,8 +2374,8 @@ export function readAcceptedPlanSliceObligationFingerprints(
           goal: task.goal ?? null,
           done: task.done ?? null,
           stop: task.stop ?? null,
-          dependencies: [...task.dependencies],
-          blocked_by: [...(task.blocked_by ?? [])],
+          dependencies: task.dependencies_declared === true ? [...task.dependencies] : null,
+          blocked_by: task.blocked_by_declared === true ? [...(task.blocked_by ?? [])] : null,
           obligation_state: task.obligation_state,
           verification_refs: [...task.verification_refs],
           required_skills: [...(task.required_skills ?? [])],

@@ -146,6 +146,20 @@ export interface TaskFacts {
   readonly slice_id: string;
   readonly goal: string;
   readonly dependencies: readonly string[];
+  /**
+   * (S133-A-T01 / `tech-spec/contracts.md#/entities/slice-dependency-and-task-order`)
+   * Declaration-presence facts of the two retained historical Task-level edge
+   * fields, carried from the accepted-plan-reader's digest-verified parse so a
+   * full projection distinguishes an explicit empty declaration from an absent
+   * one. OPTIONAL: absent on legacy direct callers means the historical default
+   * (declared `dependencies`, no `blocked_by`), keeping existing digest literals
+   * unchanged; only `dependencies_declared === false` and a declared `blocked_by`
+   * enter the closed proof boundary.
+   */
+  readonly dependencies_declared?: boolean;
+  /** `null` ⇒ no `blocked_by` declaration; array ⇒ declared list (may be empty). */
+  readonly blocked_by?: readonly string[] | null;
+  readonly blocked_by_declared?: boolean;
   readonly required_skills: readonly string[];
   readonly proof_obligation_ids: readonly string[];
   readonly execution_scope: SliceProofExecutionScope;
@@ -689,6 +703,15 @@ export function projectSliceProofSnapshot(
       code_anchors: [...canonicalOnly(t.code_anchors, side.plan_ref)],
       verification_refs: [...canonicalOnly(t.verification_refs, side.plan_ref)],
     };
+    // (S133-A-T01) Declaration presence of the two retained historical Task
+    // edge fields stays inside the closed proof boundary: an ABSENT
+    // `dependencies` declaration is encoded explicitly while the declared
+    // shape keeps its pre-existing literal, and a declared `blocked_by`
+    // (including the explicit empty table) is carried as its declared list.
+    if (t.dependencies_declared === false) proofBoundary.dependencies_declared = false;
+    if (t.blocked_by_declared === true || (t.blocked_by !== undefined && t.blocked_by !== null)) {
+      proofBoundary.blocked_by = [...(t.blocked_by ?? [])];
+    }
     // An absent classification stays ABSENT, never `key: undefined`: the frozen
     // canonicalization renders an explicit undefined as `null`, which would
     // move the digest literal of every existing caller. Absent-vs-absent keeps

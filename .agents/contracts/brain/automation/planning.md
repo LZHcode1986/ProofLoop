@@ -101,6 +101,7 @@ binding：
 ### 2.4 SPV_PLAN_READY → PLAN_ACCEPTANCE
 
 - `NORMAL` 下 Brain 按 Tech Spec Contracts 9.1 接纳针对**当前 candidate tuple 新出具**的 SPV `PLAN_READY` 后，授权一次 `proofloop evidence publish`（family `planning`）。Runtime 发布同一 unit 的 PVR、PA 与唯一 `plan-acceptance-support`，已发布并读回的 PA 按 `planning-acceptance-succession` 解析唯一 current tip。
+- **候选 Plan 结构校验（S133-A-T01）**：新 candidate Plan（含修订）的 Task 级 `dependencies` / `blocked_by`（含显式空表、retained legacy `depends_on` 与跨 Slice 引用）由只读结构校验拒绝，跨 Slice 依赖只由 Slice 级 `depends_on` 表达；SPV 在候选验证中按此反证，受控 Planning Evidence 接纳在 PVR/PA 写入前调用同一 `validateCandidatePlanStructure`（公开出口 `packages/runtime/src/index.ts`），拒绝为 typed `PLAN_BLOB_MISMATCH` 且零写。历史 accepted Plan 的原 Task 边与两载体形状仅按 exact blob 只读保留。SPV 还须从每个消费义务反查真实生产方并反证 Task 自足性：遗漏真实 Slice 前置、无实际产出依据的依赖边，或必须等未来 Task 才能闭合的分解，均为 `PLAN_GAP`；结构可机判的 Slice `depends_on` 悬空、自依赖与环仍由同一公开入口按精确图反例核对。
 - MES 不再 materialize 这两类非 Execute 事实；unsafe shared MES writer incident 下禁止依赖该 writer 的 NORMAL acceptance；`MES_MAINTENANCE` 的 recovery candidate `PLAN_READY` 只是 maintenance/recovery evidence，closure 前不写 PVR/PA、不进入 NORMAL Execute。
 - 读回该 Stage 的 current `PLAN_ACCEPTANCE` 后，Planning 完成，进入 Execute Flow。
 

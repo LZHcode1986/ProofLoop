@@ -54,6 +54,8 @@ import { createMesTransactionLayer, MesTransactionError } from '../mes/transacti
 import { isDurableAcceptedStageSupport, verifyProjectReadySupportError } from '../mes/terminal';
 import { createSupportClosureScope, isCycleClosed } from '../mes/cycle';
 import { canonicalStringify } from '../canonical';
+import { validateCandidatePlanStructure } from '../mes/accepted-plan-reader';
+import { MesMaterializationError } from '../mes/materialization-error';
 import { MES_SCHEMA_VERSION, type MesFactEnvelope, type MesGitBasis } from '../mes/types';
 import { isNonEmptyString, sourceIdentityDigest } from '../mes/semantic-event-common';
 import {
@@ -5549,6 +5551,25 @@ export function publishEvidenceUnit(root: string, request: EvidencePublishReques
   if (sha256OfBuffer(blob) !== planBasis.sha256) {
     fail('PLAN_BLOB_MISMATCH', `exact Plan blob ${preCommitHead}:${candidatePlanRef} SHA-256 does not match the publish basis (PO-S11-A-13)`);
 }
+  // (S133-A-T01 / SEAM-S133-CANDIDATE) The SAME read-only candidate structural
+  // check the SPV uses runs here, independently, BEFORE any PVR/PA derivation or
+  // write: the exact candidate blob at the declared Plan basis must parse with no
+  // Task-level dependencies / blocked_by declaration and a well-formed, acyclic
+  // Slice depends_on graph. A typed no-write leaves Git, MES and published
+  // Evidence unchanged.
+  try {
+    validateCandidatePlanStructure({
+      gitRoot,
+      acceptedPlanRef: candidatePlanRef,
+      expectedPlanDigest: planDigest,
+      gitBasisHead: planBasis.ref,
+    });
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      fail('PLAN_BLOB_MISMATCH', `candidate Plan structural check refused ${candidatePlanRef} at ${planBasis.ref}: ${error.message}`);
+    }
+    throw error;
+  }
 
   // PO-S11-B-11c (exact candidate basis) + S100-B-T01 (contracts
   // publish-basis-ancestor-replay / E2E-105): a VERIFICATION publish binds the

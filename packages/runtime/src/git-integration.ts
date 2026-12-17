@@ -744,9 +744,15 @@ export function applyIntegration(root: string, request: IntegrationRequest): Int
   // a child that never exited itself (signal death / spawn ENOENT / ENOBUFS,
   // `status: undefined`) are typed Git read failures, so neither can ever be
   // replayed as a real conflict. ----
+  //
+  // `--no-messages`, NEVER `--quiet`: Git 2.55.0's `--quiet` lets a CLEAN
+  // recursive subtree merge that sorts AFTER the conflict AND is changed on BOTH
+  // sides overwrite the recorded conflict status and exit 0 — which skipped this
+  // branch and let `git apply --3way --index` half-apply the conflicting patch.
+  // `--no-messages` keeps the exit code authoritative; stdout is never parsed.
   const conflictCheck = runGitOutcome(target, [
     'merge-tree',
-    '--quiet',
+    '--no-messages',
     '--write-tree',
     '--merge-base',
     candidateBaseSha,

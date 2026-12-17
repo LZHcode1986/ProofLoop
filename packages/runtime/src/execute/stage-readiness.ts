@@ -439,7 +439,7 @@ function deriveTaskFrontierEntries(input: {
   for (const sliceId of Object.keys(fingerprints.slices)) {
     const basis = basisOf(sliceId);
     for (const task of fingerprints.slices[sliceId].tasks) {
-      const dependsOn = [...task.dependencies];
+      const dependsOn = task.dependencies === null ? [] : [...task.dependencies];
       let unproven: string | undefined = basis.ok ? undefined : basis.unproven;
       if (unproven === undefined && basis.basis !== undefined) {
         for (const dependency of dependsOn) {
