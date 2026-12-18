@@ -27,6 +27,7 @@ import type { MesFactEnvelope } from '../mes/types';
 import { MES_TASK_ID_RE } from '../mes/types';
 import { isExecuteResult, validateMesFactEnvelope } from '../mes/validate';
 import {
+  acceptedGenerationBindingMatches,
   closedGitBasisShapeError,
   isCanonicalRootRelativeRef,
   resolveCanonicalAcceptanceRelation,
@@ -129,13 +130,23 @@ function assertPlanningRelationSource(facts: readonly MesFactEnvelope[], entry: 
 function factPlanGeneration(fact: MesFactEnvelope): {
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
+  readonly verificationResultRef: string | undefined;
+  readonly deliveryCycleId: string | undefined;
 } {
   const pb = isObject(fact.plan_binding) ? (fact.plan_binding as Record<string, unknown>) : undefined;
-  if (pb === undefined || pb.binding_stage !== 'accepted') return { planRef: undefined, planDigest: undefined };
+  if (pb === undefined || pb.binding_stage !== 'accepted') {
+    return { planRef: undefined, planDigest: undefined, verificationResultRef: undefined, deliveryCycleId: undefined };
+  }
   const planRef = typeof pb.accepted_plan_ref === 'string' ? pb.accepted_plan_ref : undefined;
   const planDigest =
     typeof pb.plan_digest === 'string' && /^[0-9a-f]{64}$/.test(pb.plan_digest) ? pb.plan_digest : undefined;
-  return { planRef, planDigest };
+  const verificationResultRef =
+    typeof pb.verification_result_ref === 'string' && pb.verification_result_ref.length > 0
+      ? pb.verification_result_ref
+      : undefined;
+  const deliveryCycleId =
+    typeof pb.delivery_cycle_id === 'string' && pb.delivery_cycle_id.length > 0 ? pb.delivery_cycle_id : undefined;
+  return { planRef, planDigest, verificationResultRef, deliveryCycleId };
 }
 
 /**
@@ -149,6 +160,19 @@ export interface EffectiveOutcome {
   /** The outcome's OWN producer accepted-Plan generation (its provenance). */
   readonly planRef: string;
   readonly planDigest: string;
+  /**
+   * The producer accepted generation's exact verified identity
+   * (`plan_binding.verification_result_ref`). Two accepted generations sharing
+   * the same Plan ref + digest are independent generations and are distinguished
+   * by this identity; provenance is never attributed by digest equality alone.
+   */
+  readonly verificationResultRef?: string;
+  /**
+   * Whether the producer generation IS the resolved current accepted generation.
+   * `false` marks an older generation — even one sharing the same Plan ref +
+   * digest — so classification never treats historical output as current by digest.
+   */
+  readonly generationCurrent?: boolean;
   readonly workId: string;
   /** The lineage node fact id when the producer Work is a chained attempt. */
   readonly workFactId: string | undefined;
@@ -200,10 +224,23 @@ export interface PlanSuccession {
   /** Whether the current generation resolved from durable plan_acceptance facts. */
   readonly currentResolved: boolean;
   /** Generation refs from CURRENT backward (tip first): walk order. */
-  readonly generations: readonly { planRef: string; planDigest: string }[];
+  readonly generations: readonly {
+    planRef: string;
+    planDigest: string;
+    /**
+     * The generation's exact verified identity. Present on a resolved accepted
+     * chain; absent ONLY on the legacy caller-pairwise fallback. Generations
+     * sharing the same Plan ref + digest are distinguished by this identity.
+     */
+    verificationResultRef?: string;
+    deliveryCycleId?: string;
+  }[];
   /** The immediate predecessor accepted generation, or undefined when the current has none. */
   readonly directPredecessor: { planRef: string; planDigest: string } | undefined;
 }
+
+/** One generation entry of the accepted-Plan walk order (current first). */
+type PlanGeneration = PlanSuccession['generations'][number];
 
 /** One source's own succession resolution: absent (no generation relation for this Plan) or resolved. */
 type SourcePlanSuccession =
@@ -343,8 +380,16 @@ function resolveSourcePlanSuccession(
       `canonical acceptance fact ${JSON.stringify(canonical.canonical.acceptance_fact_id)} resolved but missing from the ${sourceNoun} set — inconsistent plan_acceptance relation, typed fail closed`,
     );
   }
-  const generations: { planRef: string; planDigest: string }[] = [
-    { planRef: current.planRef, planDigest: current.planDigest },
+  const currentGeneration = factPlanGeneration(currentPA);
+  const generations: PlanGeneration[] = [
+    {
+      planRef: current.planRef,
+      planDigest: current.planDigest,
+      ...(currentGeneration.verificationResultRef !== undefined
+        ? { verificationResultRef: currentGeneration.verificationResultRef }
+        : {}),
+      ...(currentGeneration.deliveryCycleId !== undefined ? { deliveryCycleId: currentGeneration.deliveryCycleId } : {}),
+    },
   ];
   let cursor: MesFactEnvelope | undefined = currentPA;
   const seen = new Set<string>([currentPA.fact_id]);
@@ -357,7 +402,12 @@ function resolveSourcePlanSuccession(
     seen.add(supersedes);
     const pg = factPlanGeneration(pred);
     if (pg.planRef === undefined || pg.planDigest === undefined) break;
-    generations.push({ planRef: pg.planRef, planDigest: pg.planDigest });
+    generations.push({
+      planRef: pg.planRef,
+      planDigest: pg.planDigest,
+      ...(pg.verificationResultRef !== undefined ? { verificationResultRef: pg.verificationResultRef } : {}),
+      ...(pg.deliveryCycleId !== undefined ? { deliveryCycleId: pg.deliveryCycleId } : {}),
+    });
     cursor = pred;
   }
   return {
@@ -365,7 +415,10 @@ function resolveSourcePlanSuccession(
     succession: {
       currentResolved: true,
       generations,
-      directPredecessor: generations.length > 1 ? { ...generations[1] } : undefined,
+      directPredecessor:
+        generations.length > 1
+          ? { planRef: generations[1].planRef, planDigest: generations[1].planDigest }
+          : undefined,
     },
   };
 }
@@ -505,7 +558,12 @@ export function classifyEffectiveOutcome(
   planDigest: string,
   impact: EffectiveImpact | undefined,
 ): 'valid' | 'invalid' | 'unknown' {
-  if (outcome.planRef === acceptedPlanRef && outcome.planDigest === planDigest) return 'valid';
+  const samePlanContent = outcome.planRef === acceptedPlanRef && outcome.planDigest === planDigest;
+  // (S133-C-T03) Digest equality is content identity only. When the resolver
+  // resolved the accepted-generation walk, a historical generation that shares
+  // the SAME Plan ref + digest still has `generationCurrent === false` and can
+  // never be treated as current without explicit carry evidence.
+  if (samePlanContent && outcome.generationCurrent !== false) return 'valid';
   if (impact !== undefined) {
     if (impact.carryTaskIds.has(outcome.taskId)) return 'valid';
     if (impact.invalidatedTaskIds.has(outcome.taskId)) return 'invalid';
@@ -679,8 +737,20 @@ interface IndexedResult {
   readonly resultFactKind: 'result' | 'task';
   readonly workId: string;
   readonly workFactId: string | undefined;
+  /** The producer Work fact's own accepted-generation identity (Result↔Work attribution). */
+  readonly producerWorkGeneration:
+    | {
+        readonly planRef: string | undefined;
+        readonly planDigest: string | undefined;
+        readonly verificationResultRef: string | undefined;
+        readonly deliveryCycleId: string | undefined;
+      }
+    | undefined;
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
+  /** The producer generation's verified identity + cycle (when its binding carries them). */
+  readonly verificationResultRef: string | undefined;
+  readonly deliveryCycleId: string | undefined;
   readonly gitHead: string;
   /** The producer's OWN recorded git branch (durable `git_basis.branch`). */
   readonly branch: string;
@@ -708,6 +778,7 @@ interface WorkChain {
 function indexReliableResults(
   facts: readonly MesFactEnvelope[],
   workIdToFactId: ReadonlyMap<string, string>,
+  workById: ReadonlyMap<string, MesFactEnvelope>,
 ): Map<string, IndexedResult[]> {
   const byTask = new Map<string, IndexedResult[]>();
   for (const fact of facts) {
@@ -757,6 +828,8 @@ function indexReliableResults(
     const isAcceptedResult = isExecuteResult(validated);
     const isCompleteTask = validated.fact_kind === 'task' && validated.task_status === DURABLE_ACCEPTED_TASK_STATUS;
     if (!isAcceptedResult && !isCompleteTask) continue;
+    const producerWork = workById.get(producerWorkId as string);
+    const producerWorkGeneration = producerWork === undefined ? undefined : factPlanGeneration(producerWork);
     // A re-readable producer basis is REQUIRED for the availability proof.
     const producerBasis = isObject(validated.git_basis) ? (validated.git_basis as Record<string, unknown>) : undefined;
     const producerHead =
@@ -827,6 +900,9 @@ function indexReliableResults(
       resultFactKind: isAcceptedResult ? 'result' : 'task',
       workId: producerWorkId as string,
       workFactId: workIdToFactId.get(producerWorkId as string),
+      verificationResultRef: planGeneration.verificationResultRef,
+      deliveryCycleId: planGeneration.deliveryCycleId,
+      producerWorkGeneration,
       planRef: planGeneration.planRef,
       planDigest: planGeneration.planDigest,
       gitHead: producerHead,
@@ -891,9 +967,103 @@ function buildWorkChains(facts: readonly MesFactEnvelope[]): Map<string, WorkCha
 }
 
 type TaskResolution =
-  | { readonly kind: 'found'; readonly result: IndexedResult }
+  | { readonly kind: 'found'; readonly result: IndexedResult; readonly generationCurrent: boolean }
   | { readonly kind: 'ambiguous'; readonly detail: string }
   | { readonly kind: 'unplaced' };
+
+/**
+ * (S133-C-T03 / PO-S133-C-04, E2E-111) Which accepted generation of the walk
+ * does one reliable Result provably belong to?
+ *
+ * The verified `verification_result_ref` is the exact generation identity:
+ * when a Result names a generation present in the walk, it must agree with
+ * that generation's Plan ref / digest / delivery cycle as well — a swapped or
+ * misbound verification reference never falls back to digest equality. Two
+ * accepted generations may carry the SAME Plan content (ref + digest) while
+ * being independently verified generations; they are NEVER merged by digest.
+ * Only a `(planRef, planDigest)` pair that is unique in the walk may place a
+ * Result whose verification reference names no generation (the legacy /
+ * reconstructed-Evidence shape with no verified discriminator).
+ */
+function attributeResultToGeneration(
+  result: IndexedResult,
+  generations: readonly PlanGeneration[],
+): { readonly kind: 'placed'; readonly generationIndex: number } | { readonly kind: 'unplaced' } {
+  if (result.verificationResultRef !== undefined) {
+    const named: { readonly generation: PlanGeneration; readonly index: number }[] = [];
+    for (const [index, generation] of generations.entries()) {
+      if (generation.verificationResultRef === result.verificationResultRef) named.push({ generation, index });
+    }
+    if (named.length === 1) {
+      const match = named[0];
+      const generation = match.generation;
+      const sameIdentity =
+        result.planRef === generation.planRef &&
+        result.planDigest === generation.planDigest &&
+        (generation.deliveryCycleId === undefined ||
+          result.deliveryCycleId === undefined ||
+          generation.deliveryCycleId === result.deliveryCycleId);
+      // A verified identity whose Plan content / cycle disagrees with that
+      // generation cannot be located to a trusted producing generation: it is
+      // unplaced (typed unknown at the Task), never silently matched by digest.
+      return sameIdentity ? { kind: 'placed', generationIndex: match.index } : { kind: 'unplaced' };
+    }
+    if (named.length > 1) return { kind: 'unplaced' };
+  }
+  const workGeneration = result.producerWorkGeneration;
+  const workAgreesWithResult =
+    workGeneration !== undefined &&
+    workGeneration.planRef === result.planRef &&
+    workGeneration.planDigest === result.planDigest &&
+    workGeneration.deliveryCycleId === result.deliveryCycleId &&
+    workGeneration.verificationResultRef === result.verificationResultRef;
+  const chainHasVerifiedIdentities = generations.some((generation) => generation.verificationResultRef !== undefined);
+  if (chainHasVerifiedIdentities && result.verificationResultRef !== undefined && !workAgreesWithResult) {
+    // A Result whose verification reference names NO generation of a verified
+    // accepted chain (and does not even agree with its own producer Work) cannot
+    // be attributed by digest equality: it is unplaceable, never silently accepted.
+    return { kind: 'unplaced' };
+  }
+  const digestMatches: number[] = [];
+  for (const [index, generation] of generations.entries()) {
+    if (result.planRef === generation.planRef && result.planDigest === generation.planDigest) digestMatches.push(index);
+  }
+  if (digestMatches.length === 1) return { kind: 'placed', generationIndex: digestMatches[0] };
+  // Same Plan content shared by several accepted generations with no verified
+  // discriminator on this Result: NEVER merge them by digest (unplaceable).
+  return { kind: 'unplaced' };
+}
+
+/** The walk index of one durable accepted binding's generation, if it maps uniquely. */
+function generationIndexOfBinding(
+  binding: {
+    readonly planRef: string | undefined;
+    readonly planDigest: string | undefined;
+    readonly verificationResultRef: string | undefined;
+    readonly deliveryCycleId: string | undefined;
+  },
+  generations: readonly PlanGeneration[],
+): number | undefined {
+  if (binding.verificationResultRef !== undefined) {
+    for (const [index, generation] of generations.entries()) {
+      if (
+        generation.verificationResultRef === binding.verificationResultRef &&
+        generation.planRef === binding.planRef &&
+        generation.planDigest === binding.planDigest &&
+        (generation.deliveryCycleId === undefined ||
+          binding.deliveryCycleId === undefined ||
+          generation.deliveryCycleId === binding.deliveryCycleId)
+      ) {
+        return index;
+      }
+    }
+  }
+  const digestMatches: number[] = [];
+  for (const [index, generation] of generations.entries()) {
+    if (generation.planRef === binding.planRef && generation.planDigest === binding.planDigest) digestMatches.push(index);
+  }
+  return digestMatches.length === 1 ? digestMatches[0] : undefined;
+}
 
 /**
  * (S85-A-T01 / PO-S85-A-02..05, E2E-89 ③④⑤) Resolve several reliable Result
@@ -949,9 +1119,37 @@ function selectCarriedAttemptResult(
 function resolveForTask(
   results: readonly IndexedResult[],
   chains: ReadonlyMap<string, WorkChain>,
-  generations: readonly { planRef: string; planDigest: string }[],
+  generations: readonly PlanGeneration[],
   facts: readonly MesFactEnvelope[],
 ): TaskResolution {
+
+  // (S133-C-T03 / PO-S133-C-04, E2E-111) Attribute every reliable Result to the
+  // accepted generation it provably belongs to (verified identity first, never
+  // digest equality alone). A Result spliced onto a Work of another generation,
+  // or one whose verification reference disagrees with the generation it names,
+  // cannot be located to a trusted producing generation -> typed fail-closed.
+  const placements = new Map<IndexedResult, number>();
+  for (const r of results) {
+    const attribution = attributeResultToGeneration(r, generations);
+    if (attribution.kind !== 'placed') continue;
+    const workGeneration = r.producerWorkGeneration;
+    if (workGeneration !== undefined) {
+      const workGenerationIndex = generationIndexOfBinding(workGeneration, generations);
+      if (workGenerationIndex === undefined) {
+        return {
+          kind: 'ambiguous',
+          detail: `durable outcome ${JSON.stringify(r.resultFactId)} cannot locate its producer Work's accepted generation (${JSON.stringify(workGeneration.verificationResultRef ?? workGeneration.planDigest ?? null)}) to a trusted accepted generation of the current walk — typed fail-closed`,
+        };
+      }
+      if (attribution.generationIndex > workGenerationIndex) {
+        return {
+          kind: 'ambiguous',
+          detail: `durable outcome ${JSON.stringify(r.resultFactId)} claims accepted generation ${JSON.stringify(r.verificationResultRef ?? r.planDigest)} that is OLDER than its producer Work's accepted generation ${JSON.stringify(workGeneration.verificationResultRef ?? workGeneration.planDigest)} — an old Result spliced onto a Work of a newer accepted generation cannot be located to a trusted producing generation (typed fail-closed)`,
+        };
+      }
+    }
+    placements.set(r, attribution.generationIndex);
+  }
   // A bare `TASK_COMPLETE` task fact (`resultFactKind: 'task'`, no Result identity)
   // is NOT the "reliable Result" the generation walk stops at:
   // `.agents/contracts/brain/automation/execution.md#/entities/effective-outcome-currentness`
@@ -966,8 +1164,9 @@ function resolveForTask(
   // record-gap identity (unprojectable at the adapter, never a fabricated output).
   const legacySingleGeneration = generations.length === 1;
   let bareFallback: IndexedResult | undefined;
+  let bareFallbackCurrent = false;
   for (const [generationIndex, gen] of generations.entries()) {
-    const genResults = results.filter((r) => r.planRef === gen.planRef && r.planDigest === gen.planDigest);
+    const genResults = results.filter((r) => placements.get(r) === generationIndex);
     if (genResults.length === 0) continue;
     // Group by Work ATTEMPT (work_id): a durable accepted `result` fact plus its
     // bare TASK_COMPLETE task fact of the SAME attempt are ONE acceptance, not
@@ -983,19 +1182,25 @@ function resolveForTask(
       const only = [...attempts.values()][0];
       const resultFacts = only.filter((r) => r.resultFactKind === 'result');
       if (resultFacts.length > 1) {
-        return selectCarriedAttemptResult(
+        const carried = selectCarriedAttemptResult(
           resultFacts,
           facts,
           `multiple reliable Result facts are recorded for the single Work attempt ${only[0].workId} in generation ${gen.planDigest}`,
         );
+        return carried.kind === 'found'
+          ? { kind: 'found', result: carried.result, generationCurrent: generationIndex === 0 }
+          : carried;
       }
-      if (resultFacts.length === 1) return { kind: 'found', result: resultFacts[0] };
+      if (resultFacts.length === 1) return { kind: 'found', result: resultFacts[0], generationCurrent: generationIndex === 0 };
       // Bare acceptance only: it is NOT a reliable Result, so the walk always
       // continues to an older generation's real Result. The bare outcome is kept
       // as the pre-existing legacy fallback ONLY for a one-generation read or for
       // an OLDER-generation record gap; a CURRENT-generation bare acceptance may
       // never become the effective output identity by itself.
-      if (legacySingleGeneration || generationIndex > 0) bareFallback = only[0];
+      if (legacySingleGeneration || generationIndex > 0) {
+        bareFallback = only[0];
+        bareFallbackCurrent = generationIndex === 0;
+      }
       continue;
     }
     // Multiple attempts inside ONE generation: only Work lineage can order them
@@ -1048,11 +1253,14 @@ function resolveForTask(
       if (atWork !== undefined) {
         const resultFacts = atWork.filter((r) => r.resultFactKind === 'result');
         if (resultFacts.length > 1) {
-          return selectCarriedAttemptResult(
+          const carried = selectCarriedAttemptResult(
             resultFacts,
             facts,
             `multiple reliable Result facts are recorded for the single Work attempt ${cursorWorkId}`,
           );
+          return carried.kind === 'found'
+            ? { kind: 'found', result: carried.result, generationCurrent: generationIndex === 0 }
+            : carried;
         }
         if (resultFacts.length === 1) {
           found = resultFacts[0];
@@ -1062,9 +1270,12 @@ function resolveForTask(
       }
       cursorWorkId = chain.predecessorWorkId.get(cursorWorkId);
     }
-    if (found !== undefined) return { kind: 'found', result: found };
+    if (found !== undefined) return { kind: 'found', result: found, generationCurrent: generationIndex === 0 };
     if (bareAtAttempt !== undefined) {
-      if (legacySingleGeneration || generationIndex > 0) bareFallback = bareAtAttempt;
+      if (legacySingleGeneration || generationIndex > 0) {
+        bareFallback = bareAtAttempt;
+        bareFallbackCurrent = generationIndex === 0;
+      }
       continue;
     }
     return {
@@ -1072,7 +1283,7 @@ function resolveForTask(
       detail: `the Work lineage tip walk found no reliable Result for generation ${gen.planDigest}`,
     };
   }
-  if (bareFallback !== undefined) return { kind: 'found', result: bareFallback };
+  if (bareFallback !== undefined) return { kind: 'found', result: bareFallback, generationCurrent: bareFallbackCurrent };
   return { kind: 'unplaced' };
 }
 
@@ -1085,7 +1296,11 @@ function isSupersededWorkAttempt(workId: string, chains: ReadonlyMap<string, Wor
   return false; // no lineage evidence (legacy) ⇒ not a superseded attempt
 }
 
-function toEffectiveOutcome(result: IndexedResult, workAttemptSuperseded: boolean): EffectiveOutcome {
+function toEffectiveOutcome(
+  result: IndexedResult,
+  workAttemptSuperseded: boolean,
+  generationCurrent: boolean,
+): EffectiveOutcome {
   return {
     taskId: result.taskId,
     sliceId: result.sliceId,
@@ -1107,6 +1322,8 @@ function toEffectiveOutcome(result: IndexedResult, workAttemptSuperseded: boolea
     producedFileDigests: result.producedFileDigests,
     explicitZeroFileOutput: result.explicitZeroFileOutput,
     workAttemptSuperseded,
+    verificationResultRef: result.verificationResultRef,
+    generationCurrent,
   };
 }
 
@@ -1133,14 +1350,16 @@ export function resolveEffectiveOutcomes(
 ): EffectiveResolution {
   assertPlanningRelationSource(facts, 'resolveEffectiveOutcomes');
   const workIdToFactId = new Map<string, string>();
+  const workById = new Map<string, MesFactEnvelope>();
   for (const fact of facts) {
     if (fact.fact_kind === 'work' && typeof fact.work_id === 'string') {
       workIdToFactId.set(fact.work_id, fact.fact_id);
+      workById.set(fact.work_id, fact);
     }
   }
-  const byTask = indexReliableResults(facts, workIdToFactId);
+  const byTask = indexReliableResults(facts, workIdToFactId, workById);
   const chains = buildWorkChains(facts);
-  const generations = succession.currentResolved
+  const generations: PlanGeneration[] = succession.currentResolved
     ? [...succession.generations]
     : [
         { planRef: current.planRef, planDigest: current.planDigest },
@@ -1153,6 +1372,7 @@ export function resolveEffectiveOutcomes(
       const outcome = toEffectiveOutcome(
         resolution.result,
         isSupersededWorkAttempt(resolution.result.workId, chains),
+        resolution.generationCurrent,
       );
       perTask.set(taskId, { kind: 'effective', outcome });
     } else if (resolution.kind === 'ambiguous') {

@@ -55,6 +55,9 @@ import {
   resolveCurrentAcceptedGeneration,
   resolvePlanAcceptanceGenerationTips,
   resolveWorkLineageTips,
+  acceptedGenerationBindingMatches,
+  workLineageKeyForAcceptedGeneration,
+  workLineageKeyOf,
 } from '../mes/binding';
 import { readAcceptedPlanExecutionScopes } from '../mes/accepted-plan-reader';
 import { MesMaterializationError } from '../mes/materialization-error';
@@ -247,18 +250,20 @@ function acceptedPlanTextIsCurrent(
  * Git basis A — never at the canonical Project Root's HEAD. The project HEAD may
  * legally carry a LATER, UNACCEPTED Plan draft; that draft is not the accepted
  * text in force and can never shadow the accepted generation. The ONE lane Work
- * tip whose durable `plan_binding.plan_digest` IS the accepted generation's
- * digest is the current generation's attempt. A Plan revision necessarily
- * changes that text, so a legal revision leaves exactly one match — no Git
- * recency, no commit ordering, no fact-array order, no caller-supplied attempt
- * identity.
+ * tip whose durable `plan_binding` matches the current accepted generation's
+ * exact verified identity — accepted Plan ref, digest, cycle AND
+ * `verification_result_ref` — is the current generation's attempt. Two
+ * accepted generations carrying the SAME Plan bytes (same digest) are
+ * distinguished by their independent `verification_result_ref`, never by the
+ * digest alone; no Git recency, no commit ordering, no fact-array order, no
+ * caller-supplied attempt identity.
  *
  * Fail-closed shape:
  *  - exactly one match ⇒ that tip;
- *  - zero matches (the lane was never started under the Plan text now in force,
- *    or a revision is in flight) ⇒ typed no-write, never a silent fallback to
- *    the legacy caller-declared shape;
- *  - two or more matches (two generations accepted byte-identical Plan text) ⇒
+ *  - zero matches (the lane was never started under the verified generation
+ *    now in force, or a revision is in flight) ⇒ typed no-write, never a
+ *    silent fallback to the legacy caller-declared shape;
+ *  - two or more matches (ambiguous attempts inside ONE verified generation) ⇒
  *    still an ambiguous lane Work identity, typed no-write — the single-tip
  *    judgement inside ONE generation is never relaxed.
  */
@@ -343,27 +348,31 @@ function resolveGenerationScopedLaneTip(
         'BOUNDARY.REQUEST_INVALID',
         `slice-output cannot resolve the current accepted Plan generation of ${laneLabel} (cycle ${JSON.stringify(
           laneCycle,
-        )}): ${error.message} — the current accepted Plan text binding is unprovable, no-write`,
+        )}): ${error.message} — the accepted Plan text basis is unprovable, no-write`,
       );
     }
     throw error;
   }
   const generationBinding = generation.plan_binding;
-  const acceptedDigest =
-    generationBinding?.binding_stage === 'accepted' ? generationBinding.plan_digest : undefined;
-  const generationRef =
-    generationBinding?.binding_stage === 'accepted' ? generationBinding.accepted_plan_ref : undefined;
+  const acceptedBinding =
+    generationBinding?.binding_stage === 'accepted' ? generationBinding : undefined;
+  const acceptedDigest = acceptedBinding?.plan_digest;
+  const generationRef = acceptedBinding?.accepted_plan_ref;
+  const acceptedVerificationRef = acceptedBinding?.verification_result_ref;
   if (
+    acceptedBinding === undefined ||
     typeof acceptedDigest !== 'string' ||
     !/^[0-9a-f]{64}$/.test(acceptedDigest) ||
     typeof generationRef !== 'string' ||
-    generationRef.length === 0
+    generationRef.length === 0 ||
+    typeof acceptedVerificationRef !== 'string' ||
+    acceptedVerificationRef.length === 0
   ) {
     derivationFail(
       'BOUNDARY.REQUEST_INVALID',
       `slice-output current accepted generation ${JSON.stringify(
         String(generation.fact_id),
-      )} of ${laneLabel} carries no exact accepted Plan ref + 64-hex digest — the accepted Plan text in force is not addressable, no-write`,
+      )} of ${laneLabel} carries no exact accepted Plan ref + 64-hex digest + verification_result_ref — the verified generation identity in force is not addressable, no-write`,
     );
   }
   if (generationRef !== acceptedPlanRef) {
@@ -415,12 +424,15 @@ function resolveGenerationScopedLaneTip(
       )} which the blob at its own basis ${gitBasisHead} does not carry — the accepted Plan text in force is not exact, no-write`,
     );
   }
-  // Every lane Work tip's durable digest must name SOME accepted generation
-  // of this (stage, cycle). A tip that matches no accepted generation is an
-  // orphan Work of a non-accepted Plan text: selecting another generation's
-  // Work instead would let an old generation win for a lane whose current
-  // Work was never accepted. Fail closed before any digest match.
-  const acceptedDigests = new Set<string>();
+  // Every lane Work tip's durable generation identity must name SOME accepted
+  // generation of this (stage, cycle): accepted Plan ref, digest, cycle AND
+  // the exact verification_result_ref. The digest alone is only content
+  // identity (same-content generations share it), so a tip whose exact
+  // identity names no accepted generation is an orphan Work of a non-accepted
+  // binding: selecting another generation's Work instead would let an old
+  // generation win for a lane whose current Work was never accepted. Fail
+  // closed before any generation match.
+  const acceptedGenerations: MesFactEnvelope[] = [];
   for (const fact of facts) {
     if (fact.fact_kind !== 'plan_acceptance') continue;
     if (fact.scope?.stage_id !== stageId) continue;
@@ -428,23 +440,27 @@ function resolveGenerationScopedLaneTip(
     if (binding?.binding_stage !== 'accepted') continue;
     if (binding.delivery_cycle_id !== laneCycle) continue;
     if (typeof binding.plan_digest === 'string' && /^[0-9a-f]{64}$/.test(binding.plan_digest)) {
-      acceptedDigests.add(binding.plan_digest);
+      acceptedGenerations.push(fact);
     }
   }
   const unacceptedTips: string[] = [];
   for (const tip of laneTips) {
     const digest = tip.plan_binding?.plan_digest;
     if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) continue;
-    if (!acceptedDigests.has(digest)) unacceptedTips.push(String(tip.work_id));
+    const matchesAccepted = acceptedGenerations.some((acceptedGeneration) =>
+      acceptedGenerationBindingMatches(tip.plan_binding, acceptedGeneration.plan_binding),
+    );
+    if (!matchesAccepted) unacceptedTips.push(String(tip.work_id));
   }
   if (unacceptedTips.length > 0) {
     derivationFail(
       'BOUNDARY.REQUEST_INVALID',
-      `slice-output finds ${unacceptedTips.length} current Work attempt(s) for ${laneLabel} binding a Plan digest that is not an accepted generation of the lane (${unacceptedTips
+      `slice-output finds ${unacceptedTips.length} current Work attempt(s) for ${laneLabel} binding a Plan generation identity that is not an accepted generation of the lane (${unacceptedTips
         .map((workId) => JSON.stringify(workId))
         .join(', ')}) — the lane must be started under the current accepted generation, no-write`,
     );
   }
+  const generationLineageKey = workLineageKeyForAcceptedGeneration(stageId, sliceId, acceptedBinding);
   const currentTips: MesFactEnvelope[] = [];
   const unidentifiable: string[] = [];
   for (const tip of laneTips) {
@@ -455,7 +471,15 @@ function resolveGenerationScopedLaneTip(
       unidentifiable.push(String(tip.work_id));
       continue;
     }
-    if (digest === acceptedDigest) currentTips.push(tip);
+    // Current generation = the SAME Work lineage key (stage, slice, cycle,
+    // verification_result_ref) AND exact generation binding agreement. Both
+    // are needed: the lineage key alone would ignore a divergent digest/ref.
+    if (
+      acceptedGenerationBindingMatches(tip.plan_binding, acceptedBinding) &&
+      workLineageKeyOf(tip) === generationLineageKey
+    ) {
+      currentTips.push(tip);
+    }
   }
   const currentWorkIds = [...new Set(currentTips.map((tip) => String(tip.work_id)))];
   if (currentWorkIds.length === 0) {
@@ -524,10 +548,42 @@ function resolveLaneWork(
   );
   if (laneTips.length === 0) return undefined;
   const workIds = [...new Set(laneTips.map((fact) => String(fact.work_id)))];
-  // ONE current attempt: the original behavior, verbatim (no generation read).
-  if (workIds.length === 1) return laneTips[0];
-  // Several: disambiguated ONLY by the accepted Plan text identity in force —
-  // never by the caller, never by order / Git recency / a second pointer.
+  // A single legacy accepted Plan binding WITHOUT a durable Plan digest has no
+  // generation identity: the original declared-scope behavior stays verbatim
+  // (PO-S62-D-03). Every complete binding (with a durable digest) is still
+  // judged against the CURRENT accepted generation below — a lone old-generation
+  // Work is never borrowed for the generation in force.
+  if (workIds.length === 1) {
+    const only = laneTips[0];
+    const binding = only.plan_binding;
+    const digest = binding?.plan_digest;
+    if (typeof digest !== 'string') return only;
+    const cycle =
+      binding?.binding_stage === 'accepted' && typeof binding.delivery_cycle_id === 'string'
+        ? binding.delivery_cycle_id
+        : undefined;
+    if (readCurrentFacts === undefined || cycle === undefined) return only;
+    let facts: readonly MesFactEnvelope[] | undefined;
+    try {
+      facts = readCurrentFacts();
+    } catch {
+      facts = undefined;
+    }
+    if (facts === undefined) return only;
+    const hasAcceptedGenerationRelation = facts.some(
+      (fact) =>
+        fact.fact_kind === 'plan_acceptance' &&
+        fact.scope?.stage_id === stageId &&
+        fact.plan_binding?.binding_stage === 'accepted' &&
+        fact.plan_binding.delivery_cycle_id === cycle &&
+        typeof fact.plan_binding.plan_digest === 'string' &&
+        /^[0-9a-f]{64}$/.test(fact.plan_binding.plan_digest),
+    );
+    if (!hasAcceptedGenerationRelation) return only;
+  }
+  // Disambiguated ONLY by the verified accepted generation identity in force —
+  // never by the caller, never by order / Git recency / Plan digest alone / a
+  // second pointer.
   return resolveGenerationScopedLaneTip(projectRoot, laneTips, stageId, sliceId, readCurrentFacts);
 }
 
@@ -582,6 +638,7 @@ function resolveAcceptedGenerationTextBasis(
       if (binding.delivery_cycle_id !== laneBinding.delivery_cycle_id) continue;
       if (binding.accepted_plan_ref !== laneBinding.accepted_plan_ref) continue;
       if (binding.plan_digest !== laneBinding.plan_digest) continue;
+      if (binding.verification_result_ref !== laneBinding.verification_result_ref) continue;
       const head = tip.git_basis?.head;
       if (typeof head !== 'string' || head.length === 0) continue;
       heads.add(head);

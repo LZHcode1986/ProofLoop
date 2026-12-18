@@ -55,17 +55,18 @@ import {
   deriveAcceptedPlanJitReadSet,
   readAcceptedPlanExecutionGraph,
   readAcceptedPlanExecutionScopes,
+  readAcceptedPlanSliceObligationFingerprints,
 } from './accepted-plan-reader';
 import {
   describeReadySelection,
   renderReadySelection,
+  resolveSlicePrerequisitesInConsumerBasis,
   SuccessorBarrierError,
 } from '../execute/successor-barrier';
 import type { ReadySelectionDescription } from '../execute/successor-barrier';
 import type { ClassifySliceProofImpactInput } from '../execute/slice-proof-binding';
-import { deriveSliceProofImpact, SliceProofProjectionError } from '../execute/slice-proof-projection';
-import { EffectiveOutcomeError } from '../execute/effective-outcome';
-import { buildTaskFact, deriveNarrowCarrySliceConclusions } from '../execute/lane';
+import { deriveSharedSlicePrerequisiteInputs } from '../execute/stage-readiness';
+import { buildTaskFact } from '../execute/lane';
 import { resolveCurrentTaskStatus } from './task-status';
 import { MES_TASK_ID_RE } from './types';
 import type {
@@ -126,27 +127,6 @@ function requestGitBasis(event: MesSemanticEvent, eventKind: string): Record<str
  * keeps the EXISTING E2E-39 Case K minimal derivation byte-identically. The
  * derivation is read-only and never degrades an unprovable input to `unknown`.
  */
-function projectedReplanImpactFor(args: {
-  readonly gitRoot: string;
-  readonly facts: readonly MesFactEnvelope[];
-  readonly stageId: string;
-  readonly cycle: string;
-}): ClassifySliceProofImpactInput | undefined {
-  try {
-    return deriveSliceProofImpact({
-      gitRoot: args.gitRoot,
-      facts: args.facts,
-      stageId: args.stageId,
-      cycleId: args.cycle,
-    }).impact;
-  } catch (error) {
-    // An unprovable derivation (unreadable / digest-mismatched blob, unsupported
-    // marker, ambiguous relation) is NOT fabricated: the barrier keeps the
-    // EXISTING Case K minimal derivation and fails closed on its own terms.
-    if (error instanceof SliceProofProjectionError || error instanceof EffectiveOutcomeError) return undefined;
-    throw error;
-  }
-}
 
 /**
  * (S97-B-T01 / PO-S97-B-02 same-transaction currentness) The SAME projected
@@ -366,48 +346,59 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
   // barrier owner (which re-binds it to THIS lane Work and classifies it). An
   // unprovable derivation keeps the EXISTING E2E-39 Case K minimal derivation —
   // it is never fabricated here.
-  const projectedReplanImpact = projectedReplanImpactFor({
+  let fingerprints;
+  try {
+    fingerprints = readAcceptedPlanSliceObligationFingerprints({
+      gitRoot,
+      acceptedPlanRef: accepted_plan_ref,
+      expectedPlanDigest: plan_digest,
+      gitBasisHead,
+    });
+  } catch (error) {
+    materializeFail(
+      'binding-mismatch',
+      `semantic event ${eventKind} cannot read the accepted Plan Slice prerequisites for ${JSON.stringify(taskId)}: ${error instanceof Error ? error.message : String(error)} — no-write`,
+      eventKind,
+    );
+  }
+  const shared = deriveSharedSlicePrerequisiteInputs({
     gitRoot,
     facts: context.current,
     stageId,
-    cycle,
+    cycleId: cycle,
+    acceptedPlanRef: accepted_plan_ref,
+    acceptedPlanDigest: plan_digest,
+    fingerprints,
+    consumerBasis: { head: workBasis.head, worktree: workBasis.worktree },
   });
-  // (S97-B-T01 / PO-S97-B-02 same-transaction currentness) The accepted-Plan JIT
-  // derivation runs its OWN ready-selection + dependency-availability proof INSIDE
-  // this SAME transaction, so it must decide from the SAME Runtime-derived
-  // projected impact the ready-selection below decides from. The caller's raw
-  // `replan_impact` therefore never overrides the derived value: otherwise a
-  // materially revised producer Task's OLD-generation Result would still be read
-  // as its CURRENT result and the derivation would demand the successor (two
-  // currentness owners inside one transaction). When the derivation cannot prove
-  // the pairwise impact (no Plan revision / no direct predecessor) the caller's
-  // raw value keeps its existing carry behaviour byte-identically. The derived
-  // value is re-bound to THIS lane exactly as the barrier binds its own projection
-  // channel, because the derivation entry re-closes any supplied impact against
-  // the current lane relation.
+  const projectedReplanImpact = shared.projectedReplanImpact;
   const jitReplanImpact: unknown =
     projectedReplanImpact === undefined
       ? rawReplanImpact
       : laneBoundProjectedImpact(projectedReplanImpact, workId, workBasis);
-  // (S100-K-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 8 条,
-  // ADR-092) The ONE narrow-carry conclusion of THIS transaction: the SAME facts +
-  // the SAME exact digest-verified blobs + the SAME availability owner the Stage
-  // readiness judgement consumes, derived ONCE here because that leg reads the
-  // accepted Plan above this seam. Both the ready-selection AND the JIT
-  // dependency-evidence derivation consume it, so an older-generation outcome of
-  // a narrow-carried Slice is not blocked by an independently invalidated
-  // projection — caller zero input, no disposition rewrite, no second carry
-  // judgement.
-  const narrowCarriedSlices = [
-    ...deriveNarrowCarrySliceConclusions({
-      facts: context.current,
-      stageId,
-      gitRoot,
+  const narrowCarriedSlices = shared.narrowCarriedSlices;
+  if (!shared.plan.has_legacy_task_edges) {
+    const prerequisite = resolveSlicePrerequisitesInConsumerBasis({
+      sliceId,
+      plan: shared.plan,
+      durableFacts: context.current,
       acceptedPlanRef: accepted_plan_ref,
-      acceptedPlanDigest: plan_digest,
+      planDigest: plan_digest,
       consumerBasis: { head: workBasis.head, worktree: workBasis.worktree },
-    }),
-  ];
+      obligations: shared.obligations,
+      gitRoot,
+      replanImpact: rawReplanImpact as ClassifySliceProofImpactInput | undefined,
+      projectedReplanImpact,
+      narrowCarriedSlices,
+    });
+    if (!prerequisite.satisfied) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} Task ${JSON.stringify(taskId)} Slice prerequisite refused: ${prerequisite.detail ?? `Slice ${sliceId} prerequisites are not satisfied`} — no-write`,
+        eventKind,
+      );
+    }
+  }
   try {
     readySelection = describeReadySelection({
       sliceId,
@@ -424,7 +415,7 @@ export const taskStartHandler: MesSemanticEventHandler = (event, context): MesSe
         work_id: workId,
         git_basis: workBasis,
       },
-      taskObligations: graph.task_obligations,
+      taskObligations: shared.obligations,
       gitRoot,
       replanImpact: rawReplanImpact as ClassifySliceProofImpactInput | undefined,
       projectedReplanImpact,

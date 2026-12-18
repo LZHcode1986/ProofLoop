@@ -134,7 +134,13 @@ export type GitWorktreeErrorCode =
   | 'WORKTREE.REBUILD_STATE_MISMATCH'
   | 'WORKTREE.REBUILD_CONFLICT'
   | 'WORKTREE.REBUILD_EMPTY'
-  | 'WORKTREE.REBUILD_FAILED';
+  | 'WORKTREE.REBUILD_FAILED'
+  // (F7) The durable-side precondition of a Slice-lane `worktree remove`: the
+  // lane's currentness cannot be proven from the durable MES relation (an
+  // old-generation / unprovable Work attempt), so the canonical lane worktree is
+  // never removed on its behalf. It is a request/authorization refusal, not a
+  // Git failure, so it never reuses `WORKTREE.REMOVE_FAILED`.
+  | 'WORKTREE.REMOVE_INVALID';
 
 export class GitWorktreeError extends Error {
   public readonly code: GitWorktreeErrorCode;

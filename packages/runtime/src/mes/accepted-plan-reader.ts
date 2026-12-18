@@ -57,7 +57,10 @@ import {
 } from './cycle';
 import { MES_SLICE_ID_RE, MES_TASK_ID_RE } from './types';
 import {
+  buildSlicePrerequisitePlanProjection,
+  planTaskObligationsOf,
   resolveDependencyEvidenceInConsumerBasis,
+  resolveSlicePrerequisitesInConsumerBasis,
   selectNextReadyTask,
   SuccessorBarrierError,
 } from '../execute/successor-barrier';
@@ -3229,6 +3232,54 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
     );
   }
 
+  // (S133-B-T01) The SAME shared Slice-prerequisite construction / evaluator
+  // the readiness, work-item, lane.start and task.start entries consume.
+  const planFingerprints = readAcceptedPlanSliceObligationFingerprints({
+    gitRoot,
+    acceptedPlanRef,
+    expectedPlanDigest: planDigest,
+    gitBasisHead,
+  });
+  const planProjection = buildSlicePrerequisitePlanProjection(planFingerprints);
+  const planObligations = planTaskObligationsOf(planProjection);
+  if (!planProjection.has_legacy_task_edges) {
+    const prerequisite = resolveSlicePrerequisitesInConsumerBasis({
+      sliceId,
+      plan: planProjection,
+      durableFacts,
+      acceptedPlanRef,
+      planDigest,
+      consumerBasis: { head: workBasis.head, worktree: workBasis.worktree },
+      obligations: planObligations,
+      gitRoot,
+      replanImpact: replanImpact as ClassifySliceProofImpactInput | undefined,
+      projectedReplanImpact: replanImpact as ClassifySliceProofImpactInput | undefined,
+      ...(rawNarrowCarriedSlices === undefined
+        ? {}
+        : { narrowCarriedSlices: rawNarrowCarriedSlices as readonly string[] }),
+    });
+    if (!prerequisite.satisfied) {
+      materializeFail(
+        'binding-mismatch',
+        `accepted Plan → JIT derivation Task ${JSON.stringify(taskId)} Slice prerequisite refused: ${prerequisite.detail ?? `Slice ${sliceId} prerequisites are not satisfied`} — no JIT, no-write`,
+      );
+    }
+    const declaredPredecessors = [...new Set(planProjection.slices[sliceId]?.depends_on ?? [])];
+    if (declaredPredecessors.length > 0 && prerequisite.evidence_refs.length === 0) {
+      materializeFail(
+        'invalid-derived-fact',
+        `accepted Plan → JIT derivation Task ${JSON.stringify(taskId)} Slice ${JSON.stringify(sliceId)} declares predecessors ${JSON.stringify(declaredPredecessors)} but yields no re-readable prerequisite evidence ref — no JIT, no-write`,
+      );
+    }
+    for (const ref of prerequisite.evidence_refs) {
+      if (typeof ref !== 'string' || ref.length === 0) {
+        materializeFail(
+          'invalid-derived-fact',
+          `accepted Plan → JIT derivation Task ${JSON.stringify(taskId)} yielded a non-string Slice prerequisite evidence ref — no JIT, no-write`,
+        );
+      }
+    }
+  }
   // (6) first-ready order + dependency availability: the ONE successor-barrier
   // owner (`execute.task.start` uses the same call).
   const sliceTasks = graph.task_ids.filter((id) => id.slice(0, id.lastIndexOf('-')) === sliceId);
@@ -3257,7 +3308,7 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
         work_id: workId,
         git_basis: workBasis,
       },
-      taskObligations: graph.task_obligations,
+      taskObligations: planObligations,
       gitRoot,
       replanImpact,
       ...(rawNarrowCarriedSlices === undefined ? {} : { narrowCarriedSlices: rawNarrowCarriedSlices as readonly string[] }),
@@ -3308,11 +3359,12 @@ export function deriveAcceptedPlanJitReadSet(input: AcceptedPlanJitDerivationInp
         acceptedPlanRef,
         planDigest,
         consumerBasis: { head: workBasis.head, worktree: workBasis.worktree },
-        obligations: graph.task_obligations,
+        obligations: planObligations,
         gitRoot,
         replanImpact,
+        taskOrder: taskOrder.map((entry) => entry.taskId),
         ...(rawNarrowCarriedSlices === undefined ? {} : { narrowCarriedSlices: rawNarrowCarriedSlices as readonly string[] }),
-      });
+      }, { sliceId });
       if (!evidence.satisfied || evidence.evidence_refs.length === 0) {
         materializeFail(
           'invalid-derived-fact',

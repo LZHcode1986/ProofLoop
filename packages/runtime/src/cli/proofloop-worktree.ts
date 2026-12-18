@@ -29,12 +29,23 @@ import {
   rebuildGitWorktreeLane,
   removeGitWorktree,
   GitWorktreeError,
+  canonicalWorktreePath,
   type GitWorktreeRequest,
 } from '../git-worktree';
 // (S95-C-T01 / PO-S95-C-01, PO-S95-C-02) The durable half of the same-lane
 // rebuild precondition: the ACCEPTED exact conflict Finding is the ONE source of
 // the conflict tuple. The entry never accepts a caller-supplied target.
-import { assertLaneRebuildPrecondition } from '../mes/semantic-event-git';
+import {
+  assertLaneRebuildPrecondition,
+  type LaneRebuildPreconditionInput,
+} from '../mes/semantic-event-git';
+// (F7) The durable-side currentness owner of a lane removal: the ONE MES
+// snapshot read every precondition already uses, and the ONE existing history
+// classification (no second currentness resolver, no Evidence reader, no new
+// durable field).
+import { createMesSnapshotStore } from '../mes/store';
+import { classifyInvalidHistory } from '../mes/history-oracle';
+import type { MesFactEnvelope } from '../mes/types';
 import {
   errorEnvelope,
   okEnvelope,
@@ -56,6 +67,102 @@ function requestFromCli(request: CliRequestInput): GitWorktreeRequest {
     ...(request.hard_part_id !== undefined ? { hard_part_id: request.hard_part_id } : {}),
     ...(request.base_ref !== undefined ? { base_ref: request.base_ref } : {}),
   };
+}
+
+/**
+ * (F7) The durable-side precondition of ONE Slice-lane `worktree remove`.
+ *
+ * The canonical lane path (`.proofloop/worktrees/<stage>-<slice>`) is REUSED
+ * across accepted-Plan generations, so "remove the lane worktree" cannot name a
+ * generation by itself: whoever replays an OLD generation's cleanup calls
+ * exactly the same mechanical request as the current generation's own cleanup.
+ * The durable MES relation is therefore the only place that can tell the two
+ * apart, and this entry refuses the removal unless the lane IS provably the
+ * current one:
+ *
+ *   - the lane carries NO `work` fact at all → nothing about a generation can be
+ *     proven OR contradicted (the historical no-store / pre-lineage shape, and
+ *     the Prototype lane's shape) → the mechanical removal keeps its
+ *     pre-existing behaviour;
+ *   - the lane's ONLY Work attempts are non-authorizing under the existing
+ *     history classification (`relation-superseded` = a provably old
+ *     generation, `relation-invalid` = a misbound identity,
+ *     `relation-unverifiable` = a durable-only read set that cannot prove the
+ *     generation) → the semantic owner of this removal claim does not exist, so
+ *     the removal is a typed refusal and ZERO Git mutation happens (the lane
+ *     worktree of the current generation stays);
+ *   - more than one Work attempt of the lane is still authorizing → the lane's
+ *     current attempt is ambiguous, which never authorizes a removal.
+ *
+ * Only an EXACTLY ONE authorizing Work attempt passes. That is the same
+ * `classifyInvalidHistory` currentness the read side, the write gates and the
+ * other worktree preconditions consume — no second resolver, no Evidence read
+ * (so no Rule B / read-set-closure widening), no new durable field, and no new
+ * CLI parameter. An unreadable / unclassifiable relation is a typed refusal:
+ * a state that cannot be determined never authorizes a deletion.
+ */
+function assertSliceLaneRemovalAuthorized(
+  root: string,
+  stage: string,
+  slice: string,
+  canonicalPath: string,
+): void {
+  const laneLabel = `stage ${JSON.stringify(stage)} slice ${JSON.stringify(slice)} (${JSON.stringify(canonicalPath)})`;
+  let facts: readonly MesFactEnvelope[];
+  try {
+    facts = createMesSnapshotStore(root).read();
+  } catch (error) {
+    throw new GitWorktreeError(
+      'WORKTREE.REMOVE_INVALID',
+      `worktree remove of ${laneLabel} cannot read the durable MES relation at ${JSON.stringify(root)} (${errorMessage(
+        error,
+      )}) — an unreadable relation never authorizes a lane removal`,
+    );
+  }
+  const laneWorkFacts = facts.filter(
+    (fact) =>
+      fact.fact_kind === 'work' &&
+      fact.scope?.stage_id === stage &&
+      fact.scope?.slice_id === slice,
+  );
+  if (laneWorkFacts.length === 0) return;
+  let classification: ReturnType<typeof classifyInvalidHistory>;
+  try {
+    classification = classifyInvalidHistory(facts);
+  } catch (error) {
+    throw new GitWorktreeError(
+      'WORKTREE.REMOVE_INVALID',
+      `worktree remove of ${laneLabel} cannot classify the durable MES relation (${errorMessage(
+        error,
+      )}) — a lane whose currentness cannot be determined is never removed`,
+    );
+  }
+  const nonAuthorizing = new Set<string>([
+    ...classification.invalidFactIds,
+    ...classification.unverifiableFactIds,
+  ]);
+  const currentLaneWork = laneWorkFacts.filter((fact) => !nonAuthorizing.has(fact.fact_id));
+  if (currentLaneWork.length === 1) return;
+  if (currentLaneWork.length > 1) {
+    throw new GitWorktreeError(
+      'WORKTREE.REMOVE_INVALID',
+      `worktree remove of ${laneLabel} is ambiguous: ${currentLaneWork.length} authorizing Work attempts claim this lane (${currentLaneWork
+        .map((fact) => JSON.stringify(fact.fact_id))
+        .join(', ')}) — a lane with no unique current Work attempt never authorizes a removal`,
+    );
+  }
+  const reasonOf = (fact: MesFactEnvelope): string => {
+    if (classification.supersededFactIds.includes(fact.fact_id)) return 'relation-superseded';
+    if (classification.unverifiableFactIds.includes(fact.fact_id)) return 'relation-unverifiable';
+    if (classification.misboundFactIds.includes(fact.fact_id)) return 'relation-invalid';
+    return 'not-binding-critical';
+  };
+  throw new GitWorktreeError(
+    'WORKTREE.REMOVE_INVALID',
+    `worktree remove of ${laneLabel} is refused: the lane's Work attempt(s) ${laneWorkFacts
+      .map((fact) => `${JSON.stringify(fact.fact_id)} (${reasonOf(fact)})`)
+      .join(', ')} are not a CURRENT accepted-generation attempt, so no current semantic owner authorizes this removal — an OLD-generation / unprovable lane cleanup never removes the canonical lane worktree the current generation uses (zero Git mutation)`,
+  );
 }
 
 /**
@@ -131,11 +238,23 @@ export function collectWorktreeRequestShapeFindings(
   return findings;
 }
 
+/**
+ * (S133-D-T02 / PO-S133-D-02; contracts §4.7「Git 写前当前代核验（ADR-110）」)
+ * CLI-supplied read-only Planning assembly passed through as an opaque
+ * callback: only `cli/proofloop.ts` performs the bounded Rule-B read
+ * (STATIC-50 S4). Absent ⇒ the current accepted generation cannot be proven and
+ * `worktree rebuild` fails closed (WORKTREE.REBUILD_INVALID, zero Git write).
+ */
+export interface WorktreeEntryDeps {
+  readonly readCurrentFacts?: NonNullable<LaneRebuildPreconditionInput['readCurrentFacts']>;
+}
+
 /** Run one closed worktree operation and return the canonical CLI envelope. */
 export function runWorktreeDomain(
   root: string,
   command: CliCommand,
   request: CliRequestInput,
+  deps: WorktreeEntryDeps = {},
 ): CliEnvelope {
   const operation = command.operation;
   // (S94-E-T01 / PO-S94-E-01) The entry's OWN pre-Git shape layers come from the
@@ -187,6 +306,7 @@ export function runWorktreeDomain(
         stage,
         slice,
         conflict_finding_ref: conflictFindingRef,
+        ...(deps.readCurrentFacts === undefined ? {} : { readCurrentFacts: deps.readCurrentFacts }),
       });
     } catch (error) {
       if (error instanceof GitWorktreeError) {
@@ -240,7 +360,22 @@ export function runWorktreeDomain(
       if (request.hard_part_id !== undefined) {
         return okEnvelope(command, removeGitWorktree(root, { hard_part_id: request.hard_part_id }));
       }
-      return okEnvelope(command, removeGitWorktree(root, requestFromCli(request)));
+      const laneRequest = requestFromCli(request);
+      // (F7) The durable-side currentness precondition runs BEFORE any Git
+      // mutation: the canonical lane path is reused across accepted-Plan
+      // generations, so an old-generation / unprovable lane cleanup must never
+      // delete the worktree the CURRENT generation uses. The lane identity is
+      // validated first through the ONE canonical-path owner (same grammar and
+      // same typed code as the removal itself), so a malformed request keeps its
+      // pre-existing refusal.
+      const canonicalPath = canonicalWorktreePath(root, laneRequest);
+      assertSliceLaneRemovalAuthorized(
+        root,
+        laneRequest.stage as string,
+        laneRequest.slice as string,
+        canonicalPath,
+      );
+      return okEnvelope(command, removeGitWorktree(root, laneRequest));
     } catch (error) {
       if (error instanceof GitWorktreeError) {
         return errorEnvelope(command, error.code, error.message);

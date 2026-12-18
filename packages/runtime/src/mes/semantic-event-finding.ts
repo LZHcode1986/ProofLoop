@@ -70,6 +70,11 @@ import { canonicalCandidateRef } from '../git-boundary';
 // (S96-C-T01 / PO-S96-C-01) the ONE controlled-snapshot basis derivation of the
 // CV owner — the repair authorization gate never derives a second version.
 import { deriveControlledBasisVersion } from './semantic-event-cv';
+// (F3) The ONE existing "which accepted generation is current" owner
+// (`mes/binding`): the same tips/cohort algorithm every other handler consumes,
+// consumed READ-ONLY here — no second generation resolver and no second
+// evidence reader.
+import { acceptedGenerationBindingMatches, probeCurrentAcceptedGeneration } from './binding';
 
 /** The one Finding-disposition event kind. */
 export const FINDING_DISPOSITION_EVENT_KIND = 'finding.disposition';
@@ -133,7 +138,8 @@ function integratedCommitOfRepairRound(
       fact.git_subkind === 'integration' &&
       fact.candidate_ref === candidateRef &&
       (isPlainRecord(fact.scope) ? fact.scope.stage_id : undefined) === stageId &&
-      (isPlainRecord(fact.scope) ? fact.scope.slice_id : undefined) === sliceId,
+      (isPlainRecord(fact.scope) ? fact.scope.slice_id : undefined) === sliceId &&
+      acceptedGenerationBindingMatches(fact.plan_binding, round.work.plan_binding),
   );
   if (integrations.length !== 1) return undefined;
   const commit = integrations[0].commit_sha;
@@ -484,6 +490,86 @@ export const findingDispositionHandler: MesSemanticEventHandler = (
       durableDisposition !== undefined &&
       canonicalStringify(durableDisposition) === canonicalStringify(dispositionFact);
     if (!isExactReplay) {
+      // (F3) The finding's OWN accepted-Plan generation must BE the current
+      // accepted generation of its own (stage, delivery cycle).
+      //
+      // `resolveRepairAuthorizationRound` below proves that the finding's Work is
+      // the unique tip of its OWN Work lineage — and an OLD generation's attempt
+      // always remains the unique tip of its own (generation-keyed) lineage, so
+      // a lineage-tip proof alone can never see that the GENERATION was
+      // superseded. A repair authorization written for such a finding would only
+      // be caught much later, by the transaction's canonical exact-match (and a
+      // stale evidence binding can even make the OLD generation look canonical).
+      // The generation is therefore resolved HERE, through the ONE existing owner
+      // (`probeCurrentAcceptedGeneration`: the same chain-tip / cohort rule every
+      // other handler consumes — no second resolver, no second evidence reader),
+      // over the SAME handler context the round resolution reads.
+      const generationStage = sourceScope?.stage_id;
+      const generationCycle = sourceFinding.plan_binding?.delivery_cycle_id;
+      if (
+        typeof generationStage !== 'string' ||
+        generationStage.length === 0 ||
+        typeof generationCycle !== 'string' ||
+        generationCycle.length === 0
+      ) {
+        materializeFail(
+          'binding-mismatch',
+          `semantic event ${eventKind} refuses a NEW producer repair authorization: finding ${JSON.stringify(
+            sourceFinding.fact_id,
+          )} carries no accepted-Plan (stage, delivery cycle) generation identity, so its generation can never be proven current — an unprovable generation never authorizes a producer repair (no-write)`,
+          eventKind,
+        );
+      }
+      const currentGeneration = probeCurrentAcceptedGeneration(
+        eventKind,
+        context.current,
+        generationStage,
+        generationCycle,
+      );
+      if (currentGeneration === undefined) {
+        materializeFail(
+          'binding-mismatch',
+          `semantic event ${eventKind} refuses a NEW producer repair authorization: no current accepted Plan generation of stage ${JSON.stringify(
+            generationStage,
+          )} cycle ${JSON.stringify(
+            generationCycle,
+          )} can be resolved from the current relation, so finding ${JSON.stringify(
+            sourceFinding.fact_id,
+          )} (bound to accepted Plan ${JSON.stringify(
+            sourceFinding.plan_binding?.accepted_plan_ref,
+          )} / digest ${JSON.stringify(
+            sourceFinding.plan_binding?.plan_digest ?? null,
+          )}) can never be proven to belong to the current accepted generation — a SUPERSEDED or unprovable generation never authorizes a repair (no-write)`,
+          eventKind,
+        );
+      }
+      const findingBinding = sourceFinding.plan_binding;
+      const currentBinding = currentGeneration.plan_binding;
+      if (
+        findingBinding?.binding_stage !== 'accepted' ||
+        currentBinding?.binding_stage !== 'accepted' ||
+        !acceptedGenerationBindingMatches(findingBinding, currentBinding)
+      ) {
+        materializeFail(
+          'binding-mismatch',
+          `semantic event ${eventKind} refuses a NEW producer repair authorization: finding ${JSON.stringify(
+            sourceFinding.fact_id,
+          )} is bound to the accepted Plan generation ${JSON.stringify(
+            findingBinding?.binding_stage === 'accepted' ? findingBinding.accepted_plan_ref : null,
+          )}/${JSON.stringify(
+            findingBinding?.binding_stage === 'accepted' ? (findingBinding.plan_digest ?? null) : null,
+          )}, but the CURRENT accepted generation of stage ${JSON.stringify(
+            generationStage,
+          )} cycle ${JSON.stringify(
+            generationCycle,
+          )} is ${JSON.stringify(currentGeneration.fact_id)} binding ${JSON.stringify(
+            currentBinding?.binding_stage === 'accepted' ? currentBinding.accepted_plan_ref : null,
+          )}/${JSON.stringify(
+            currentBinding?.binding_stage === 'accepted' ? (currentBinding.plan_digest ?? null) : null,
+          )} — the finding belongs to a SUPERSEDED (non-current) generation, which never authorizes a repair (no-write)`,
+          eventKind,
+        );
+      }
       const resolution = resolveRepairAuthorizationRound({ facts: context.current, finding: sourceFinding });
       if (!resolution.ok) {
         materializeFail(

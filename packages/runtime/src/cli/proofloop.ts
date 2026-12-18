@@ -298,6 +298,39 @@ function mergeStatusFacts(
 }
 
 /**
+ * (S133-D-T01 / PO-S133-D-01; `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`
+ * 「Git 写前当前代核验（ADR-110）」) THE bounded CLI-side read-only Planning
+ * assembly of ONE already-proven target (stage, delivery_cycle_id) scope for
+ * the §4.7 Git pre-write checks (NORMAL `integration apply` now and `worktree
+ * rebuild` reuse). It reads ONLY that pair's controlled `planning` Evidence
+ * dir on the caller's controlled Git basis through the ONE exact reader, and
+ * merges the published Planning views with the SAME durable snapshot pass in
+ * memory. No cross-stage/cycle enumeration, no worktree discovery, no MES
+ * backfill — this CLI module stays the single consumer of the bounded read
+ * (STATIC-50 S4).
+ */
+function mergeTargetScopePlanningEvidence(
+  root: string,
+  durableFacts: readonly MesFactEnvelope[],
+  target: { readonly stage_id: string; readonly delivery_cycle_id: string },
+): readonly MesFactEnvelope[] {
+  const planning = readCyclePlanningEvidenceViews(
+    root,
+    () => readGitHead(root),
+    [target],
+    EVIDENCE_READ_AUTHORITY_REFS,
+  );
+  if (!planning.ok) {
+    throw new Error(
+      `cannot read the bounded planning evidence of target scope ${target.stage_id}/${target.delivery_cycle_id} (${planning.reason})`,
+    );
+  }
+  return planning.read.views.length === 0
+    ? durableFacts
+    : mergeEvidenceViews(durableFacts, planning.read.views);
+}
+
+/**
  * (S59-B-T01 / PO-S59-B-01; contracts §2.6.3) The closure-input scope ONE public
  * observation hands to every pure projection: the declared Evidence-derived
  * relation class, the observation address and the caller's ACTUAL durable read
@@ -3265,7 +3298,11 @@ export function proofloopCli(
       root,
       command,
       requestValidation.request,
-      withMainWriteSerialization(root, command, () => runIntegrationDomain(root, command, requestValidation.request)),
+      withMainWriteSerialization(root, command, () =>
+        runIntegrationDomain(root, command, requestValidation.request, {
+          readCurrentFacts: (durableFacts, target) =>
+            mergeTargetScopePlanningEvidence(root, durableFacts, target),
+        })),
     );
     emitEnvelope(envelope);
     return cliExitForEnvelope(envelope);
@@ -3280,7 +3317,10 @@ export function proofloopCli(
       root,
       command,
       requestValidation.request,
-      runWorktreeDomain(root, command, requestValidation.request),
+      runWorktreeDomain(root, command, requestValidation.request, {
+        readCurrentFacts: (durableFacts, target) =>
+          mergeTargetScopePlanningEvidence(root, durableFacts, target),
+      }),
     );
     emitEnvelope(envelope);
     return cliExitForEnvelope(envelope);

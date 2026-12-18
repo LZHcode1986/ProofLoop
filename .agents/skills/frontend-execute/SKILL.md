@@ -154,6 +154,7 @@ Keep product-specific simplicity when it already works. Refinement must not beco
 
 If `references/visual-quality.md` was loaded, apply its rules against the actual implemented surface, not as a preselected aesthetic.
 
+When adding or rearranging a primary work surface, walk the batch's most important user task from the real entry point. At the product-default and minimum supported window sizes, verify the first screen makes clear where the user is, what state they are in, and what to do next. After a triggered navigation or transition, check the landing state without manual pre-scrolling: the first meaningful control is visible, keyboard operation can continue from there, and the user can return directly. If secondary information crowds the first screen, collapse or defer it while keeping the existing color and component system.
 **Completion criterion:** no known material usability, consistency, responsiveness, or visual-intent defect remains from the bounded pass; any optional polish is left out of the completion claim.
 
 ### 6. Deliver

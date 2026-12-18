@@ -23,7 +23,6 @@ import type {
 import {
   validateMesFactBinding,
   isCanonicalRootRelativeRef,
-  resolvePlanTextBasisHead,
   resolveAcceptedGenerationCycle,
 } from '../mes/binding';
 import { isCanonicalWorktreeIdentity } from '../git-worktree';
@@ -73,7 +72,11 @@ import {
   SliceProofBindingError,
   type ClassifySliceProofImpactInput,
 } from './slice-proof-binding';
-import { deriveSliceProofImpact, SliceProofProjectionError } from './slice-proof-projection';
+import {
+  deriveSliceProofImpact,
+  resolveAcceptedGenerationBasisHead,
+  SliceProofProjectionError,
+} from './slice-proof-projection';
 
 /** Closed lane milestone names. */
 export const LANE_MILESTONES = [
@@ -949,13 +952,52 @@ function taskSliceOf(taskId: string): string {
   return taskId.slice(0, taskId.lastIndexOf('-'));
 }
 
+
+/** Exact accepted-generation lookup key: plan ref + digest + verification_result_ref. */
+function generationBindingKey(ref: string, digest: string, verificationResultRef: string | undefined): string {
+  return `${ref}\u0000${digest}\u0000${verificationResultRef ?? ''}`;
+}
+
+interface GenerationKeyParts {
+  readonly ref: string;
+  readonly digest: string;
+  readonly verificationResultRef: string | undefined;
+}
+
+function generationKeyParts(key: string): GenerationKeyParts {
+  const parts = key.split('\u0000');
+  return { ref: parts[0] ?? '', digest: parts[1] ?? '', verificationResultRef: parts[2] === undefined || parts[2].length === 0 ? undefined : parts[2] };
+}
+
+function acceptedBindingVerificationRef(binding: { readonly verification_result_ref?: string }): string | undefined {
+  const value = binding.verification_result_ref;
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 /**
- * Order-independent identity tuple of ONE accepted Plan binding. Coexisting
- * current / historical generations of the same Slice are compared as a COHORT
- * of exact tuples — never by insertion order or newest-wins.
+ * Match one integration-cohort key against a resolved generation identity.
+ * A resolved/current accepted chain is matched EXACTLY (including
+ * verification_result_ref) so same-summary generations never collapse; the
+ * legacy unresolved-chain fallback keeps the pre-existing content-identity match.
  */
-function planBindingKey(ref: string, digest: string): string {
-  return `${ref}\u0000${digest}`;
+function cohortKeyMatchesGeneration(
+  cohortKey: string,
+  identity: { readonly planRef: string; readonly planDigest: string; readonly verificationResultRef?: string },
+  exact: boolean,
+): boolean {
+  const parts = generationKeyParts(cohortKey);
+  if (parts.ref !== identity.planRef || parts.digest !== identity.planDigest) return false;
+  if (!exact) return true;
+  return parts.verificationResultRef === (identity.verificationResultRef ?? undefined);
+}
+
+/** Exact verification identity is required only when the chain has >1 generation sharing the Plan ref+digest. */
+function generationMatchNeedsExact(
+  generations: readonly { readonly planRef: string; readonly planDigest: string }[],
+  planRef: string,
+  planDigest: string,
+): boolean {
+  return generations.filter((generation) => generation.planRef === planRef && generation.planDigest === planDigest).length > 1;
 }
 
 /**
@@ -1196,7 +1238,7 @@ function orderedIntegrationPlanDigests(
     const binding = fact.plan_binding;
     if (binding === undefined || binding.binding_stage !== 'accepted') continue;
     if (typeof binding.accepted_plan_ref !== 'string' || typeof binding.plan_digest !== 'string') continue;
-    if (!cohort.has(planBindingKey(binding.accepted_plan_ref, binding.plan_digest))) continue;
+    if (!cohort.has(generationBindingKey(binding.accepted_plan_ref, binding.plan_digest, acceptedBindingVerificationRef(binding)))) continue;
     if (!digests.includes(binding.plan_digest)) digests.push(binding.plan_digest);
   }
   return digests;
@@ -1210,6 +1252,7 @@ function orderedIntegrationPlanDigests(
 interface NarrowCarryCurrentGeneration {
   readonly planRef: string;
   readonly planDigest: string;
+  readonly verificationResultRef?: string;
   readonly basisHead: string | undefined;
 }
 
@@ -1240,9 +1283,9 @@ function resolveNarrowCarryLeg(input: {
   if (current.basisHead === undefined) {
     return notApplicableToAll('the current accepted generation has no unique Plan-text Git basis in its own (stage, cycle) plan_acceptance relation, so the current generation blob has no read basis');
   }
-  const olderGenerations = new Map<string, { readonly planRef: string; readonly planDigest: string }>();
+  const olderGenerations = new Map<string, PlanSuccession['generations'][number]>();
   for (const generation of succession.generations.slice(1)) {
-    olderGenerations.set(planBindingKey(generation.planRef, generation.planDigest), generation);
+    olderGenerations.set(generationBindingKey(generation.planRef, generation.planDigest, generation.verificationResultRef), generation);
   }
   if (olderGenerations.size === 0) {
     return notApplicableToAll('the current accepted Plan generation has no strictly older generation in the durable plan_acceptance chain');
@@ -1303,7 +1346,9 @@ function resolveNarrowCarryLeg(input: {
     let detail: string | undefined;
     const factBoundFingerprints: AcceptedPlanSliceObligationFingerprint[] = [];
     for (const key of cohort) {
-      const [planRef, planDigest] = key.split('\u0000');
+      const parts = generationKeyParts(key);
+      const planRef = parts.ref;
+      const planDigest = parts.digest;
       const generation = olderGenerations.get(key);
       if (generation === undefined) {
         detail = `the integration fact binding ${JSON.stringify(planRef)} / ${JSON.stringify(planDigest)} is NOT a strictly older generation of the same (stage, cycle) accepted-Plan succession chain`;
@@ -1315,7 +1360,7 @@ function resolveNarrowCarryLeg(input: {
           `the fact-bound accepted generation (${generation.planRef} / ${generation.planDigest})`,
           generation.planRef,
           generation.planDigest,
-          resolvePlanTextBasisHead(input.facts, stageId, generation.planRef, generation.planDigest),
+          resolveAcceptedGenerationBasisHead(input.facts, stageId, generation),
         );
         generationFingerprints.set(key, fingerprints);
       }
@@ -1454,12 +1499,6 @@ function deriveNarrowCarryReadObservations(input: {
   /** The bounded-reader exact-blob provenance of the CURRENT accepted generation. */
   readonly basisHead: string | undefined;
 }): readonly NarrowCarrySliceObservation[] {
-  const historicalCohorts = collectHistoricalIntegrationCohorts(
-    input.facts,
-    input.stageId,
-    planBindingKey(input.acceptedPlanRef, input.acceptedPlanDigest),
-  );
-  if (historicalCohorts.size === 0) return [];
   let succession: PlanSuccession;
   try {
     succession = resolvePlanSuccession(input.facts, {
@@ -1469,11 +1508,31 @@ function deriveNarrowCarryReadObservations(input: {
   } catch {
     return [];
   }
+  if (!succession.currentResolved) return [];
+  const currentGeneration = succession.generations[0];
+  if (currentGeneration === undefined) return [];
+  const currentIdentity = {
+    planRef: input.acceptedPlanRef,
+    planDigest: input.acceptedPlanDigest,
+    verificationResultRef: currentGeneration.verificationResultRef,
+  };
+  const historicalCohorts = collectHistoricalIntegrationCohorts(
+    input.facts,
+    input.stageId,
+    currentIdentity,
+    generationMatchNeedsExact(succession.generations, currentIdentity.planRef, currentIdentity.planDigest),
+  );
+  if (historicalCohorts.size === 0) return [];
+  const currentBasisHead =
+    input.basisHead ?? resolveAcceptedGenerationBasisHead(input.facts, input.stageId, currentGeneration);
   const resolution = resolveNarrowCarryLeg({
     current: {
-      planRef: input.acceptedPlanRef,
-      planDigest: input.acceptedPlanDigest,
-      basisHead: input.basisHead,
+      planRef: currentIdentity.planRef,
+      planDigest: currentIdentity.planDigest,
+      ...(currentIdentity.verificationResultRef !== undefined
+        ? { verificationResultRef: currentIdentity.verificationResultRef }
+        : {}),
+      basisHead: currentBasisHead,
     },
     succession,
     facts: input.facts,
@@ -1512,12 +1571,6 @@ export function deriveNarrowCarrySliceConclusions(input: {
   readonly acceptedPlanDigest: string;
   readonly consumerBasis: { readonly head: string; readonly worktree: string } | undefined;
 }): ReadonlySet<string> {
-  const historicalCohorts = collectHistoricalIntegrationCohorts(
-    input.facts,
-    input.stageId,
-    planBindingKey(input.acceptedPlanRef, input.acceptedPlanDigest),
-  );
-  if (historicalCohorts.size === 0) return new Set<string>();
   let succession: PlanSuccession;
   try {
     succession = resolvePlanSuccession(input.facts, {
@@ -1527,11 +1580,29 @@ export function deriveNarrowCarrySliceConclusions(input: {
   } catch {
     return new Set<string>();
   }
+  if (!succession.currentResolved) return new Set<string>();
+  const currentGeneration = succession.generations[0];
+  if (currentGeneration === undefined) return new Set<string>();
+  const currentIdentity = {
+    planRef: input.acceptedPlanRef,
+    planDigest: input.acceptedPlanDigest,
+    verificationResultRef: currentGeneration.verificationResultRef,
+  };
+  const historicalCohorts = collectHistoricalIntegrationCohorts(
+    input.facts,
+    input.stageId,
+    currentIdentity,
+    generationMatchNeedsExact(succession.generations, currentIdentity.planRef, currentIdentity.planDigest),
+  );
+  if (historicalCohorts.size === 0) return new Set<string>();
   const resolution = resolveNarrowCarryLeg({
     current: {
-      planRef: input.acceptedPlanRef,
-      planDigest: input.acceptedPlanDigest,
-      basisHead: resolvePlanTextBasisHead(input.facts, input.stageId, input.acceptedPlanRef, input.acceptedPlanDigest),
+      planRef: currentIdentity.planRef,
+      planDigest: currentIdentity.planDigest,
+      ...(currentIdentity.verificationResultRef !== undefined
+        ? { verificationResultRef: currentIdentity.verificationResultRef }
+        : {}),
+      basisHead: resolveAcceptedGenerationBasisHead(input.facts, input.stageId, currentGeneration),
     },
     succession,
     facts: input.facts,
@@ -1575,7 +1646,8 @@ function integratedConsumerBasis(
 function collectHistoricalIntegrationCohorts(
   facts: readonly MesFactEnvelope[],
   stageId: string,
-  currentKey: string,
+  currentIdentity: { readonly planRef: string; readonly planDigest: string; readonly verificationResultRef?: string },
+  exactCurrentMatch: boolean,
 ): ReadonlyMap<string, ReadonlySet<string>> {
   const integrationCohort = new Map<string, Set<string>>();
   for (const raw of facts) {
@@ -1596,16 +1668,23 @@ function collectHistoricalIntegrationCohorts(
     if (binding === undefined || binding.binding_stage !== 'accepted') continue;
     if (typeof binding.accepted_plan_ref !== 'string' || typeof binding.plan_digest !== 'string') continue;
     const cohort = integrationCohort.get(sliceId) ?? new Set<string>();
-    cohort.add(planBindingKey(binding.accepted_plan_ref, binding.plan_digest));
+    cohort.add(
+      generationBindingKey(
+        binding.accepted_plan_ref,
+        binding.plan_digest,
+        acceptedBindingVerificationRef(binding),
+      ),
+    );
     integrationCohort.set(sliceId, cohort);
   }
   const historicalCohorts = new Map<string, ReadonlySet<string>>();
   for (const [sliceId, cohort] of integrationCohort) {
-    if (!cohort.has(currentKey)) historicalCohorts.set(sliceId, cohort);
+    if (![...cohort].some((key) => cohortKeyMatchesGeneration(key, currentIdentity, exactCurrentMatch))) {
+      historicalCohorts.set(sliceId, cohort);
+    }
   }
   return historicalCohorts;
 }
-
 
 /**
  * (S98-B-T01 / `tech-spec/contracts.md#/entities/narrow-carry-leg` 第 7 条)
@@ -1796,10 +1875,10 @@ function resolveHistoricalIntegrations(
     throw error;
   }
 
-  const previousKey = planBindingKey(
-    typeof previous.plan_ref === 'string' ? previous.plan_ref : '',
-    typeof previous.plan_digest === 'string' ? previous.plan_digest : '',
-  );
+  const previousIdentity = {
+    planRef: typeof previous.plan_ref === 'string' ? previous.plan_ref : '',
+    planDigest: typeof previous.plan_digest === 'string' ? previous.plan_digest : '',
+  };
   // (S43-A-T03 / multi-generation cohorts) ONE Stage may legitimately carry
   // historical integration cohorts bound to DIFFERENT older accepted
   // generations (Slice A integrated at G7, Slice B re-integrated at G8 while
@@ -1820,16 +1899,32 @@ function resolveHistoricalIntegrations(
   // fail-closed refusal with the unchanged message. No N-way impact array, no
   // newest-wins, no array / timestamp / Git-recency tie-break: membership in
   // the succession chain is the only explainability criterion.
-  const explainableGenerationKeys = new Set<string>();
-  if (succession.currentResolved) {
-    for (const generation of succession.generations.slice(1)) {
-      explainableGenerationKeys.add(planBindingKey(generation.planRef, generation.planDigest));
-    }
-  } else {
-    explainableGenerationKeys.add(previousKey);
-  }
+  const explainableGenerations: Array<{
+    readonly planRef: string;
+    readonly planDigest: string;
+    readonly verificationResultRef?: string;
+  }> = succession.currentResolved
+    ? succession.generations.slice(1).map((generation) => ({
+        planRef: generation.planRef,
+        planDigest: generation.planDigest,
+        ...(generation.verificationResultRef !== undefined
+          ? { verificationResultRef: generation.verificationResultRef }
+          : {}),
+      }))
+    : [previousIdentity];
   for (const [sliceId, cohort] of historicalCohorts) {
-    if (![...cohort].some((key) => explainableGenerationKeys.has(key))) {
+    if (
+      ![...cohort].some((key) =>
+        explainableGenerations.some((generation) =>
+          cohortKeyMatchesGeneration(
+            key,
+            generation,
+            succession.currentResolved &&
+              generationMatchNeedsExact(explainableGenerations, generation.planRef, generation.planDigest),
+          ),
+        ),
+      )
+    ) {
       laneFail('RESULT_BINDING_MISMATCH', `execution_milestone.replanImpact.previous accepted Plan generation does not explain the historical integration Git fact(s) of ${sliceId} (previous.plan_ref / previous.plan_digest must be the generation those facts bind)`);
     }
   }
@@ -2414,7 +2509,7 @@ function evaluateExecutionReadiness(value: unknown): ExecutionReadinessView {
       laneFail('RESULT_BINDING_MISMATCH', `execution_milestone integration Git fact for ${scope.sliceId} does not bind an accepted Plan ref + digest`);
     }
     const cohort = integrationCohort.get(scope.sliceId) ?? new Set<string>();
-    cohort.add(planBindingKey(ref, digest));
+    cohort.add(generationBindingKey(ref, digest, typeof planBinding?.verification_result_ref === 'string' && planBinding.verification_result_ref.length > 0 ? planBinding.verification_result_ref : undefined));
     integrationCohort.set(scope.sliceId, cohort);
   }
   /**
@@ -2451,10 +2546,20 @@ function evaluateExecutionReadiness(value: unknown): ExecutionReadinessView {
   if (graph === undefined) {
     for (const sliceId of integrationCohort.keys()) integrated.add(sliceId);
   } else {
-    const currentKey = planBindingKey(graph.accepted_plan_ref, graph.accepted_plan_digest);
+    const exactCurrent =
+      succession?.currentResolved === true &&
+      generationMatchNeedsExact(succession.generations, graph.accepted_plan_ref, graph.accepted_plan_digest);
+    const currentIdentity = {
+      planRef: graph.accepted_plan_ref,
+      planDigest: graph.accepted_plan_digest,
+      verificationResultRef: succession?.currentResolved ? succession.generations[0]?.verificationResultRef : undefined,
+    };
     for (const [sliceId, cohort] of integrationCohort) {
-      if (cohort.has(currentKey)) integrated.add(sliceId);
-      else historicalCohorts.set(sliceId, cohort);
+      if ([...cohort].some((key) => cohortKeyMatchesGeneration(key, currentIdentity, exactCurrent))) {
+        integrated.add(sliceId);
+      } else {
+        historicalCohorts.set(sliceId, cohort);
+      }
     }
   }
 
@@ -2474,6 +2579,9 @@ function evaluateExecutionReadiness(value: unknown): ExecutionReadinessView {
           current: {
             planRef: graph.accepted_plan_ref,
             planDigest: graph.accepted_plan_digest,
+            ...(succession?.currentResolved && succession.generations[0]?.verificationResultRef !== undefined
+              ? { verificationResultRef: succession.generations[0].verificationResultRef }
+              : {}),
             basisHead: readAcceptedPlanReaderProvenance(graph)?.git_basis_head,
           },
           succession,

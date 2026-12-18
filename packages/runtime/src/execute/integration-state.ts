@@ -22,7 +22,13 @@ import type {
   MesGitBasis,
   MesPlanBinding,
 } from '../mes/types';
-import { isCanonicalRootRelativeRef, resolveWorkLineageTips } from '../mes/binding';
+import {
+  isCanonicalRootRelativeRef,
+  isCycleBearingPlanAcceptanceGeneration,
+  resolvePlanAcceptanceGenerationTips,
+  resolveWorkLineageTips,
+  workLineageKeyOf,
+} from '../mes/binding';
 // (S95-C-T01 / PO-S95-C-01) the readable-but-non-authorizing conflict closure
 // lives in the invalid-history oracle (the ONE readability-vs-authority seam).
 import { isIntegrationConflictFinding } from '../mes/history-oracle';
@@ -922,6 +928,21 @@ function evidenceValueOf(evidence: readonly string[], field: string): string | u
 }
 
 /**
+ * The generation-critical identity of ONE accepted Plan binding: accepted Plan
+ * ref + exact Plan digest + delivery cycle + the planning verification result
+ * that names the generation. `undefined` when the binding is not a complete
+ * accepted-generation binding (candidate / legacy / missing member).
+ */
+function acceptedGenerationIdentity(binding: MesPlanBinding | undefined): string | undefined {
+  if (binding === undefined || binding.binding_stage !== 'accepted') return undefined;
+  const planRef = typeof binding.accepted_plan_ref === 'string' ? binding.accepted_plan_ref : '';
+  const digest = typeof binding.plan_digest === 'string' ? binding.plan_digest : '';
+  const cycle = typeof binding.delivery_cycle_id === 'string' ? binding.delivery_cycle_id : '';
+  if (planRef.length === 0 || digest.length === 0 || cycle.length === 0) return undefined;
+  return canonicalStringify([planRef, digest, cycle, binding.verification_result_ref ?? null]);
+}
+
+/**
  * (S95-C-T01 / PO-S95-C-02, PO-S95-C-03) The EXACT conflict tuple the same-lane
  * rebuild is authorized by, resolved from the ONE durable conflict Finding the
  * Brain already accepted — never from a caller-supplied tuple.
@@ -999,37 +1020,115 @@ export function resolveConflictRebuildBasis(
       )} has no ACCEPTED disposition — the old attempt's write and queue eligibility is only closed by the Brain's acceptance, no-write`,
     );
   }
-  const tips = resolveWorkLineageTips(facts);
-  if (!tips.ok) {
-    stateFail('RESULT_BINDING_MISMATCH', `cannot resolve the current Work lineage tips (${tips.error}) — no-write`);
+  // (S134 / PO-S95-C-02 generation-scoped lane tip) The rebuild subject is the
+  // conflict Finding's OWN Work attempt, and that attempt is generation-scoped:
+  // `workLineageKeyOf` (the ONE lineage owner) composes
+  // (stage, slice, delivery cycle, accepted-generation verification result).
+  // A Work attempt of an OLD / superseded accepted generation is a DIFFERENT
+  // lineage that keeps its own tip forever
+  // (.agents/contracts/brain/automation/execution.md#/entities/work-attempt-currentness)
+  // — it never competes with the Finding's lineage for "the current lane tip".
+  const works = facts.filter((fact) => fact.fact_kind === 'work' && fact.work_id === workId);
+  if (works.length !== 1) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `the conflict Finding ${JSON.stringify(finding.fact_id)} names Work ${JSON.stringify(
+        workId,
+      )}, which resolves to ${works.length} durable Work fact(s) — no-write`,
+    );
   }
-  const laneWork = facts.filter(
-    (fact) =>
-      fact.fact_kind === 'work' &&
-      fact.scope?.stage_id === input.stage &&
-      fact.scope?.slice_id === input.slice &&
-      fact.scope?.task_id === undefined,
-  );
-  const laneTipIds = new Set(
-    tips.tips
-      .filter(
-        (fact) =>
-          fact.fact_kind === 'work' &&
-          fact.scope?.stage_id === input.stage &&
-          fact.scope?.slice_id === input.slice &&
-          fact.scope?.task_id === undefined,
-      )
-      .map((fact) => String(fact.work_id)),
-  );
-  if (laneWork.length === 0 || laneTipIds.size !== 1 || !laneTipIds.has(workId)) {
+  const work = works[0];
+  if (
+    work.scope?.stage_id !== input.stage ||
+    work.scope?.slice_id !== input.slice ||
+    work.scope?.task_id !== undefined
+  ) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `the conflict Finding's Work attempt ${JSON.stringify(workId)} is bound to stage ${JSON.stringify(
+        work.scope?.stage_id,
+      )} slice ${JSON.stringify(work.scope?.slice_id)}, not this lane ${JSON.stringify(input.stage)} / ${JSON.stringify(
+        input.slice,
+      )} — a foreign Work attempt never authorizes a rebuild, no-write`,
+    );
+  }
+  const lineageKey = workLineageKeyOf(work);
+  const generation = acceptedGenerationIdentity(work.plan_binding);
+  if (lineageKey === undefined || generation === undefined) {
     stateFail(
       'RESULT_BINDING_MISMATCH',
       `the conflict Finding's Work attempt ${JSON.stringify(
         workId,
-      )} is not the unique current tip of the lane (current tips: ${[...laneTipIds]
-        .map((id) => JSON.stringify(id))
+      )} carries no complete accepted Plan generation binding (accepted Plan ref / Plan digest / delivery cycle), so its Work lineage cannot be proven — no-write`,
+    );
+  }
+  // The Finding and its Work attempt must name the SAME accepted generation: a
+  // Finding recorded under another / superseded generation never authorizes
+  // this Work attempt's rebuild.
+  if (acceptedGenerationIdentity(finding.plan_binding) !== generation) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `the conflict Finding ${JSON.stringify(
+        finding.fact_id,
+      )} is not bound to the accepted Plan generation of its Work attempt ${JSON.stringify(
+        workId,
+      )} — a finding of an old / superseded generation never authorizes a rebuild, no-write`,
+    );
+  }
+  // When the accepted-generation succession relation is present in the read
+  // set, the Work must be the CURRENT accepted generation's attempt: an old
+  // generation stays a readable lineage tip but never authorizes today's lane.
+  const acceptedGenerations = resolvePlanAcceptanceGenerationTips(facts);
+  if (!acceptedGenerations.ok) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `cannot resolve the current accepted Plan generation tips (${acceptedGenerations.error}) — no-write`,
+    );
+  }
+  const laneGenerations = acceptedGenerations.tips.filter(
+    (fact) =>
+      isCycleBearingPlanAcceptanceGeneration(fact) &&
+      fact.scope?.stage_id === input.stage &&
+      fact.plan_binding?.delivery_cycle_id === work.plan_binding?.delivery_cycle_id,
+  );
+  if (laneGenerations.length > 1) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `stage ${JSON.stringify(input.stage)} cycle ${JSON.stringify(
+        work.plan_binding?.delivery_cycle_id,
+      )} carries ${laneGenerations.length} current accepted Plan generations (${laneGenerations
+        .map((fact) => JSON.stringify(fact.fact_id))
         .sort()
-        .join(', ') || 'none'}) — an old or foreign attempt never authorizes a rebuild, no-write`,
+        .join(', ')}) — the rebuild's accepted generation is not unique, no-write`,
+    );
+  }
+  if (
+    laneGenerations.length === 1 &&
+    acceptedGenerationIdentity(laneGenerations[0].plan_binding) !== generation
+  ) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `the conflict Finding's Work attempt ${JSON.stringify(
+        workId,
+      )} belongs to a superseded accepted Plan generation, not the current generation ${JSON.stringify(
+        laneGenerations[0].fact_id,
+      )} — an old generation's Work never authorizes the current lane rebuild, no-write`,
+    );
+  }
+  const tips = resolveWorkLineageTips(facts);
+  if (!tips.ok) {
+    stateFail('RESULT_BINDING_MISMATCH', `cannot resolve the current Work lineage tips (${tips.error}) — no-write`);
+  }
+  const lineageTips = tips.tips.filter((fact) => workLineageKeyOf(fact) === lineageKey);
+  if (lineageTips.length !== 1 || lineageTips[0].fact_id !== work.fact_id) {
+    stateFail(
+      'RESULT_BINDING_MISMATCH',
+      `the conflict Finding's Work attempt ${JSON.stringify(
+        workId,
+      )} is not the unique current tip of its Work lineage (current tips: ${lineageTips
+        .map((fact) => JSON.stringify(String(fact.work_id)))
+        .sort()
+        .join(', ') || 'none'}) — a superseded attempt never authorizes a rebuild, no-write`,
     );
   }
   const evidence = finding.finding_evidence_refs ?? [];

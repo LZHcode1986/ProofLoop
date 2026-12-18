@@ -1119,7 +1119,8 @@ export function assertNoTargetStageReview(root: string, stage: string): void {
  * ref / closed git_basis); this operation-layer check COMPLETES it with the
  * target Stage, the exact `delivery/stages/<stage>/plan.md` accepted Plan path,
  * the unique identity hit, the existing history classification's
- * `invalidFactIds` / `supersededFactIds` exclusion, the no-Review scan, and the
+ * `invalidFactIds` / `supersededFactIds` exclusion (plus, for a cycle-bearing
+ * support, the `unverifiableFactIds` exclusion), the no-Review scan, and the
  * exact cycle equivalence. `predicate === true` alone is therefore never
  * sufficient.
  */
@@ -1195,6 +1196,18 @@ export function verifyLegacyStageAcceptanceBasis(
   }
   // The EXISTING currentness owner decides: a relation-invalid OR superseded
   // support is not the current generation and never authorizes this call.
+  //
+  // (F5) A CYCLE-BEARING support whose own accepted relation is
+  // `relation-unverifiable` is equally non-authorizing: "the relation cannot be
+  // proven from the current durable set" is never promoted to "valid current
+  // generation". That is exactly the durable-only read-set shape in which the
+  // Planning PA/PVR carriers of a (stage, cycle) live outside the durable MES
+  // relation: an OLD-generation support then has no generation chain to be
+  // measured against, and consuming it as current authorization would let a
+  // superseded Stage support authorize this call. A NO-CYCLE legacy support
+  // keeps its frozen S04 / S05-C / S06-A semantics — it never carried a
+  // generation relation to prove, and it is the historical shape this endpoint
+  // exists for.
   let oracle: ReturnType<typeof classifyInvalidHistory>;
   try {
     oracle = classifyInvalidHistory(facts);
@@ -1206,14 +1219,26 @@ export function verifyLegacyStageAcceptanceBasis(
       }`,
     );
   }
-  if (oracle.invalidFactIds.includes(support.fact_id) || oracle.supersededFactIds.includes(support.fact_id)) {
+  const supportCycleForCurrentness = support.plan_binding?.delivery_cycle_id;
+  const supportIsCycleBearing =
+    typeof supportCycleForCurrentness === 'string' && supportCycleForCurrentness.length > 0;
+  const nonCurrentClassification: 'relation-invalid' | 'relation-superseded' | 'relation-unverifiable' | undefined =
+    oracle.supersededFactIds.includes(support.fact_id)
+      ? 'relation-superseded'
+      : oracle.invalidFactIds.includes(support.fact_id)
+        ? 'relation-invalid'
+        : oracle.unverifiableFactIds.includes(support.fact_id)
+          ? 'relation-unverifiable'
+          : undefined;
+  if (
+    nonCurrentClassification !== undefined &&
+    (nonCurrentClassification !== 'relation-unverifiable' || supportIsCycleBearing)
+  ) {
     fail(
       'STAGE_OPERATION_AUTHORIZATION.LEGACY_SUPPORT_INVALID',
       `the declared legacy acceptance fact ${JSON.stringify(
         support.fact_id,
-      )} is not the CURRENT accepted generation (existing classification: ${
-        oracle.supersededFactIds.includes(support.fact_id) ? 'relation-superseded' : 'relation-invalid'
-      }) — the historical classifier is reused, never re-implemented or bypassed`,
+      )} is not the CURRENT accepted generation (existing classification: ${nonCurrentClassification}) — the historical classifier is reused, never re-implemented or bypassed, and a cycle-bearing support whose own accepted relation cannot be verified is never treated as a valid current authorization`,
     );
   }
   // The no-Review proof (three roots, all enumerated).

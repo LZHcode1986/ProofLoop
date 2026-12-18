@@ -306,6 +306,11 @@ export interface DependencyAvailabilityInput {
    * narrow-carry conclusion as `SuccessorBarrierInput.narrowCarriedSlices`.
    */
   readonly narrowCarriedSlices?: readonly string[];
+  /**
+   * (S133-B T02 repair) Accepted declared Task order of the current Slice;
+   * consumed only by the same-Work cumulative later-accepted supersession proof.
+   */
+  readonly taskOrder?: readonly string[];
 }
 
 /**
@@ -729,7 +734,7 @@ function isSupersededByLaterAcceptedResult(
     const produced = candidateOutputs.some((candidateOutput) => {
       if (candidateOutput.workId === undefined) return false;
       if (candidateOutput.planRef === undefined || candidateOutput.planDigest === undefined) return false;
-      if (candidateOutput.planRef !== candidate.planRef || candidateOutput.planDigest !== candidate.planDigest) return false;
+      if (!sameProducerProvenance(candidate, candidateOutput)) return false;
       if (candidateOutput.workId !== candidate.workId) {
         if (!isSuccessorWorkOfPublishedOutput(workLineage, candidateOutput.workId, candidate.workId)) return false;
       }
@@ -747,6 +752,48 @@ function isSupersededByLaterAcceptedResult(
     return true;
   });
 }
+/**
+ * (S133-B T02 repair) Cumulative same-Work / same-Slice later accepted output
+ * supersession. Inside ONE Work's shared cumulative worktree (contract §4.1
+ * `Slice 内`), a later accepted Task may edit the same file; the earlier Task's
+ * acceptance-time bytes legitimately change. This proof is ADDITIONAL and
+ * fail-closed: the later Result must be an effective current acceptance of a
+ * LATER Task in the accepted declaration order, in the SAME Slice and SAME Work
+ * (canonical lineage alias) and SAME accepted-Plan generation, and the ACTUAL
+ * consumer worktree bytes must equal that later Result's durable content anchor.
+ * It authorizes no publication, no foreign Work, no deletion and no arbitrary
+ * overwrite: any other change stays unavailable/unproven under the existing
+ * owner.
+ */
+function isSupersededByLaterSameWorkAcceptedResult(
+  record: EffectiveOutcome,
+  worktreeRoot: string,
+  file: string,
+  anchor: string | null,
+  laterAccepted: Map<string, LaterAcceptedOutput[]>,
+  taskOrder: readonly string[] | undefined,
+): boolean {
+  if (anchor === null) return false;
+  if (!record.producedFiles.includes(file)) return false;
+  if (taskOrder === undefined) return false;
+  const recordIndex = taskOrder.indexOf(record.taskId);
+  if (recordIndex < 0) return false;
+  const candidates = laterAccepted.get(file);
+  if (candidates === undefined || candidates.length === 0) return false;
+  const stageId = record.sliceId.slice(0, record.sliceId.indexOf('-'));
+  return candidates.some((candidate) => {
+    if (candidate.taskId === undefined || candidate.taskId === record.taskId) return false;
+    if (candidate.digest === null) return false;
+    if (candidate.sliceId !== record.sliceId) return false;
+    if (candidate.stageId !== stageId) return false;
+    if (laneWorkIdFactForm(candidate.workId) !== laneWorkIdFactForm(record.workId)) return false;
+    if (!sameProducerProvenance(record, candidate)) return false;
+    const candidateIndex = taskOrder.indexOf(candidate.taskId);
+    if (candidateIndex <= recordIndex) return false;
+    return isProducedFileContentPresent(worktreeRoot, file, candidate.digest);
+  });
+}
+
 /**
  * (bounded-repair alignment) Whether the recorded acceptance-time CONTENT anchor
  * is recoverable at ANY ancestor commit of the cited published output commit —
@@ -992,10 +1039,80 @@ function readPathVersionsInLineage(
  * generation provenance cannot be tied and stays unproven (typed fail-closed,
  * never a silent "output exists" default).
  */
-function sameProducerProvenance(record: EffectiveOutcome, output: PublishedSliceOutput): boolean {
-  if (record.planRef === undefined || record.planDigest === undefined) return false;
-  if (output.planRef === undefined || output.planDigest === undefined) return false;
-  return output.planRef === record.planRef && output.planDigest === record.planDigest;
+interface GenerationIdentity {
+  readonly planRef: string | undefined;
+  readonly planDigest: string | undefined;
+  readonly verificationResultRef: string | undefined;
+}
+
+/**
+ * Exact accepted-generation identity: Plan ref + digest + verification_result_ref.
+ * Two independently verified generations sharing the same Plan bytes/digest are
+ * distinguished by verification_result_ref; digest equality alone is content
+ * equality, never generation identity. A legacy pair that carries no
+ * verification_result_ref on either side keeps the pre-existing content match
+ * (never widened when one side names a verification identity).
+ */
+function sameGenerationIdentity(left: GenerationIdentity, right: GenerationIdentity): boolean {
+  if (left.planRef === undefined || left.planDigest === undefined) return false;
+  if (right.planRef === undefined || right.planDigest === undefined) return false;
+  if (left.planRef !== right.planRef || left.planDigest !== right.planDigest) return false;
+  if (left.verificationResultRef !== undefined || right.verificationResultRef !== undefined) {
+    return left.verificationResultRef === right.verificationResultRef;
+  }
+  return true;
+}
+
+function factGenerationIdentity(fact: MesFactEnvelope): GenerationIdentity {
+  const generation = factPlanGeneration(fact);
+  return {
+    planRef: generation.planRef,
+    planDigest: generation.planDigest,
+    verificationResultRef: generation.verificationResultRef,
+  };
+}
+
+/**
+ * Whether ONE generation identity is a member of the CURRENT accepted Plan's
+ * resolved succession (or the legacy content match when the chain is
+ * unresolved). Every member is compared by its exact generation identity, never
+ * by Plan digest alone.
+ */
+function generationInSuccession(
+  generation: GenerationIdentity,
+  succession: PlanSuccession | undefined,
+  acceptedPlanRef: string,
+  planDigest: string,
+): boolean {
+  if (generation.planRef === undefined || generation.planDigest === undefined) return false;
+  if (succession === undefined || !succession.currentResolved) {
+    return generation.planRef === acceptedPlanRef && generation.planDigest === planDigest;
+  }
+  return succession.generations.some((entry) =>
+    sameGenerationIdentity(generation, {
+      planRef: entry.planRef,
+      planDigest: entry.planDigest,
+      verificationResultRef: entry.verificationResultRef,
+    }),
+  );
+}
+
+/**
+ * (Framework Maintenance C2 ② / S133-C-T04) The picked published output must be
+ * the SAME producer's own Work/Plan generation — never another attempt /
+ * candidate of the same Slice, and never another same-summary generation. A
+ * legacy record / published fact without its own accepted-Plan generation
+ * provenance cannot be tied and stays unproven (typed fail-closed, never a
+ * silent "output exists" default).
+ */
+function sameProducerProvenance(
+  record: { readonly planRef?: string; readonly planDigest?: string; readonly verificationResultRef?: string },
+  output: { readonly planRef?: string; readonly planDigest?: string; readonly verificationResultRef?: string },
+): boolean {
+  return sameGenerationIdentity(
+    { planRef: record.planRef, planDigest: record.planDigest, verificationResultRef: record.verificationResultRef },
+    { planRef: output.planRef, planDigest: output.planDigest, verificationResultRef: output.verificationResultRef },
+  );
 }
 
 /**
@@ -1042,12 +1159,14 @@ interface LaterAcceptedOutput {
   /** `null` = the later Result recorded a DELETION (never a supersession proof). */
   readonly digest: string | null;
   readonly resultRef: string;
+  readonly taskId: string;
   readonly workId: string;
   readonly stageId: string;
   readonly sliceId: string;
   /** The later acceptance's OWN accepted-Plan generation (its producer binding). */
   readonly planRef: string;
   readonly planDigest: string;
+  readonly verificationResultRef?: string;
   readonly basisHead: string;
 }
 
@@ -1068,6 +1187,12 @@ export interface TrustedIntegratedSlice {
   readonly changedFiles: readonly string[];
   readonly planRef: string;
   readonly planDigest: string;
+  /** Exact verified generation identity (same-summary generations differ here). */
+  readonly verificationResultRef?: string;
+  /** The integrating Work fact's own Work identity. */
+  readonly workId?: string;
+  /** (S133-B-T04) The producer integration fact ids that formed this trusted entry. */
+  readonly integrationFactIds?: readonly string[];
 }
 
 /** One Slice's durable PUBLISHED output (candidate / integration Git fact). */
@@ -1078,10 +1203,13 @@ interface PublishedSliceOutput {
   /** The published fact's OWN accepted-Plan generation (producer provenance). */
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
+  readonly verificationResultRef?: string;
   /** The published Git fact's OWN Work identity (the producer's attempt Work). */
   readonly workId: string | undefined;
   /** The published Git fact's subkind (candidate vs integration). */
   readonly subkind: 'candidate' | 'integration';
+  /** The published fact's own durable identity (original re-readable evidence ref). */
+  readonly factId?: string;
 }
 
 /**
@@ -1360,7 +1488,7 @@ function buildPublishedOutputIndex(
     // attempt / candidate of the same Slice.
     const planGeneration = factPlanGeneration(validated);
     const list = bySlice.get(sliceId) ?? [];
-    list.push({ sliceId, commitSha, changedFiles, planRef: planGeneration.planRef, planDigest: planGeneration.planDigest, workId: typeof validated.work_id === 'string' ? validated.work_id : undefined, subkind: validated.git_subkind === 'integration' ? 'integration' : 'candidate' });
+    list.push({ sliceId, commitSha, changedFiles, planRef: planGeneration.planRef, planDigest: planGeneration.planDigest, verificationResultRef: planGeneration.verificationResultRef, workId: typeof validated.work_id === 'string' ? validated.work_id : undefined, subkind: validated.git_subkind === 'integration' ? 'integration' : 'candidate', factId: String(validated.fact_id) });
     bySlice.set(sliceId, list);
   }
   return bySlice;
@@ -1396,24 +1524,26 @@ export function buildTrustedIntegratedSliceIndex(
   acceptedPlanRef: string,
   planDigest: string,
 ): ReadonlyMap<string, TrustedIntegratedSlice> {
-  const chain = new Set<string>([planGenerationKey(acceptedPlanRef, planDigest)]);
-  if (succession !== undefined && succession.currentResolved) {
-    for (const generation of succession.generations) {
-      chain.add(planGenerationKey(generation.planRef, generation.planDigest));
-    }
-  }
   const result = new Map<string, TrustedIntegratedSlice>();
   for (const [sliceId, outputs] of published) {
     const stageId = sliceId.slice(0, sliceId.indexOf('-'));
     if (!/^S\d+$/.test(stageId)) continue;
     const integrations = outputs.filter(
-      (output) =>
-        output.subkind === 'integration' &&
-        output.planRef !== undefined &&
-        output.planDigest !== undefined &&
-        chain.has(planGenerationKey(output.planRef, output.planDigest)) &&
+      (output) => {
+        if (output.subkind !== 'integration') return false;
+        if (output.planRef === undefined || output.planDigest === undefined) return false;
+        const outputGeneration: GenerationIdentity = {
+          planRef: output.planRef,
+          planDigest: output.planDigest,
+          verificationResultRef: output.verificationResultRef,
+        };
+        // (S133-C-T04) Exact accepted-generation membership: two same-summary
+        // generations are distinct; digest equality never collapses them.
+        if (!generationInSuccession(outputGeneration, succession, acceptedPlanRef, planDigest)) return false;
         // 错血缘 / foreign Work identity never counts: the published integration
-        // must name a REAL durable Work of THIS Slice's own lane.
+        // must name a REAL durable Work of THIS Slice's own lane AND that Work's
+        // accepted binding must be the SAME exact generation as the integration
+        // fact (a cross-generation splice is never supported).
         // (bounded runtime repair) The lane Work identity is compared through the
         // ONE alias normalizer (`execute/constants.ts#laneWorkIdFactForm`): the
         // durable spellings `mes:work:<stage>:<slice>:<tag>` and
@@ -1421,15 +1551,15 @@ export function buildTrustedIntegratedSliceIndex(
         // scope prefix is judged on the normalized FACT spelling — never by
         // re-typing the alias regex here. The durable Work-fact identity check
         // below stays EXACT (the anti-forgery half is unchanged).
-        output.workId !== undefined &&
-        laneWorkIdFactForm(output.workId).startsWith(`mes:fact:work:${stageId}:${sliceId}:`) &&
-        facts.some(
-          (fact) =>
-            fact.fact_kind === 'work' &&
-            fact.work_id === output.workId &&
-            fact.scope?.slice_id === sliceId &&
-            fact.scope?.stage_id === stageId,
-        ),
+        if (output.workId === undefined) return false;
+        if (!laneWorkIdFactForm(output.workId).startsWith(`mes:fact:work:${stageId}:${sliceId}:`)) return false;
+        return facts.some((fact) => {
+          if (fact.fact_kind !== 'work') return false;
+          if (fact.work_id !== output.workId) return false;
+          if (fact.scope?.slice_id !== sliceId || fact.scope?.stage_id !== stageId) return false;
+          return sameGenerationIdentity(factGenerationIdentity(fact), outputGeneration);
+        });
+      },
     );
     if (integrations.length === 0) continue;
     const commits = [...new Set(integrations.map((output) => output.commitSha))];
@@ -1438,6 +1568,11 @@ export function buildTrustedIntegratedSliceIndex(
     if (changed.length === 0) continue;
     const producer = integrations[0];
     if (producer.planRef === undefined || producer.planDigest === undefined) continue;
+    const producerGeneration: GenerationIdentity = {
+      planRef: producer.planRef,
+      planDigest: producer.planDigest,
+      verificationResultRef: producer.verificationResultRef,
+    };
     // (S126-A-T01 / restart-published-output-availability「Git 与内容判据」)
     // ONLY a Slice that has REALLY obtained a durable CV PASS is "accepted and
     // integrated": the CV round is the independent proof the Slice's Task
@@ -1455,14 +1590,25 @@ export function buildTrustedIntegratedSliceIndex(
     // NON-PASS round durably adjudicated by an ACCEPTED `finding_disposition`
     // (`cv-result.ts#cvRoundIsDurablyAdjudicated`; the S110 counterexample — a
     // FINDINGS round with zero disposition — stays a named refusal).
-    const laneEvidenceFacts = facts.filter(
-      (fact) =>
-        !(
-          fact.fact_kind === 'result' &&
-          typeof fact.work_id === 'string' &&
-          fact.work_id !== producer.workId
-        ),
-    );
+    // (S133-C-T04) CV support must also belong to the producer's exact accepted
+    // generation: a same-summary generation's CV round is never this integration's
+    // support evidence.
+    const laneEvidenceFacts = facts.filter((fact) => {
+      if (
+        fact.fact_kind === 'result' &&
+        typeof fact.work_id === 'string' &&
+        fact.work_id !== producer.workId
+      ) {
+        return false;
+      }
+      if (fact.fact_kind === 'result') {
+        const binding = fact.plan_binding;
+        if (binding !== undefined && binding.binding_stage === 'accepted') {
+          if (!sameGenerationIdentity(factGenerationIdentity(fact), producerGeneration)) return false;
+        }
+      }
+      return true;
+    });
     const cv = readCvBasis(laneEvidenceFacts, { stage_id: stageId, slice_id: sliceId });
     const hasPassRound = cv.items.some((item) => item.verdict === 'PASS');
     const undecidedNonPassRound = cv.items.some(
@@ -1475,9 +1621,444 @@ export function buildTrustedIntegratedSliceIndex(
       changedFiles: changed,
       planRef: producer.planRef,
       planDigest: producer.planDigest,
+      ...(producer.verificationResultRef !== undefined
+        ? { verificationResultRef: producer.verificationResultRef }
+        : {}),
+      ...(producer.workId !== undefined ? { workId: producer.workId } : {}),
+      integrationFactIds: [...new Set(integrations.map((entry) => entry.factId).filter((id): id is string => typeof id === 'string'))].sort(),
     });
   }
   return result;
+}
+
+/**
+ * (S133-B-T01 / `tech-spec/contracts.md#/entities/slice-dependency-and-task-order`,
+ * `status-read-face-currentness-contract`) The ONE projection of the accepted
+ * Plan's Slice prerequisite cells consumed by readiness, work-item, lane.start,
+ * task.start and JIT. Built from the digest-verified per-Slice obligation
+ * fingerprint so every consumer reads the SAME task ids, Slice depends_on and
+ * task-level dependency declarations.
+ */
+export interface SlicePrerequisiteTaskProjection {
+  readonly task_id: string;
+  readonly obligation_state: PlanTaskObligationState;
+  readonly verification_refs: readonly string[];
+  readonly dependencies: readonly string[] | null;
+  readonly blocked_by: readonly string[] | null;
+}
+
+export interface SlicePrerequisiteSliceProjection {
+  readonly slice_id: string;
+  readonly depends_on: readonly string[];
+  readonly task_ids: readonly string[];
+  readonly tasks: readonly SlicePrerequisiteTaskProjection[];
+}
+
+export interface SlicePrerequisitePlanProjection {
+  readonly slices: Readonly<Record<string, SlicePrerequisiteSliceProjection>>;
+  /** True when ANY Task declares task-level dependency cells (legacy plan shape). */
+  readonly has_legacy_task_edges: boolean;
+}
+
+export function buildSlicePrerequisitePlanProjection(
+  fingerprints: {
+    readonly slices: Readonly<
+      Record<
+        string,
+        {
+          readonly slice_id: string;
+          readonly depends_on: readonly string[];
+          readonly task_ids: readonly string[];
+          readonly tasks: readonly {
+            readonly task_id: string;
+            readonly obligation_state: PlanTaskObligationState;
+            readonly verification_refs: readonly string[];
+            readonly dependencies: readonly string[] | null;
+            readonly blocked_by: readonly string[] | null;
+          }[];
+        }
+      >
+    >;
+  },
+): SlicePrerequisitePlanProjection {
+  const slices: Record<string, SlicePrerequisiteSliceProjection> = {};
+  let hasLegacyTaskEdges = false;
+  for (const [key, slice] of Object.entries(fingerprints.slices)) {
+    const tasks = slice.tasks.map((task) => {
+      if (task.dependencies !== null || task.blocked_by !== null) hasLegacyTaskEdges = true;
+      return {
+        task_id: task.task_id,
+        obligation_state: task.obligation_state,
+        verification_refs: [...task.verification_refs],
+        dependencies: task.dependencies === null ? null : [...task.dependencies],
+        blocked_by: task.blocked_by === null ? null : [...task.blocked_by],
+      };
+    });
+    const sliceId = slice.slice_id ?? key;
+    slices[sliceId] = {
+      slice_id: sliceId,
+      depends_on: [...slice.depends_on],
+      task_ids: [...slice.task_ids],
+      tasks,
+    };
+  }
+  return { slices, has_legacy_task_edges: hasLegacyTaskEdges };
+}
+
+export function planTaskObligationsOf(
+  plan: SlicePrerequisitePlanProjection,
+): Record<string, PlanTaskObligationInput> {
+  const obligations: Record<string, PlanTaskObligationInput> = {};
+  for (const slice of Object.values(plan.slices)) {
+    for (const task of slice.tasks) {
+      obligations[task.task_id] = {
+        obligation_state: task.obligation_state,
+        verification_refs: [...task.verification_refs],
+      };
+    }
+  }
+  return obligations;
+}
+
+export interface SlicePrerequisiteEvaluation {
+  readonly satisfied: boolean;
+  /** Known waiting reasons (predecessor not yet integrated/accepted/seam-proven). */
+  readonly waiting: readonly string[];
+  /** Missing / contradictory evidence reasons (unprovable prerequisites). */
+  readonly unprovable: readonly string[];
+  readonly detail?: string;
+  /** (S133-B-T04) Canonical re-readable evidence refs of the satisfied prerequisites. */
+  readonly evidence_refs: readonly string[];
+}
+
+export interface SlicePrerequisiteEvaluationInput {
+  readonly sliceId: string;
+  readonly plan: SlicePrerequisitePlanProjection;
+  readonly durableFacts: readonly MesFactEnvelope[];
+  readonly acceptedPlanRef: string;
+  readonly planDigest: string;
+  readonly consumerBasis: { readonly head: string; readonly worktree: string };
+  readonly obligations?: Readonly<Record<string, PlanTaskObligationInput>>;
+  readonly gitRoot: string;
+  readonly replanImpact?: ClassifySliceProofImpactInput;
+  readonly projectedReplanImpact?: ClassifySliceProofImpactInput;
+  readonly narrowCarriedSlices?: readonly string[];
+}
+
+function commitIsReadable(gitRoot: string, commitSha: string): boolean {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${commitSha}^{commit}`], {
+      cwd: gitRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * (S133-B-T01) The ONE Slice-prerequisite evaluator. New-plan Slice `depends_on`
+ * edges require the WHOLE predecessor Slice: implementation half via trusted
+ * acceptance+integration (or the derived narrow-carry conclusion) and pure/mixed
+ * seam half re-proven in the consumer basis; consumer baseline must contain the
+ * trusted integration commit. Legacy task-level cross-Slice edges keep the
+ * original-producer effective-outcome / availability rule; same-Slice edges
+ * never participate in output availability.
+ */
+export function resolveSlicePrerequisitesInConsumerBasis(
+  input: SlicePrerequisiteEvaluationInput,
+): SlicePrerequisiteEvaluation {
+  const { sliceId, plan, durableFacts, acceptedPlanRef, planDigest, consumerBasis, gitRoot } = input;
+  const obligations = input.obligations ?? planTaskObligationsOf(plan);
+  const target = plan.slices[sliceId];
+  if (target === undefined) {
+    return { satisfied: false, waiting: [], unprovable: [`planned Slice ${JSON.stringify(sliceId)} is not in the accepted Plan projection`], detail: `unprovable: planned Slice ${JSON.stringify(sliceId)} is not in the accepted Plan projection`, evidence_refs: [] };
+  }
+  const waiting: string[] = [];
+  const unprovable: string[] = [];
+  const narrowCarried = new Set(input.narrowCarriedSlices ?? []);
+  const evidenceSet = new Set<string>();
+  const resolveEvidence = (dependencyTaskId: string) =>
+    resolveDependencyEvidenceInConsumerBasis({
+      dependencyTaskId,
+      durableFacts,
+      acceptedPlanRef,
+      planDigest,
+      consumerBasis,
+      obligations,
+      gitRoot,
+      replanImpact: input.replanImpact,
+      projectedReplanImpact: input.projectedReplanImpact,
+      narrowCarriedSlices: input.narrowCarriedSlices,
+    });
+
+  const addLegacyEdgeFailures = (): void => {
+    for (const task of target.tasks) {
+      const deps = task.dependencies === null ? [] : task.dependencies;
+      for (const depTaskId of deps) {
+        const depSlice = depTaskId.slice(0, depTaskId.lastIndexOf('-'));
+        const sameSlice = depSlice === sliceId;
+        const depObligation = obligations[depTaskId];
+        if (sameSlice && depObligation?.obligation_state !== 'EXISTING_SEAM') continue;
+        let satisfied = false;
+        try {
+          const evidence = resolveEvidence(depTaskId);
+          satisfied = evidence.satisfied;
+          if (satisfied) for (const ref of evidence.evidence_refs) evidenceSet.add(ref);
+        } catch (error) {
+          if (!(error instanceof SuccessorBarrierError)) throw error;
+          unprovable.push(`predecessor Task ${depTaskId} of Slice ${depSlice} cannot be judged in consumer basis ${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)}: ${error.message}`);
+          continue;
+        }
+        if (satisfied) continue;
+        if (depObligation?.obligation_state === 'EXISTING_SEAM') {
+          waiting.push(`predecessor Task ${depTaskId} (EXISTING_SEAM) of Slice ${depSlice} is not re-proven in consumer basis ${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)}`);
+          continue;
+        }
+        if (sameSlice) continue;
+        const hasAcceptedOutcome = durableFacts.some(
+          (fact) =>
+            fact.scope?.task_id === depTaskId &&
+            (fact.fact_kind === 'result' || (fact.fact_kind === 'task' && fact.task_status === DURABLE_ACCEPTED_TASK_STATUS)),
+        );
+        if (!hasAcceptedOutcome) {
+          waiting.push(`predecessor Task ${depTaskId} of Slice ${depSlice} has no durable accepted outcome yet`);
+        } else {
+          unprovable.push(`predecessor Task ${depTaskId} of Slice ${depSlice} has an accepted outcome whose produced output is not proven available in consumer basis ${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)}`);
+        }
+    }
+    }
+  };
+
+  if (plan.has_legacy_task_edges) {
+    addLegacyEdgeFailures();
+  } else {
+    // New-plan Slice-level prerequisite: the WHOLE predecessor Slice.
+    for (const predecessorId of [...new Set(target.depends_on)]) {
+      if (predecessorId === sliceId) {
+        unprovable.push(`Slice ${sliceId} declares depends_on itself`);
+        continue;
+      }
+      const predecessor = plan.slices[predecessorId];
+      if (predecessor === undefined) {
+        unprovable.push(`Slice ${sliceId} declares depends_on ${predecessorId}, which is not declared by the accepted Plan`);
+        continue;
+      }
+      const implementationTasks = predecessor.tasks.filter((task) => task.obligation_state !== 'EXISTING_SEAM');
+      const seamTasks = predecessor.tasks.filter((task) => task.obligation_state === 'EXISTING_SEAM');
+
+      let implementationSatisfied = implementationTasks.length === 0 || narrowCarried.has(predecessorId);
+      if (!implementationSatisfied) {
+        let published: ReadonlyMap<string, readonly PublishedSliceOutput[]>;
+        let succession: PlanSuccession | undefined;
+        let successionError: string | undefined;
+        try {
+          published = buildPublishedOutputIndex(durableFacts);
+        } catch (error) {
+          published = new Map();
+          successionError = error instanceof Error ? error.message : String(error);
+        }
+        try {
+          succession = resolvePlanSuccession(durableFacts, { planRef: acceptedPlanRef, planDigest });
+        } catch (error) {
+          if (!(error instanceof EffectiveOutcomeError)) throw error;
+          successionError = successionError ?? error.message;
+        }
+        if (successionError !== undefined) {
+          unprovable.push(`predecessor Slice ${predecessorId} published-output evidence cannot be read: ${successionError}`);
+        } else {
+          let trusted: ReadonlyMap<string, TrustedIntegratedSlice> = new Map();
+          try {
+            trusted = buildTrustedIntegratedSliceIndex(durableFacts, published, succession, acceptedPlanRef, planDigest);
+          } catch (error) {
+            if (!(error instanceof SuccessorBarrierError) && !(error instanceof EffectiveOutcomeError)) throw error;
+            unprovable.push(`predecessor Slice ${predecessorId} trusted-acceptance index cannot be read: ${error.message}`);
+          }
+          const integrated = trusted.get(predecessorId);
+          if (integrated !== undefined) {
+            const currentIdentity = {
+              planRef: acceptedPlanRef,
+              planDigest,
+              verificationResultRef: succession?.currentResolved
+                ? succession.generations[0]?.verificationResultRef
+                : undefined,
+            };
+            const integratedIsCurrent = sameGenerationIdentity(
+              {
+                planRef: integrated.planRef,
+                planDigest: integrated.planDigest,
+                verificationResultRef: integrated.verificationResultRef,
+              },
+              currentIdentity,
+            );
+            let effectiveCarry = integratedIsCurrent || narrowCarried.has(predecessorId);
+            if (!effectiveCarry) {
+              try {
+                effectiveCarry = implementationTasks.every((task) =>
+                  isDependencySatisfiedInConsumerBasis({
+                    dependencyTaskId: task.task_id,
+                    durableFacts,
+                    acceptedPlanRef,
+                    planDigest,
+                    consumerBasis,
+                    obligations,
+                    gitRoot,
+                    replanImpact: input.replanImpact,
+                    projectedReplanImpact: input.projectedReplanImpact,
+                    narrowCarriedSlices: input.narrowCarriedSlices,
+                  }),
+                );
+              } catch (error) {
+                if (!(error instanceof SuccessorBarrierError)) throw error;
+                effectiveCarry = false;
+              }
+            }
+            if (!commitIsReadable(gitRoot, integrated.integrationCommit)) {
+              unprovable.push(`predecessor Slice ${predecessorId} integration commit ${integrated.integrationCommit} is unreadable in Git`);
+            } else if (!effectiveCarry) {
+              unprovable.push(`predecessor Slice ${predecessorId} older-generation trusted integration is not proven carried into the current accepted Plan (narrow carry / §2.0 full projection unproven)`);
+            } else if (!isCommitContained(gitRoot, integrated.integrationCommit, consumerBasis.head)) {
+              waiting.push(`predecessor Slice ${predecessorId} integration commit ${integrated.integrationCommit} is not contained in the consumer basis ${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)}`);
+            } else {
+              implementationSatisfied = true;
+            }
+          } else {
+            const outputs = published.get(predecessorId) ?? [];
+            const integrations = outputs.filter((output) => output.subkind === 'integration');
+            const rawIntegrationFacts = durableFacts.filter(
+              (fact) =>
+                fact.fact_kind === 'git' &&
+                fact.git_subkind === 'integration' &&
+                fact.scope?.slice_id === predecessorId,
+            );
+            if (integrations.length === 0) {
+              if (rawIntegrationFacts.length > 0) {
+                unprovable.push(`predecessor Slice ${predecessorId} carries an integration fact without a usable canonical publication (changed_files / binding unprovable)`);
+              } else if (outputs.some((output) => output.subkind === 'candidate')) {
+                waiting.push(`predecessor Slice ${predecessorId} has only a candidate publication (not integrated yet)`);
+              } else {
+                waiting.push(`predecessor Slice ${predecessorId} has no durable integration fact yet`);
+              }
+            } else {
+              const commits = [...new Set(integrations.map((output) => output.commitSha))];
+              if (commits.length !== 1) {
+                unprovable.push(`predecessor Slice ${predecessorId} has ambiguous integration commits ${commits.join(', ')}`);
+              } else if (!commitIsReadable(gitRoot, commits[0])) {
+                unprovable.push(`predecessor Slice ${predecessorId} integration commit ${commits[0]} is unreadable in Git`);
+              } else if (
+                integrations.some((output) => {
+                  if (output.planRef === undefined || output.planDigest === undefined) return true;
+                  return !generationInSuccession(
+                    {
+                      planRef: output.planRef,
+                      planDigest: output.planDigest,
+                      verificationResultRef: output.verificationResultRef,
+                    },
+                    succession,
+                    acceptedPlanRef,
+                    planDigest,
+                  );
+                })
+              ) {
+                unprovable.push(`predecessor Slice ${predecessorId} integration fact binds a foreign or wrong accepted generation`);
+              } else if (
+                integrations.some((output) => {
+                  if (output.workId === undefined) return true;
+                  const stageId = predecessorId.slice(0, predecessorId.indexOf('-'));
+                  if (!laneWorkIdFactForm(output.workId).startsWith(`mes:fact:work:${stageId}:${predecessorId}:`)) return true;
+                  return !durableFacts.some((fact) => {
+                    if (fact.fact_kind !== 'work') return false;
+                    if (fact.work_id !== output.workId) return false;
+                    if (fact.scope?.slice_id !== predecessorId || fact.scope?.stage_id !== stageId) return false;
+                    return sameGenerationIdentity(factGenerationIdentity(fact), {
+                      planRef: output.planRef,
+                      planDigest: output.planDigest,
+                      verificationResultRef: output.verificationResultRef,
+                    });
+                  });
+                })
+              ) {
+                unprovable.push(`predecessor Slice ${predecessorId} integration fact has missing or foreign Work lineage`);
+              } else {
+                // Structural integration evidence is coherent; the trusted index
+                // still requires a durable CV PASS tied to this exact generation.
+                waiting.push(`predecessor Slice ${predecessorId} has integration evidence but its trusted acceptance (CV PASS) is not proven yet`);
+              }
+            }
+          }
+        }
+      }
+      if (implementationSatisfied && implementationTasks.length > 0) {
+        let collected = 0;
+        for (const task of implementationTasks) {
+          try {
+            const evidence = resolveEvidence(task.task_id);
+            if (!evidence.satisfied) continue;
+            for (const ref of evidence.evidence_refs) {
+              evidenceSet.add(ref);
+              collected += 1;
+            }
+          } catch (error) {
+            if (!(error instanceof SuccessorBarrierError)) throw error;
+          }
+        }
+        if (collected === 0) {
+          const integrationIds = durableFacts
+            .filter(
+              (fact) =>
+                fact.fact_kind === 'git' &&
+                fact.git_subkind === 'integration' &&
+                fact.scope?.slice_id === predecessorId &&
+                typeof fact.fact_id === 'string',
+            )
+            .map((fact) => String(fact.fact_id))
+            .sort();
+          for (const ref of integrationIds) evidenceSet.add(ref);
+        }
+      }
+
+      let seamsSatisfied = true;
+      for (const seamTask of seamTasks) {
+        let seamOk = false;
+        try {
+          const evidence = resolveEvidence(seamTask.task_id);
+          seamOk = evidence.satisfied;
+          if (seamOk) for (const ref of evidence.evidence_refs) evidenceSet.add(ref);
+        } catch (error) {
+          if (!(error instanceof SuccessorBarrierError)) throw error;
+          seamsSatisfied = false;
+          unprovable.push(`predecessor Slice ${predecessorId} EXISTING_SEAM Task ${seamTask.task_id} cannot be judged in consumer basis ${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)}: ${error.message}`);
+          continue;
+        }
+        if (!seamOk) {
+          seamsSatisfied = false;
+          waiting.push(`predecessor Slice ${predecessorId} EXISTING_SEAM Task ${seamTask.task_id} is not re-proven in consumer basis ${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)}`);
+        }
+      }
+      if (!implementationSatisfied && implementationTasks.length > 0) {
+        // If no specific reason was recorded yet (e.g. trusted index omitted for
+        // an unclassified reason), keep a fail-closed named gap.
+        const named = [...waiting, ...unprovable].some((entry) => entry.includes(`Slice ${predecessorId}`));
+        if (!named) unprovable.push(`predecessor Slice ${predecessorId} does not prove whole-Slice trusted acceptance+integration or valid narrow carry`);
+      }
+      void seamsSatisfied;
+    }
+  }
+
+  if (waiting.length === 0 && unprovable.length === 0) {
+    return { satisfied: true, waiting, unprovable, evidence_refs: [...evidenceSet].sort() };
+  }
+  const parts: string[] = [];
+  if (waiting.length > 0) parts.push(`waiting: ${waiting.join('; ')}`);
+  if (unprovable.length > 0) parts.push(`unprovable: ${unprovable.join('; ')}`);
+  return {
+    satisfied: false,
+    waiting,
+    unprovable,
+    detail: `Slice ${sliceId} prerequisites not satisfied in consumer basis ${consumerBasis.head} @ ${JSON.stringify(consumerBasis.worktree)} — ${parts.join(' | ')}`,
+    evidence_refs: [...evidenceSet].sort(),
+  };
 }
 
 /**
@@ -1545,22 +2126,16 @@ function buildLaterAcceptedOutputIndex(
   // The accepted-Plan succession chain of THIS generation (current + the strictly
   // older generations it durably supersedes). `currentResolved === false` is the
   // legacy no-relation fallback: only the current generation is legitimate there.
-  const chain = new Set<string>([planGenerationKey(acceptedPlanRef, planDigest)]);
-  if (succession.currentResolved) {
-    for (const generation of succession.generations) {
-      chain.add(planGenerationKey(generation.planRef, generation.planDigest));
-    }
-  }
+  // matched by EXACT generation identity (Plan ref + digest + verification_result_ref),
+  // never by digest alone. currentResolved === false is the legacy no-relation fallback.
   for (const [taskId, status] of perTask) {
     if (status.kind !== 'effective') continue;
     const outcome = status.outcome;
-    // A bare TASK_COMPLETE acceptance carries no Result identity and no content
-    // anchors, so it can never stand in for a Task's accepted FILE output here.
     if (outcome.resultFactKind !== 'result') continue;
     const resultRef = outcome.resultRef;
     if (typeof resultRef !== 'string' || !resultRef.startsWith('mes:result:')) continue;
     if (outcome.planRef === undefined || outcome.planDigest === undefined) continue;
-    if (!chain.has(planGenerationKey(outcome.planRef, outcome.planDigest))) continue;
+    if (!generationInSuccession({ planRef: outcome.planRef, planDigest: outcome.planDigest, verificationResultRef: outcome.verificationResultRef }, succession, acceptedPlanRef, planDigest)) continue;
     // The carrying acceptance must itself be CURRENT under the ONE currentness
     // owner and the same resolved classification: current generation, or an
     // older-generation acceptance this SAME derivation has already proven carried
@@ -1598,11 +2173,13 @@ function buildLaterAcceptedOutputIndex(
         file,
         digest,
         resultRef,
+        taskId,
         workId: outcome.workId,
         stageId,
         sliceId,
         planRef: outcome.planRef,
         planDigest: outcome.planDigest,
+        ...(outcome.verificationResultRef !== undefined ? { verificationResultRef: outcome.verificationResultRef } : {}),
         basisHead: outcome.gitHead,
       });
       byFile.set(file, list);
@@ -1628,7 +2205,8 @@ function hasOlderGenerationCarryCandidate(
     if (status.kind !== 'effective') continue;
     if (!Object.prototype.hasOwnProperty.call(obligations, taskId)) continue;
     const outcome = status.outcome;
-    if (outcome.planRef === acceptedPlanRef && outcome.planDigest === planDigest) continue;
+    const samePlanContent = outcome.planRef === acceptedPlanRef && outcome.planDigest === planDigest;
+    if (samePlanContent && outcome.generationCurrent !== false) continue;
     return true;
   }
   return false;
@@ -1861,10 +2439,6 @@ function resolveImpactDecision(input: {
   return { decision: derived, laterAccepted, derived: true };
 }
 
-/** The identity of ONE accepted-Plan generation (ref + digest, never a ref alone). */
-function planGenerationKey(planRef: string, planDigest: string): string {
-  return JSON.stringify([planRef, planDigest]);
-}
 
 /** The SHA-256 of one path's blob bytes at ONE Git basis (unreadable ⇒ undefined). */
 function blobBytesDigestAtBasis(gitRoot: string, head: string, pathPart: string): string | undefined {
@@ -2274,6 +2848,13 @@ export interface ProducedOutputAvailabilityContext {
    * for it. Absent ⇒ every Slice keeps the pre-existing per-file condition.
    */
   readonly trustedIntegrated?: ReadonlyMap<string, TrustedIntegratedSlice>;
+  /**
+   * (S133-B T02 repair) Accepted declared Task order of the current Slice; used
+   * only to prove that a later accepted same-Work/same-Slice Task is genuinely
+   * later than the record whose output it carries forward. Absent ⇒ no
+   * same-Work supersession (fail closed).
+   */
+  readonly taskOrder?: readonly string[];
 }
 
 export function observeProducedOutputAvailability(
@@ -2310,7 +2891,11 @@ export function observeProducedOutputAvailability(
   // serve REAL file outputs; otherwise a forged / missing consumer lane would
   // be granted `available` — a fail-open. The non-zero trusted branch keeps its
   // own fact-integrity checks below.
-  if (record.producedFiles.length > 0 && trusted !== undefined) {
+  if (
+    record.producedFiles.length > 0 &&
+    trusted !== undefined &&
+    sameProducerProvenance(record, trusted)
+  ) {
     // The integration commit must still be a REAL readable Git object at the
     // read basis; an unreadable publication is a named evidence gap, never a
     // silent grant.
@@ -2373,6 +2958,14 @@ export function observeProducedOutputAvailability(
     const proven = record.producedFiles.every(
       (file, index) =>
         isProducedFileContentPresent(worktreeRoot, file, digests[index]) ||
+        isSupersededByLaterSameWorkAcceptedResult(
+          record,
+          worktreeRoot,
+          file,
+          digests[index],
+          laterAccepted,
+          context.taskOrder,
+        ) ||
         (isWorktreeCarryingBasisBytes(gitRoot, worktreeRoot, consumerBasis.head, file) &&
           outputs.some(
             (output) => {
@@ -2438,6 +3031,21 @@ export function observeProducedOutputAvailability(
   const digests = record.producedFileDigests;
   const proven = outputs.some((output) => {
     if (!sameProducerProvenance(record, output)) return false;
+    if (output.workId !== undefined) {
+      const publishedWork = resolveWorkLineageNode(workLineage, output.workId);
+      if (
+        publishedWork !== undefined &&
+        output.planRef !== undefined &&
+        output.planDigest !== undefined &&
+        !sameGenerationIdentity(factGenerationIdentity(publishedWork), {
+          planRef: output.planRef,
+          planDigest: output.planDigest,
+          verificationResultRef: output.verificationResultRef,
+        })
+      ) {
+        return false;
+      }
+    }
     if (!isCommitContained(gitRoot, output.commitSha, consumerBasis.head)) return false;
     if (
       record.producedFiles.length > 0 &&
@@ -3035,6 +3643,12 @@ perTask: ReadonlyMap<string, TaskEffectiveStatus>,
    * below still has to prove the produced output usable in THIS basis.
    */
   narrowCarriedSlices: ReadonlySet<string>,
+  /**
+   * (S133-B T02 repair) Accepted declared Task order of the current Slice,
+   * consumed ONLY by the same-Work cumulative later-accepted supersession proof
+   * in the ONE availability owner. Absent ⇒ regular availability only.
+   */
+  taskOrder?: readonly string[],
 ): DependencyEvidence {
   // Availability is READ from a real basis: without a project root there is
   // nothing to read, so the relation stays unproven (fail closed). A claimed
@@ -3073,7 +3687,9 @@ perTask: ReadonlyMap<string, TaskEffectiveStatus>,
   // ready-selection description consume (`同一结论`).
   const narrowCarried =
     classification !== 'valid' &&
-    (record.planRef !== acceptedPlanRef || record.planDigest !== planDigest) &&
+    (record.planRef !== acceptedPlanRef ||
+      record.planDigest !== planDigest ||
+      record.generationCurrent === false) &&
     narrowCarriedSlices.has(record.taskId.slice(0, record.taskId.lastIndexOf('-')));
   if (classification !== 'valid' && !narrowCarried) {
     return { satisfied: false, evidence_refs: [] };
@@ -3092,6 +3708,7 @@ perTask: ReadonlyMap<string, TaskEffectiveStatus>,
     laterAccepted,
     workLineage,
     trustedIntegrated,
+    ...(taskOrder === undefined ? {} : { taskOrder }),
   });
   return availability === 'available'
     ? { satisfied: true, evidence_refs: [evidenceRef] }
@@ -3158,6 +3775,7 @@ export function isLaneBasisWorktreeReality(
  */
 export function resolveDependencyEvidenceInConsumerBasis(
   input: DependencyAvailabilityInput,
+  orderContext?: { readonly sliceId?: string; readonly taskOrder?: readonly string[] },
 ): DependencyEvidence {
   if (!isObject(input)) {
     barrierFail('dependency availability input must be an object');
@@ -3325,6 +3943,7 @@ export function resolveDependencyEvidenceInConsumerBasis(
       laterAccepted,
       workLineage,
       trustedIntegrated,
+      taskOrder: input.taskOrder ?? orderContext?.taskOrder,
     }),
   });
   const impactDecision: ImpactCarryIndex | undefined = resolvedImpact.decision;
@@ -3353,6 +3972,7 @@ perTask,
     // the readiness judgement / status face consume, derived from THIS fact
     // closure + the CURRENT accepted identity + the consumer basis.
     narrowCarriedSlices,
+    input.taskOrder ?? orderContext?.taskOrder,
   );
 }
 
@@ -3730,6 +4350,7 @@ export function describeReadySelection(input: SuccessorBarrierInput): ReadySelec
       laterAccepted,
       workLineage,
       trustedIntegrated,
+      taskOrder: orderEntries.map((entry) => entry.taskId),
     }),
   });
   const impactDecision: ImpactCarryIndex | undefined = resolvedImpact.decision;
@@ -3749,6 +4370,7 @@ export function describeReadySelection(input: SuccessorBarrierInput): ReadySelec
     laterAccepted,
     workLineage,
     trustedIntegrated,
+    taskOrder: orderEntries.map((entry) => entry.taskId),
   };
   // The ONE dependency-satisfaction implementation (the same one the exported
   // evidence oracle wraps) — the boolean is its decision, never a parallel rule.
@@ -3767,6 +4389,7 @@ perTask,
       planDigest,
       impactDecision,
       narrowCarriedSlices,
+      orderEntries.map((entry) => entry.taskId),
     ).satisfied;
 
   // (Framework Maintenance C2 ① / S72-A-T01 PO-S72-A-02) The standing of one Task
@@ -3813,7 +4436,7 @@ perTask,
       // (an unaffected Task keeps its provenance; an outcome the rebuilt tree no
       // longer carries becomes a decided redo, which is what opens the real
       // new-Work acceptance path — `tech-spec/contracts.md#/entities/restart-published-output-availability`).
-      if (outcome.planRef === acceptedPlanRef && outcome.planDigest === planDigest) {
+      if (outcome.planRef === acceptedPlanRef && outcome.planDigest === planDigest && outcome.generationCurrent !== false) {
         if (!outcome.workAttemptSuperseded) return { kind: 'complete-current' };
         return observeProducedOutputAvailability(outcome, availabilityContext) === 'unavailable'
           ? { kind: 'redo-unavailable' }
@@ -3831,7 +4454,9 @@ perTask,
     // (or its absence) never overturns it, and the SAME availability owner still
     // has to prove the produced output usable in THIS basis.
     if (
-      (outcome.planRef !== acceptedPlanRef || outcome.planDigest !== planDigest) &&
+      (outcome.planRef !== acceptedPlanRef ||
+        outcome.planDigest !== planDigest ||
+        outcome.generationCurrent === false) &&
       narrowCarriedSlices.has(taskId.slice(0, taskId.lastIndexOf('-'))) &&
       observeProducedOutputAvailability(outcome, availabilityContext) === 'available'
     ) {

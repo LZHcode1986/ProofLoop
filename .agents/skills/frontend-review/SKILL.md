@@ -84,6 +84,7 @@ Record observable facts before interpretation:
 - what happens in required non-happy states.
 
 When runtime evidence is unavailable, use the strongest available code/test/render evidence and narrow claims to what that evidence can support.
+When the primary path, navigation, or hierarchy changes, independently walk it again from the real entry point. Record `what was clicked → what appears on the next screen → whether the user can act immediately` in the existing review record. An element existing in the DOM/page, a CSS highlight, or the absence of horizontal overflow does not establish where the user lands. If live execution is unavailable, record the item as unverified; passing tests do not substitute for an experience PASS.
 
 **Completion criterion:** the evidence set covers the primary flow plus every material state/viewport needed for the review, or the missing evidence is explicit enough to block the affected conclusion.
 

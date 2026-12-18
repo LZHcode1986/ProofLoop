@@ -737,17 +737,44 @@ function repairOrderRefusal(
   return { ok: false, code, detail };
 }
 
-/** The accepted-Plan generation of one fact (`accepted_plan_ref` + `plan_digest`), if bound. */
+/** The exact accepted-Plan generation of one fact (ref + digest + cycle + verification_result_ref). */
 function acceptedGenerationOf(
   fact: MesFactEnvelope,
-): { readonly planRef: string; readonly planDigest: string } | undefined {
+): {
+  readonly planRef: string;
+  readonly planDigest: string;
+  readonly verificationResultRef: string;
+  readonly deliveryCycleId: string | undefined;
+} | undefined {
   const binding = isObject(fact.plan_binding) ? (fact.plan_binding as Record<string, unknown>) : undefined;
   if (binding === undefined || binding.binding_stage !== 'accepted') return undefined;
   const planRef = binding.accepted_plan_ref;
   const planDigest = binding.plan_digest;
+  const verificationResultRef = binding.verification_result_ref;
   if (typeof planRef !== 'string' || planRef.length === 0) return undefined;
   if (typeof planDigest !== 'string' || planDigest.length === 0) return undefined;
-  return { planRef, planDigest };
+  if (typeof verificationResultRef !== 'string' || verificationResultRef.length === 0) return undefined;
+  return {
+    planRef,
+    planDigest,
+    verificationResultRef,
+    deliveryCycleId: typeof binding.delivery_cycle_id === 'string' ? binding.delivery_cycle_id : undefined,
+  };
+}
+
+/** Two facts bind the SAME accepted generation (never Plan digest equality alone). */
+function sameAcceptedGeneration(
+  left: ReturnType<typeof acceptedGenerationOf>,
+  right: ReturnType<typeof acceptedGenerationOf>,
+): boolean {
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.planRef === right.planRef &&
+    left.planDigest === right.planDigest &&
+    left.verificationResultRef === right.verificationResultRef &&
+    left.deliveryCycleId === right.deliveryCycleId
+  );
 }
 
 /** The durable identity refs of one CV round (either form may be named by a finding). */
@@ -872,8 +899,8 @@ export function resolveRepairAuthorizationRound(input: {
     (isObject(round.scope) ? round.scope.slice_id : undefined) !== findingScope?.slice_id ||
     roundGeneration === undefined ||
     findingGeneration === undefined ||
-    roundGeneration.planRef !== findingGeneration.planRef ||
-    roundGeneration.planDigest !== findingGeneration.planDigest
+    !sameAcceptedGeneration(roundGeneration, findingGeneration) ||
+    !sameAcceptedGeneration(acceptedGenerationOf(work), findingGeneration)
   ) {
     return repairOrderRefusal(
       'round-work-mismatch',
@@ -919,8 +946,7 @@ export function resolveRepairAuthorizationRound(input: {
       (isObject(fact.scope) ? fact.scope.stage_id : undefined) === findingScope?.stage_id &&
       (isObject(fact.scope) ? fact.scope.slice_id : undefined) === findingScope?.slice_id &&
       fact.basis_diff_digest === recorded &&
-      acceptedGenerationOf(fact)?.planRef === findingGeneration.planRef &&
-      acceptedGenerationOf(fact)?.planDigest === findingGeneration.planDigest,
+      sameAcceptedGeneration(acceptedGenerationOf(fact), findingGeneration),
   );
   const passRounds = sameBasis.filter(
     (fact) => !facts.some((candidate) => findingNamesRound(candidate, fact)),

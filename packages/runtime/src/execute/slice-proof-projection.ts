@@ -56,8 +56,9 @@ import { createHash } from 'node:crypto';
 import { type VNextReferenceDescriptor, type VNextReferenceKind } from '@proofloop/kernel';
 import { readGitHead } from '../git-source';
 import {
+  acceptedGenerationBindingMatches,
+  isCycleBearingPlanAcceptanceGeneration,
   resolveCurrentAcceptedGeneration,
-  resolvePlanTextBasisHead,
   resolveWorkLineageTips,
 } from '../mes/binding';
 import {
@@ -68,7 +69,7 @@ import {
   projectTaskProofPointers,
 } from '../mes/accepted-plan-reader';
 import { MesMaterializationError } from '../mes/materialization-error';
-import type { MesFactEnvelope } from '../mes/types';
+import type { MesFactEnvelope, MesPlanBinding } from '../mes/types';
 import {
   resolveEffectiveOutcomes,
   resolvePlanSuccession,
@@ -285,12 +286,52 @@ function authorityDescriptor(
  * write-free) — never a hand-written value.
  */
 
+/**
+ * Resolve the exact Plan-text Git basis head of ONE accepted generation from
+ * its OWN cycle-bearing `plan_acceptance` fact. A generation is identified by
+ * its exact accepted Plan ref + digest AND its `verification_result_ref`
+ * (same-summary independent generations share the content digest but have
+ * distinct verification identities and their own Git bases). Zero or several
+ * distinct heads is NOT a basis (fail closed) — never digest-only, never the
+ * worktree file or Git recency.
+ */
+export function resolveAcceptedGenerationBasisHead(
+  facts: readonly MesFactEnvelope[],
+  stageId: string,
+  generation: {
+    readonly planRef: string;
+    readonly planDigest: string;
+    readonly verificationResultRef?: string;
+    readonly deliveryCycleId?: string;
+  },
+): string | undefined {
+  const heads = new Set<string>();
+  for (const fact of facts) {
+    if (!isCycleBearingPlanAcceptanceGeneration(fact)) continue;
+    if (fact.scope?.stage_id !== stageId) continue;
+    const binding = fact.plan_binding;
+    if (binding === undefined || binding.binding_stage !== 'accepted') continue;
+    if (binding.accepted_plan_ref !== generation.planRef || binding.plan_digest !== generation.planDigest) continue;
+    if (generation.deliveryCycleId !== undefined && binding.delivery_cycle_id !== generation.deliveryCycleId) continue;
+    if (
+      generation.verificationResultRef !== undefined &&
+      binding.verification_result_ref !== generation.verificationResultRef
+    ) {
+      continue;
+    }
+    const head = fact.git_basis?.head;
+    if (typeof head === 'string' && /^[0-9a-f]{40}$/.test(head)) heads.add(head);
+  }
+  return heads.size === 1 ? [...heads][0] : undefined;
+}
+
 function resolveStageReviewWorkId(
   facts: readonly MesFactEnvelope[],
   stageId: string,
   cycleId: string,
   planRef: string,
   planDigest: string,
+  currentBinding: Extract<MesPlanBinding, { readonly binding_stage: 'accepted' }>,
 ): string {
   const tips = resolveWorkLineageTips(facts);
   if (!tips.ok) {
@@ -305,7 +346,13 @@ function resolveStageReviewWorkId(
     if (binding.delivery_cycle_id !== cycleId) return false;
     if (binding.accepted_plan_ref !== planRef) return false;
     if (binding.plan_digest !== planDigest) return false;
-    return true;
+    // (S133-C-T02 / accepted-generation-consumption) The Stage Review-lane
+    // Work is selected by the CURRENT accepted generation's exact binding
+    // identity (plan ref + digest + cycle + verification_result_ref), never by
+    // digest equality alone. A Work of an older same-summary generation is not
+    // borrowed; both same-summary generations' Works never collide as one
+    // lineage when each has its own Work.
+    return acceptedGenerationBindingMatches(binding, currentBinding);
   });
   if (candidates.length > 1) {
     fail(
@@ -320,7 +367,15 @@ function resolveStageReviewWorkId(
     }
     return workId;
   }
-  return `${STAGE_REVIEW_IDENTITY_PREFIX}${stageId}:${cycleId}:${planDigest}`;
+  // No Review Work of the CURRENT accepted generation yet: deterministic,
+  // restart-stable, write-free accounting identity derived from the same
+  // durable accepted binding. The verification_result_ref suffix keeps two
+  // independently verified same-summary generations distinguishable.
+  const verificationIdentity =
+    typeof currentBinding.verification_result_ref === 'string' && currentBinding.verification_result_ref.length > 0
+      ? `:${currentBinding.verification_result_ref}`
+      : '';
+  return `${STAGE_REVIEW_IDENTITY_PREFIX}${stageId}:${cycleId}:${planDigest}${verificationIdentity}`;
 }
 
 function requireGoal(value: string | null, label: string, planRef: string): string {
@@ -519,9 +574,10 @@ export function deriveSliceProofImpact(input: DeriveSliceProofImpactInput): Deri
     throw error;
   }
   const generationBinding = generation.plan_binding;
-  const planRef = generationBinding?.binding_stage === 'accepted' ? generationBinding.accepted_plan_ref : undefined;
-  const planDigest = generationBinding?.binding_stage === 'accepted' ? generationBinding.plan_digest : undefined;
-  if (typeof planRef !== 'string' || typeof planDigest !== 'string') {
+  const currentBinding = generationBinding?.binding_stage === 'accepted' ? generationBinding : undefined;
+  const planRef = currentBinding?.accepted_plan_ref;
+  const planDigest = currentBinding?.plan_digest;
+  if (currentBinding === undefined || typeof planRef !== 'string' || typeof planDigest !== 'string') {
     fail('RESULT_BINDING_MISMATCH', `the current accepted generation ${JSON.stringify(generation.fact_id)} carries no accepted Plan ref + digest — the projection has no identity`);
   }
 
@@ -532,20 +588,43 @@ export function deriveSliceProofImpact(input: DeriveSliceProofImpactInput): Deri
       `the accepted-Plan succession chain of stage ${JSON.stringify(stageId)} / cycle ${JSON.stringify(cycleId)} cannot be resolved from the durable plan_acceptance relation — the pairwise previous / candidate generation identities are not provable`,
     );
   }
+  const currentGeneration = succession.generations[0];
+  if (
+    currentGeneration === undefined ||
+    currentGeneration.planRef !== planRef ||
+    currentGeneration.planDigest !== planDigest ||
+    (currentGeneration.verificationResultRef !== undefined &&
+      currentBinding.verification_result_ref !== undefined &&
+      currentGeneration.verificationResultRef !== currentBinding.verification_result_ref)
+  ) {
+    fail('RESULT_BINDING_MISMATCH', `the resolved current accepted generation ${JSON.stringify(currentGeneration?.verificationResultRef ?? '<none>')} does not match the current accepted binding ${JSON.stringify(currentBinding.verification_result_ref ?? '<none>')} — the projection identity is not provable`);
+  }
   const predecessor = succession.directPredecessor;
-  if (predecessor === undefined) {
+  const predecessorGeneration = succession.generations[1];
+  if (predecessor === undefined || predecessorGeneration === undefined) {
     fail(
       'PLAN_GAP',
       `the current accepted Plan generation ${planRef} / ${planDigest} has no direct predecessor in the durable plan_acceptance chain — a full previous / candidate projection cannot be derived`,
     );
   }
+  if (predecessorGeneration.planRef !== predecessor.planRef || predecessorGeneration.planDigest !== predecessor.planDigest) {
+    fail('PLAN_GAP', `the resolved direct predecessor accepted generation does not match the succession chain entry — the pairwise previous projection identity is not provable`);
+  }
 
-  const basisOf = (label: string, planRefOfSide: string, digestOfSide: string): string => {
-    const basis = resolvePlanTextBasisHead(facts, stageId, planRefOfSide, digestOfSide);
+  const basisOf = (
+    label: string,
+    identity: {
+      readonly planRef: string;
+      readonly planDigest: string;
+      readonly verificationResultRef?: string;
+      readonly deliveryCycleId?: string;
+    },
+  ): string => {
+    const basis = resolveAcceptedGenerationBasisHead(facts, stageId, identity);
     if (basis === undefined) {
       fail(
         'PLAN_GAP',
-        `${label} (${planRefOfSide} / ${digestOfSide}) has no unique Plan-text Git basis in the same (stage, cycle) plan_acceptance relation — its exact blob has no read basis`,
+        `${label} (${identity.planRef} / ${identity.planDigest}) has no unique Plan-text Git basis in the same (stage, cycle) plan_acceptance relation — its exact blob has no read basis`,
       );
     }
     return basis;
@@ -553,18 +632,28 @@ export function deriveSliceProofImpact(input: DeriveSliceProofImpactInput): Deri
   const candidate: DerivedProjectionGeneration = {
     plan_ref: planRef,
     plan_digest: planDigest,
-    git_basis_head: basisOf('the CURRENT accepted generation', planRef, planDigest),
+    git_basis_head: basisOf('the CURRENT accepted generation', {
+      planRef,
+      planDigest,
+      verificationResultRef: currentBinding.verification_result_ref,
+      deliveryCycleId: currentBinding.delivery_cycle_id,
+    }),
   };
   const previous: DerivedProjectionGeneration = {
     plan_ref: predecessor.planRef,
     plan_digest: predecessor.planDigest,
-    git_basis_head: basisOf('the DIRECT predecessor accepted generation', predecessor.planRef, predecessor.planDigest),
+    git_basis_head: basisOf('the DIRECT predecessor accepted generation', {
+      planRef: predecessorGeneration.planRef,
+      planDigest: predecessorGeneration.planDigest,
+      verificationResultRef: predecessorGeneration.verificationResultRef,
+      deliveryCycleId: predecessorGeneration.deliveryCycleId,
+    }),
   };
 
   const head = readGitHead(gitRoot);
   const branch = readBranch(gitRoot);
   const gitBasis = { head, branch, worktree: '.' };
-  const workId = resolveStageReviewWorkId(facts, stageId, cycleId, planRef, planDigest);
+  const workId = resolveStageReviewWorkId(facts, stageId, cycleId, planRef, planDigest, currentBinding);
   const binding: ExecutionBinding = { plan_ref: planRef, work_id: workId, git_basis: gitBasis };
 
   const previousInput = deriveSide({ gitRoot, stageId, generation: previous, binding });
@@ -627,5 +716,29 @@ export function deriveStageReviewWorkId(
   planRef: string,
   planDigest: string,
 ): string {
-  return resolveStageReviewWorkId(facts, stageId, cycleId, planRef, planDigest);
+  let generation: MesFactEnvelope;
+  try {
+    generation = resolveCurrentAcceptedGeneration('slice-proof.projection', facts, stageId, cycleId);
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      fail(
+        'RESULT_BINDING_MISMATCH',
+        `the Stage Review-lane Work identity of stage ${JSON.stringify(stageId)} / cycle ${JSON.stringify(cycleId)} cannot resolve the current accepted generation: ${error.message}`,
+      );
+    }
+    throw error;
+  }
+  const binding = generation.plan_binding;
+  if (
+    binding === undefined ||
+    binding.binding_stage !== 'accepted' ||
+    binding.accepted_plan_ref !== planRef ||
+    binding.plan_digest !== planDigest
+  ) {
+    fail(
+      'RESULT_BINDING_MISMATCH',
+      `the current accepted generation ${JSON.stringify(generation.fact_id)} does not match the requested accepted Plan ${JSON.stringify(planRef)} / ${JSON.stringify(planDigest)} — the Stage Review-lane Work identity is not provable`,
+    );
+  }
+  return resolveStageReviewWorkId(facts, stageId, cycleId, planRef, planDigest, binding);
 }

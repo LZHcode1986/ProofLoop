@@ -197,6 +197,20 @@ export interface RunnableSlicePlanEntry {
    * decided-unavailable output: the existing frontier / typed gap stays.
    */
   readonly redo_task_ids?: readonly string[];
+  /**
+   * (S133-B-T01) The SAME shared Slice-prerequisite conclusion in this Slice's
+   * actual consumer basis. `false` names waiting / unprovable predecessor input;
+   * absent keeps the historical projection behaviour unchanged.
+   */
+  readonly prerequisite_satisfied?: boolean;
+  readonly prerequisite_gap?: string;
+  /**
+   * (S133-B-T03) True only when the assembly consumed and satisfied a real
+   * consumer-side availability conclusion for a non-empty Slice `depends_on`.
+   * The work-item label boundary uses it to omit `basis=task-facts-only` on a
+   * new-Plan Task that itself carries no Task-level dependency edge.
+   */
+  readonly prerequisite_verified?: boolean;
 }
 
 /**
@@ -594,6 +608,14 @@ function selectLaneFrontier(
    * unproven dependency keeps the EXISTING named typed gap (wait).
    */
   redoTaskIds?: readonly string[],
+  /**
+   * (S133-B-T03 / contracts §1.6「选取依据标注」) Whether THIS Slice's
+   * prerequisite acceptance consumed a real consumer-side availability
+   * conclusion (non-empty accepted Slice `depends_on` proved in the actual
+   * consumer basis). Such a Task frontier MUST omit `basis=task-facts-only`
+   * even when the new-Plan Task itself carries no Task-level dependency edge.
+   */
+  sliceAvailabilityConsumed: boolean = false,
 ): Selection | WorkItemQueryGap {
   if (slice.state === 'EXECUTING') {
     if (slice.current_work_ref === undefined) {
@@ -704,19 +726,19 @@ function selectLaneFrontier(
         );
       }
       // (S108-A-T01 / `tech-spec/contracts.md#/entities/work-item-query-contract`
-      // §1.6「选取依据标注」) A Task with NO dependency edge is still selected from
-      // its OWN Task facts (plus the existing satisfied-Slice fallback): there is
-      // no produced output whose consumer-side availability could have been
-      // consumed, so the EXISTING `selected_by` names that basis ONCE. A Task
-      // WITH dependency edges has just consumed the read side's availability
-      // conclusion, so it OMITS the label; an unprovable basis stays the EXISTING
-      // typed gap above — the label never substitutes a refusal.
+      // (S108-A-T01 / `tech-spec/contracts.md#/entities/work-item-query-contract`
+      // §1.6「选取依据标注」; S133-B-T03 label boundary) The label names the
+      // pure-Task-facts basis ONLY when neither a Task dependency edge nor a
+      // non-empty Slice prerequisite availability conclusion was consumed. A
+      // verified consumer-side availability / integrated / carried Slice
+      // prerequisite omits it; an unprovable basis stays the EXISTING typed
+      // gap above — the label never substitutes a refusal.
       return {
         id: 'execute.task.start',
         selectedBy: [
           ...base,
           'task_status=PLANNED',
-          ...(task.depends_on_task_ids.length === 0 ? ['basis=task-facts-only'] : []),
+          ...(task.depends_on_task_ids.length === 0 && !sliceAvailabilityConsumed ? ['basis=task-facts-only'] : []),
         ],
       };
     }
@@ -875,6 +897,7 @@ function plannedRunnableMembers(
     const lane = lanes.get(entry.slice_id);
     if (lane !== undefined && (lane.state === 'CLEANED' || lane.state === 'CARRIED')) return false;
     if (lane !== undefined && (lane.state === 'BLOCKED_BY' || lane.state === 'REPLAN')) return false;
+    if (entry.prerequisite_satisfied === false) return false;
     if (lane !== undefined && (lane.state === 'INTEGRATED' || lane.state === 'CLEANUP_PENDING')) return true;
     if (entry.obligation_satisfied) return false;
     return entry.depends_on.every(satisfied);
@@ -925,7 +948,17 @@ function plannedRunnableMembers(
             : selectUnstartedSliceFrontier(entry.slice_id, phase)
           : oldGenerationLane
             ? selectUnstartedSliceFrontier(entry.slice_id, phase, 'no-current-work-fact')
-            : selectLaneFrontier(lane, detail, [], satisfied, phase, entry.task_ids, taskStartability, entry.redo_task_ids),
+            : selectLaneFrontier(
+                lane,
+                detail,
+                [],
+                satisfied,
+                phase,
+                entry.task_ids,
+                taskStartability,
+                entry.redo_task_ids,
+                entry.prerequisite_verified === true,
+              ),
     };
   });
 }
@@ -955,9 +988,14 @@ function selectPlannedRunnable(
   const declared = new Set(runnablePlan.slices.map((entry) => entry.slice_id));
   const nonRunnable = active.filter((slice) => slice.state === 'BLOCKED_BY' || slice.state === 'REPLAN');
   const planForeign = active.filter((slice) => !declared.has(slice.slice_id));
+  const prerequisiteExcluded = runnablePlan.slices.filter((entry) => entry.prerequisite_satisfied === false);
   const tokens = [
     ...nonRunnable.map(nonRunnableToken),
     ...planForeign.map((slice) => `excluded=${slice.slice_id}:not-in-accepted-plan`),
+    ...prerequisiteExcluded.map(
+      (entry) =>
+        `excluded=${entry.slice_id}:${(entry.prerequisite_gap ?? 'prerequisite-unprovable').replace(/\s+/gu, ' ')}`,
+    ),
   ];
   const members = plannedRunnableMembers(detail, runnablePlan, oldGenerationOnlySliceIds);
   if (members.length === 1) {

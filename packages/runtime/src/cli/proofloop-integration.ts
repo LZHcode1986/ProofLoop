@@ -26,7 +26,21 @@ import {
 // (S95-B-T01 / PO-S95-B-01) The NORMAL pre-write durable precondition: the SAME
 // Work / candidate / CV criterion `execute.git_integration` re-judges after the
 // write, read from the durable MES relation before the transaction may write.
-import { assertNormalIntegrationPrecondition } from '../mes/semantic-event-git';
+import {
+  assertNormalIntegrationPrecondition,
+  type NormalIntegrationPreconditionInput,
+} from '../mes/semantic-event-git';
+
+/**
+ * (S133-D-T01 / PO-S133-D-01; contracts §4.7「Git 写前当前代核验（ADR-110）」)
+ * CLI-supplied collaboration seam of the NORMAL pre-write precondition: only
+ * `cli/proofloop.ts` may read the published Planning Evidence (STATIC-50 S4),
+ * so the Integration adapter forwards the bounded target-scope merge as an
+ * opaque pass-through instead of importing the Evidence publisher itself.
+ */
+export interface IntegrationEntryDeps {
+  readonly readCurrentFacts?: NonNullable<NormalIntegrationPreconditionInput['readCurrentFacts']>;
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -52,6 +66,7 @@ export function runIntegrationDomain(
   root: string,
   command: CliCommand,
   request: CliRequestInput,
+  deps: IntegrationEntryDeps = {},
 ): CliEnvelope {
   if (command.operation !== 'apply') {
     return errorEnvelope(
@@ -76,6 +91,7 @@ export function runIntegrationDomain(
         slice: mapped.slice,
         candidate_ref: mapped.candidate_ref,
         candidate_base_ref: mapped.candidate_base_ref,
+        ...(deps.readCurrentFacts === undefined ? {} : { readCurrentFacts: deps.readCurrentFacts }),
       });
     }
     return okEnvelope(command, applyIntegration(root, mapped));

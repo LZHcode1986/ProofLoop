@@ -188,7 +188,7 @@ Task decomposition 顺序固定为：Slice outcome → Slice obligations → Tas
 machine-read grammar、字段与 fail-closed 规则的唯一 owner 是 `.agents/contracts/brain/automation/planning-owner.md#/entities/accepted-plan-machine-read`（字段级声明唯一出现在该 owner；本 Skill 不复制字段清单，只规定 Planner 的写作义务）：
 
 - **PO 是一等实体、带锚落地**：每条 PO 以 `- <a id="po-<小写 po_id>"></a>**PO-…**：<statement>。seam：…；oracle：…；class：…；owner：…。` 声明；`statement` 是一句可被 CV 逐条反驳的陈述，`oracle` 指向 Tech Authority ref，`owner` 是本 Plan 的真实 Task。地址是 Brain 派发`PO 编号指针`与 CV 回读正文的同一 identity。
-- **Seam 是独立实体，PO 只引用地址**：每条 seam 以 `- <a id="seam-<小写 seam_id>"></a>**SEAM-…**：既有依据 … | 新行为的设计依据为 …` 声明一次（既有行为 ⇒ 引用现有接口或现有测试；新行为 ⇒ 给出设计理由的依据），同一 seam 可被多条 PO 复用；**不在 PO 内复制 seam 定义**。
+- **Seam 是独立实体，PO 只引用地址**：每条 seam 以 `- <a id="seam-<小写 seam_id>"></a>**SEAM-…**：既有依据 … | 新行为的设计依据为 …` 声明一次（既有行为 ⇒ 引用现有接口或现有测试；新行为 ⇒ 给出设计理由的依据），同一 seam 可被多条 PO 复用；**不在 PO 内复制 seam 定义**。对需要新实现的 Task，在其引用的 Seam 中给一个可判错的验证起点。有可复跑的现成用例时，指到具体用例，并说明它区分哪两种结果；没有时，写明观察入口、代表输入和预期结果。该起点只作验证指引，Worker 按原 PO 在已授权模块内补足测试。
 - **Coverage 是覆盖集合类 obligation 的 owner → Plan 枚举**：以 `| Authority owner 分支 | Plan 义务 | kind |` 表逐行登记 owner 分支 ref → PO 编号 → assertion kind；`TRACE` 的覆盖集合清点产物落到这里，SPV 反向核对时从 owner 声明出发重建同一集合。
 - **Slice interface**：每个 Slice 以 `- **<slice-id>**：consumes …；produces …` 声明 produces / consumes，与其深下游 consumer 一致。
 - 历史 accepted Plan 正文冻结：新增实体只约束新 cycle 的 candidate Plan，不回填、不改写历史 Plan。

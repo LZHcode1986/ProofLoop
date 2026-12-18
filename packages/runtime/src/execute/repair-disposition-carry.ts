@@ -98,18 +98,39 @@ function resultIdentityRefs(fact: MesFactEnvelope): readonly string[] {
 }
 
 /** The recorded accepted-Plan generation of one durable fact (read-only). */
-function factGeneration(fact: MesFactEnvelope): {
+interface RecordedGeneration {
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
-} {
+  readonly verificationResultRef: string | undefined;
+  readonly deliveryCycleId: string | undefined;
+}
+function factGeneration(fact: MesFactEnvelope): RecordedGeneration {
   const binding = isObject(fact.plan_binding) ? (fact.plan_binding as Record<string, unknown>) : undefined;
   if (binding === undefined || binding.binding_stage !== 'accepted') {
-    return { planRef: undefined, planDigest: undefined };
+    return { planRef: undefined, planDigest: undefined, verificationResultRef: undefined, deliveryCycleId: undefined };
   }
   return {
     planRef: typeof binding.accepted_plan_ref === 'string' ? binding.accepted_plan_ref : undefined,
     planDigest: typeof binding.plan_digest === 'string' ? binding.plan_digest : undefined,
+    verificationResultRef: typeof binding.verification_result_ref === 'string' ? binding.verification_result_ref : undefined,
+    deliveryCycleId: typeof binding.delivery_cycle_id === 'string' ? binding.delivery_cycle_id : undefined,
   };
+}
+
+/** Exact accepted-generation agreement: Plan ref + digest + verification_result_ref + cycle. */
+function sameRecordedGeneration(left: RecordedGeneration, right: RecordedGeneration): boolean {
+  return (
+    left.planRef !== undefined &&
+    right.planRef !== undefined &&
+    left.planRef === right.planRef &&
+    left.planDigest !== undefined &&
+    right.planDigest !== undefined &&
+    left.planDigest === right.planDigest &&
+    left.verificationResultRef !== undefined &&
+    right.verificationResultRef !== undefined &&
+    left.verificationResultRef === right.verificationResultRef &&
+    left.deliveryCycleId === right.deliveryCycleId
+  );
 }
 
 function taskIdOf(fact: MesFactEnvelope): string | undefined {
@@ -135,6 +156,8 @@ export interface AttemptResultView {
   readonly taskId: string;
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
+  readonly verificationResultRef?: string;
+  readonly deliveryCycleId?: string;
   readonly workId: string;
   readonly resultRef: string | undefined;
   readonly dispositionRef: string | undefined;
@@ -149,6 +172,8 @@ export function attemptResultView(fact: MesFactEnvelope): AttemptResultView {
     taskId: taskId ?? '',
     planRef: generation.planRef,
     planDigest: generation.planDigest,
+    verificationResultRef: generation.verificationResultRef,
+    deliveryCycleId: generation.deliveryCycleId,
     workId: typeof fact.work_id === 'string' ? fact.work_id : '',
     resultRef: typeof fact.result_ref === 'string' ? fact.result_ref : undefined,
     dispositionRef:
@@ -249,9 +274,61 @@ export interface CarryExpectation {
   readonly sliceId: string;
   readonly planRef: string | undefined;
   readonly planDigest: string | undefined;
+  readonly verificationResultRef?: string;
+  readonly deliveryCycleId?: string;
   readonly workId: string;
 }
 
+/**
+ * Resolve the exact accepted generation of the Work attempt an expectation names.
+ * An expectation that already carries verification_result_ref is accepted as-is;
+ * one that does not (the existing handler/tests shape) derives it from the unique
+ * durable Work fact of that same scope/attempt. A missing or ambiguous
+ * attribution stays unresolved and later exact-generation checks fail closed.
+ */
+function expectationWithGeneration(
+  facts: readonly MesFactEnvelope[],
+  expectation: CarryExpectation,
+): CarryOutcome<CarryExpectation> {
+  if (expectation.verificationResultRef !== undefined) {
+    if (expectation.planRef === undefined || expectation.planDigest === undefined) {
+      return fail('carry-non-current', 'the expectation carries no Plan ref / digest to identify its accepted generation');
+    }
+    return ok(expectation);
+  }
+  const works = facts.filter((fact) => {
+    if (fact.fact_kind !== 'work' || fact.work_id !== expectation.workId) return false;
+    const scope = isObject(fact.scope) ? (fact.scope as Record<string, unknown>) : undefined;
+    if (scope?.stage_id !== expectation.stageId || scope?.slice_id !== expectation.sliceId) return false;
+    const generation = factGeneration(fact);
+    return (
+      generation.planRef !== undefined &&
+      generation.planDigest !== undefined &&
+      generation.verificationResultRef !== undefined
+    );
+  });
+  if (works.length !== 1) return ok(expectation);
+  const generation = factGeneration(works[0]);
+  return ok({
+    ...expectation,
+    verificationResultRef: generation.verificationResultRef,
+    ...(generation.deliveryCycleId !== undefined ? { deliveryCycleId: generation.deliveryCycleId } : {}),
+  });
+}
+
+/** Exact accepted-generation agreement against a resolved expectation. */
+function generationMatchesExpectation(generation: RecordedGeneration, expectation: CarryExpectation): boolean {
+  return (
+    generation.planRef !== undefined &&
+    generation.planDigest !== undefined &&
+    generation.verificationResultRef !== undefined &&
+    expectation.planRef === generation.planRef &&
+    expectation.planDigest === generation.planDigest &&
+    expectation.verificationResultRef !== undefined &&
+    expectation.verificationResultRef === generation.verificationResultRef &&
+    (expectation.deliveryCycleId === undefined || expectation.deliveryCycleId === generation.deliveryCycleId)
+  );
+}
 /** The scope / generation agreement between a disposition and the carried Result. */
 function dispositionMatchesExpectation(
   disposition: RepairCarryDisposition,
@@ -265,15 +342,14 @@ function dispositionMatchesExpectation(
     )}, not the carried Result's ${JSON.stringify(expectation.stageId)}/${JSON.stringify(expectation.sliceId)}`;
   }
   const generation = factGeneration(fact);
-  if (
-    generation.planRef !== expectation.planRef ||
-    (generation.planDigest !== undefined && generation.planDigest !== expectation.planDigest)
-  ) {
+  if (!generationMatchesExpectation(generation, expectation)) {
     return `disposition ${JSON.stringify(disposition.ref)} binds accepted Plan generation ${JSON.stringify(
       generation.planRef,
-    )}/${JSON.stringify(generation.planDigest)}, not the carried Result's ${JSON.stringify(
-      expectation.planRef,
-    )}/${JSON.stringify(expectation.planDigest)}`;
+    )}/${JSON.stringify(generation.planDigest)} verification ${JSON.stringify(
+      generation.verificationResultRef,
+    )}, not the carried Result's ${JSON.stringify(expectation.planRef)}/${JSON.stringify(
+      expectation.planDigest,
+    )} verification ${JSON.stringify(expectation.verificationResultRef)}`;
   }
   return undefined;
 }
@@ -297,8 +373,11 @@ function dispositionMatchesExpectation(
 export function resolveNamedCarryResult(
   facts: readonly MesFactEnvelope[],
   disposition: RepairCarryDisposition,
-  expectation: CarryExpectation,
+  rawExpectation: CarryExpectation,
 ): CarryOutcome<MesFactEnvelope> {
+  const resolvedExpectation = expectationWithGeneration(facts, rawExpectation);
+  if (!resolvedExpectation.ok) return resolvedExpectation;
+  const expectation = resolvedExpectation.value;
   const dispositionMismatch = dispositionMatchesExpectation(disposition, expectation);
   if (dispositionMismatch !== undefined) return fail('disposition-unresolved', dispositionMismatch);
 
@@ -370,8 +449,7 @@ export function resolveNamedCarryResult(
   const [result] = [...named.values()];
   const generation = factGeneration(result);
   if (
-    generation.planRef !== expectation.planRef ||
-    generation.planDigest !== expectation.planDigest ||
+    !generationMatchesExpectation(generation, expectation) ||
     result.work_id !== expectation.workId
   ) {
     return fail(
@@ -395,8 +473,39 @@ function expectationOf(view: AttemptResultView): CarryExpectation {
     sliceId: sliceOfTask(view.taskId),
     planRef: view.planRef,
     planDigest: view.planDigest,
+    verificationResultRef: view.verificationResultRef,
+    deliveryCycleId: view.deliveryCycleId,
     workId: view.workId,
   };
+}
+
+/**
+ * Resolve the exact generation of a projected view from its durable Result fact
+ * when the caller projection omitted verificationResultRef (read-side views).
+ */
+function expectationFromView(facts: readonly MesFactEnvelope[], view: AttemptResultView): CarryExpectation {
+  const base = expectationOf(view);
+  if (base.verificationResultRef !== undefined) return base;
+  const durable = facts.filter(
+    (fact) =>
+      fact.fact_kind === 'result' &&
+      (fact.fact_id === view.factId || (view.resultRef !== undefined && fact.result_ref === view.resultRef)),
+  );
+  if (durable.length === 1) {
+    const generation = factGeneration(durable[0]);
+    if (
+      generation.planRef === base.planRef &&
+      generation.planDigest === base.planDigest &&
+      generation.verificationResultRef !== undefined
+    ) {
+      return {
+        ...base,
+        verificationResultRef: generation.verificationResultRef,
+        ...(generation.deliveryCycleId !== undefined ? { deliveryCycleId: generation.deliveryCycleId } : {}),
+      };
+    }
+  }
+  return base;
 }
 
 /**
@@ -434,7 +543,7 @@ export function resolveAttemptCarryCurrent(
         } — typed fail closed, never resolved by array order / newest-wins / Git recency`,
       };
     }
-    const named = resolveNamedCarryResult(facts, disposition.value, expectationOf(result));
+    const named = resolveNamedCarryResult(facts, disposition.value, expectationFromView(facts, result));
     if (!named.ok) {
       return {
         kind: 'ambiguous',
@@ -471,16 +580,17 @@ export function resolveAttemptCarryCurrent(
  */
 export function resolveAttemptCurrentResult(
   facts: readonly MesFactEnvelope[],
-  expectation: CarryExpectation,
+  rawExpectation: CarryExpectation,
 ): CarryOutcome<MesFactEnvelope> {
-  const results = facts.filter(
-    (fact) =>
-      fact.fact_kind === 'result' &&
-      taskIdOf(fact) === expectation.taskId &&
-      fact.work_id === expectation.workId &&
-      factGeneration(fact).planRef === expectation.planRef &&
-      factGeneration(fact).planDigest === expectation.planDigest,
-  );
+  const resolvedExpectation = expectationWithGeneration(facts, rawExpectation);
+  if (!resolvedExpectation.ok) return resolvedExpectation;
+  const expectation = resolvedExpectation.value;
+  const results = facts.filter((fact) => {
+    if (fact.fact_kind !== 'result') return false;
+    if (taskIdOf(fact) !== expectation.taskId) return false;
+    if (fact.work_id !== expectation.workId) return false;
+    return generationMatchesExpectation(factGeneration(fact), expectation);
+  });
   if (results.length === 0) {
     return fail(
       'carry-missing',
@@ -615,12 +725,31 @@ export function validateDispositionCarryEdge(input: {
   }
   const [result] = [...named.values()];
   const generation = factGeneration(result);
+  const dispositionGeneration = factGeneration(input.disposition.fact);
+  const resultWorkId = typeof result.work_id === 'string' ? result.work_id : '';
+  const dispositionWorkId = typeof input.disposition.fact.work_id === 'string' ? input.disposition.fact.work_id : '';
+  if (!sameRecordedGeneration(dispositionGeneration, generation) || dispositionWorkId !== resultWorkId) {
+    return fail(
+      'carry-non-current',
+      `basis_refs name Result ${JSON.stringify(result.fact_id)} of generation ${JSON.stringify(generation.planRef)}/${JSON.stringify(
+        generation.planDigest,
+      )} verification ${JSON.stringify(generation.verificationResultRef)} attempt ${JSON.stringify(resultWorkId)}, but disposition ${JSON.stringify(
+        input.disposition.ref,
+      )} binds generation ${JSON.stringify(dispositionGeneration.planRef)}/${JSON.stringify(
+        dispositionGeneration.planDigest,
+      )} verification ${JSON.stringify(dispositionGeneration.verificationResultRef)} attempt ${JSON.stringify(
+        dispositionWorkId,
+      )} — a carry edge must name the same original Work and exact accepted generation`,
+    );
+  }
   const expectation: CarryExpectation = {
     taskId: taskIdOf(result) as string,
     stageId: stageOfTask(taskIdOf(result) as string),
     sliceId: sliceOfTask(taskIdOf(result) as string),
     planRef: generation.planRef,
     planDigest: generation.planDigest,
+    verificationResultRef: generation.verificationResultRef,
+    deliveryCycleId: generation.deliveryCycleId,
     workId: typeof result.work_id === 'string' ? result.work_id : '',
   };
   const current = resolveAttemptCurrentResult(input.facts, expectation);

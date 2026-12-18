@@ -33,9 +33,12 @@
  * `slice_id`) and the mechanical Git result of the completed transaction.
  */
 import {
+  acceptedGenerationBindingMatches,
   resolveCurrentAcceptedGeneration,
   resolveCurrentWorkTip,
   resolveWorkLineageTips,
+  workLineageKeyForAcceptedGeneration,
+  workLineageKeyOf,
 } from './binding';
 import {
   isCycleClosed,
@@ -714,17 +717,28 @@ function gateIntegration(
 }
 
 /**
- * (S95-B-T01 / PO-S95-B-01; `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`
- * 「机械强制」/ `.agents/contracts/brain/automation/integration.md`)
+ * (S95-B-T01 / PO-S95-B-01; S133-D-T01 / PO-S133-D-01;
+ * `tech-spec/contracts.md#/entities/parallel-stage-integration-contract`
+ * 「Git 写前当前代核验（ADR-110）」/ `.agents/contracts/brain/automation/integration.md`)
  *
  * The NORMAL `integration apply` PRE-WRITE durable precondition. The public
  * Integration entry must not create the integration commit before the SAME
- * three facts `execute.git_integration` re-judges after the write are proven —
- * this is the pre-write half of ONE criterion, never a second one:
+ * facts `execute.git_integration` re-judges after the write are proven — this
+ * is the pre-write half of ONE criterion, never a second one:
  *
- *  1. the CURRENT Work attempt of the lane (`resolveWorkLineageTips`, the ONE
- *     shared lineage owner): a superseded attempt is history, never the subject
- *     of a new integration;
+ *  0. the target Stage/Slice's durable Work locates the one delivery cycle;
+ *     the CLI-side bounded Planning-evidence read supplies the current
+ *     generation relation on the operation's controlled Git basis (the same
+ *     durable snapshot merged in memory with the published Planning views);
+ *     the existing open-cycle owner must confirm that unique open cycle;
+ *  1. the unique current accepted Plan generation of that (stage, cycle)
+ *     (`resolveCurrentAcceptedGeneration`, the ONE accepted-generation owner)
+ *     and the CURRENT Work attempt of the lane in THAT generation
+ *     (`resolveWorkLineageTips` + `workLineageKeyOf` +
+ *     `acceptedGenerationBindingMatches`): a superseded attempt OR an old
+ *     accepted-generation attempt is history, never the subject of a new
+ *     integration; zero matches (the current generation has no Work) and
+ *     several matches (ambiguous lane identity) both refuse;
  *  2. that attempt's ONE durable candidate Git fact: its published
  *     `candidate_ref` resolves to the recorded candidate commit, and its exact
  *     changed-path set equals the REAL `parent..candidate` patch (the immutable
@@ -733,23 +747,30 @@ function gateIntegration(
  *     tree basis (`readCvBasis`, the SAME reader the post-write gate consumes;
  *     basis = candidate parent + `basisDigestOfCommit(parent, candidate tree)`).
  *
- * Read set: the DURABLE MES relation only (`createMesSnapshotStore`). The apply
- * runs before any event binding exists, and a live cycle's accepted generation
- * may live only in published Evidence — so a generation-level currentness
- * filter (`selectCurrentOperationalFacts`) would classify every Execute fact as
- * relation-unverifiable here. Attempt currentness is therefore the durable
- * lineage tip, and the CV round is read from the records that carry that
- * attempt's OWN `work_id` — another attempt's PASS on the same basis never
- * answers this tree (the S93-F-T02 superseded-attempt rule). Generation-level
- * currentness stays the authority of the post-write gate, which runs with the
- * event's evidence binding.
+ * The Planning-evidence read is never performed here: only the CLI
+ * (`cli/proofloop.ts`) may perform the bounded Rule-B planning read and merge the
+ * published Planning views (STATIC-50 S4). The caller supplies that bounded
+ * merge for the PROVEN target pair; without it the current generation cannot
+ * be proven and the precondition fails closed (no PA never skips verification).
  *
  * A lane with NO durable Work fact (historical Slice lane / pure-Git fixture)
  * has no durable candidate/CV relation to prove: the precondition does not
  * apply (returns `applies: false`) and the mechanical transaction keeps its
- * original behavior. An unreadable MES relation is NEVER "no Work" (fail
- * closed).
+ * original behavior. An unreadable MES relation or an unreadable Planning
+ * relation is NEVER "no Work" (fail closed). Read failures, missing PA,
+ * broken/unsupported chains, wrong cycles and multiple open cycles all refuse
+ * with `INTEGRATION.PRECONDITION_UNPROVEN` before any Git write.
  */
+export interface NormalIntegrationTargetScope {
+  readonly stage_id: string;
+  readonly delivery_cycle_id: string;
+}
+
+export type NormalIntegrationCurrentFactsReader = (
+  durableFacts: readonly MesFactEnvelope[],
+  target: NormalIntegrationTargetScope,
+) => readonly MesFactEnvelope[];
+
 export interface NormalIntegrationPreconditionInput {
   /** Canonical Project Root — the owner of the durable MES relation. */
   readonly project_root: string;
@@ -757,6 +778,12 @@ export interface NormalIntegrationPreconditionInput {
   readonly slice: string;
   readonly candidate_ref: string;
   readonly candidate_base_ref: string;
+  /**
+   * CLI-side read-only merge of the proven target pair's published Planning
+   * views with the SAME durable snapshot pass. Absent ⇒ the current accepted
+   * generation is unprovable ⇒ typed no-write.
+   */
+  readonly readCurrentFacts?: NormalIntegrationCurrentFactsReader;
 }
 
 export interface NormalIntegrationPrecondition {
@@ -765,6 +792,28 @@ export interface NormalIntegrationPrecondition {
   readonly work_id?: string;
   readonly candidate_sha?: string;
   readonly base_sha?: string;
+}
+
+/**
+ * The target-scope view handed to the EXISTING open-cycle owner. The durable
+ * snapshot is project-wide and retains historical `cycle_anchor` facts of
+ * archived Stages (scope-less, with no surviving `project_ready` closure);
+ * those unrelated cycles are not part of the target Stage's open-cycle
+ * question. Keep every fact of the target Stage (so a second open cycle of
+ * that Stage still reaches the owner as ambiguity) plus every fact naming the
+ * target delivery cycle (its anchor, same-cycle supports and terminal), and
+ * never drop/relax any rule of `resolveCurrentOpenCycle` itself.
+ */
+function targetScopeOpenCycleFacts(
+  facts: readonly MesFactEnvelope[],
+  target: { readonly stage_id: string; readonly delivery_cycle_id: string },
+): readonly MesFactEnvelope[] {
+  return facts.filter((fact) => {
+    if (fact.scope?.stage_id === target.stage_id) return true;
+    if (fact.plan_binding?.delivery_cycle_id === target.delivery_cycle_id) return true;
+    const cycle = (fact as unknown as { readonly delivery_cycle_id?: unknown }).delivery_cycle_id;
+    return cycle === target.delivery_cycle_id;
+  });
 }
 
 export function assertNormalIntegrationPrecondition(
@@ -777,9 +826,9 @@ export function assertNormalIntegrationPrecondition(
       `integration apply ${laneLabel} ${message} — no Git write`,
     );
   };
-  let facts: readonly MesFactEnvelope[];
+  let durableFacts: readonly MesFactEnvelope[];
   try {
-    facts = createMesSnapshotStore(input.project_root).read();
+    durableFacts = createMesSnapshotStore(input.project_root).read();
   } catch (error) {
     return refuse(
       `cannot read the durable MES relation at ${JSON.stringify(input.project_root)} (${
@@ -791,68 +840,197 @@ export function assertNormalIntegrationPrecondition(
     fact.scope?.stage_id === input.stage &&
     fact.scope?.slice_id === input.slice &&
     fact.scope?.task_id === undefined;
-  const laneWorkFacts = facts.filter((fact) => fact.fact_kind === 'work' && laneScope(fact));
+  const laneWorkFacts = durableFacts.filter((fact) => fact.fact_kind === 'work' && laneScope(fact));
   // No durable Work at all: the historical Slice lane / pure-Git fixture keeps
   // the mechanical transaction's original behavior verbatim.
   if (laneWorkFacts.length === 0) return { applies: false };
-  // 1. The CURRENT Work attempt: the lane's Work facts must be a lineage tip.
+
+  // Locate the target scope's delivery cycle from the durable Work ONLY (never
+  // from filenames, candidate refs or caller-reported generations).
+  const locatedCycles = new Set<string>();
+  const unlocatable = new Set<string>();
+  for (const fact of laneWorkFacts) {
+    const cycle = fact.plan_binding?.delivery_cycle_id;
+    if (typeof cycle === 'string' && cycle.length > 0) locatedCycles.add(cycle);
+    else unlocatable.add(String(fact.work_id));
+  }
+  if (unlocatable.size > 0) {
+    return refuse(
+      `has durable Work attempt(s) naming no delivery cycle (${[...unlocatable]
+        .sort()
+        .map((workId) => JSON.stringify(workId))
+        .join(', ')}) — the target scope's accepted generation cannot be located`,
+    );
+  }
+  if (locatedCycles.size !== 1) {
+    return refuse(
+      `has durable Work attempts naming ${locatedCycles.size} delivery cycles (${[...locatedCycles]
+        .sort()
+        .map((cycle) => JSON.stringify(cycle))
+        .join(', ')}) — the target scope's (stage, delivery cycle) is not unique`,
+    );
+  }
+  const targetCycle = [...locatedCycles][0];
+  if (input.readCurrentFacts === undefined) {
+    return refuse(
+      `has no provided read of the published Planning Evidence of target scope ${input.stage}/${targetCycle} — the current accepted generation cannot be proven and is never skipped`,
+    );
+  }
+  let facts: readonly MesFactEnvelope[];
+  try {
+    facts = input.readCurrentFacts(durableFacts, {
+      stage_id: input.stage,
+      delivery_cycle_id: targetCycle,
+    });
+  } catch (error) {
+    return refuse(
+      `cannot read the published Planning Evidence of target scope ${input.stage}/${targetCycle} (${
+        error instanceof Error ? error.message : String(error)
+      }) — the current accepted generation cannot be proven`,
+    );
+  }
+  // The EXISTING open-cycle owner must agree that this located pair is the
+  // unique open delivery cycle of the target scope relation (unrelated
+  // historical cycle anchors of archived Stages are not target scope).
+  const openCycleFacts = targetScopeOpenCycleFacts(facts, {
+    stage_id: input.stage,
+    delivery_cycle_id: targetCycle,
+  });
+  let openCycle: string;
+  try {
+    openCycle = resolveCurrentOpenCycle(
+      'integration apply',
+      openCycleFacts,
+      openCycleDurabilityOfContext({
+        current: openCycleFacts,
+        durableFactIds: new Set(durableFacts.map((fact) => fact.fact_id)),
+      }),
+      GIT_TEXTS,
+    );
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      return refuse(
+        `cannot establish the unique open delivery cycle of target scope ${input.stage}/${targetCycle} (${error.message})`,
+      );
+    }
+    throw error;
+  }
+  if (openCycle !== targetCycle) {
+    return refuse(
+      `located delivery cycle ${JSON.stringify(targetCycle)} is not the unique current open delivery cycle ${JSON.stringify(openCycle)}`,
+    );
+  }
+  // 1. The unique current accepted Plan generation of this (stage, cycle).
+  let generation: MesFactEnvelope;
+  try {
+    generation = resolveCurrentAcceptedGeneration('integration apply', facts, input.stage, targetCycle, GIT_TEXTS);
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      return refuse(
+        `cannot resolve the current accepted Plan generation of target scope ${input.stage}/${targetCycle} (${error.message})`,
+      );
+    }
+    throw error;
+  }
+  const generationBinding = generation.plan_binding;
+  const acceptedBinding = generationBinding?.binding_stage === 'accepted' ? generationBinding : undefined;
+  const acceptedRef = acceptedBinding?.accepted_plan_ref;
+  const acceptedDigest = acceptedBinding?.plan_digest;
+  const acceptedVerificationRef = acceptedBinding?.verification_result_ref;
+  if (
+    acceptedBinding === undefined ||
+    typeof acceptedRef !== 'string' ||
+    acceptedRef.length === 0 ||
+    typeof acceptedDigest !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(acceptedDigest) ||
+    typeof acceptedVerificationRef !== 'string' ||
+    acceptedVerificationRef.length === 0
+  ) {
+    return refuse(
+      `current accepted generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} of target scope ${input.stage}/${targetCycle} carries no exact accepted Plan ref + 64-hex digest + verification_result_ref — the verified generation identity in force is not addressable`,
+    );
+  }
+  // The Slice's unique Work tip IN THAT generation (exact generation binding +
+  // lineage key: same digest from another verified generation never matches).
   const tips = resolveWorkLineageTips(facts);
   if (!tips.ok) {
     return refuse(`cannot resolve the current Work lineage tips (${tips.error})`);
   }
-  const laneTips = tips.tips.filter((fact) => fact.fact_kind === 'work' && laneScope(fact));
-  if (laneTips.length === 0) {
-    const workIds = [...new Set(laneWorkFacts.map((fact) => JSON.stringify(String(fact.work_id))))].sort();
+  const lineageKey = workLineageKeyForAcceptedGeneration(input.stage, input.slice, acceptedBinding);
+  if (lineageKey === undefined) {
     return refuse(
-      `has no CURRENT Work attempt: the durable Work attempt(s) ${workIds.join(', ')} are not a lineage tip — an old/foreign attempt is never integrated`,
+      `current accepted generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} of target scope ${input.stage}/${targetCycle} carries no proven Work lineage key for this lane`,
     );
   }
-  // 2. That attempt's ONE durable candidate, matching the requested ref.
-  const matches: { readonly workId: string; readonly fact: MesFactEnvelope }[] = [];
-  for (const tip of laneTips) {
-    const workId = String(tip.work_id);
-    const candidates = currentLaneGitFacts(facts, { stageId: input.stage, sliceId: input.slice, workId }, 'candidate');
-    if (candidates.length === 0) continue;
-    if (candidates.length !== 1) {
-      return refuse(
-        `finds ${candidates.length} durable candidate Git facts on current Work attempt ${JSON.stringify(
-          workId,
-        )} — an ambiguous candidate is never integrated`,
-      );
-    }
-    if (String(candidates[0].candidate_ref) === input.candidate_ref) matches.push({ workId, fact: candidates[0] });
-  }
-  const currentWorkIds = [...new Set(laneTips.map((tip) => JSON.stringify(String(tip.work_id))))].sort();
-  if (matches.length === 0) {
+  const currentTips = tips.tips.filter(
+    (fact) =>
+      fact.fact_kind === 'work' &&
+      laneScope(fact) &&
+      acceptedGenerationBindingMatches(fact.plan_binding, acceptedBinding) &&
+      workLineageKeyOf(fact) === lineageKey,
+  );
+  const workIds = [...new Set(laneWorkFacts.map((fact) => JSON.stringify(String(fact.work_id))))].sort();
+  if (currentTips.length === 0) {
     return refuse(
-      `candidate_ref ${JSON.stringify(input.candidate_ref)} is not the durable candidate of any CURRENT Work attempt (${currentWorkIds.join(
-        ', ',
+      `has no CURRENT Work attempt in the current accepted Plan generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} of delivery cycle ${JSON.stringify(targetCycle)} (durable Work attempt(s): ${
+        workIds.join(', ') || 'none'
+      }) — an old/foreign attempt is never integrated`,
+    );
+  }
+  if (currentTips.length > 1) {
+    return refuse(
+      `finds ${currentTips.length} CURRENT Work attempts in the current accepted Plan generation ${JSON.stringify(
+        String(generation.fact_id),
+      )} (${currentTips
+        .map((fact) => JSON.stringify(String(fact.work_id)))
+        .sort()
+        .join(', ')}) — an ambiguous lane Work identity is never integrated`,
+    );
+  }
+  const currentWork = currentTips[0];
+  const currentWorkId = String(currentWork.work_id);
+  // 2. That attempt's ONE durable candidate, matching the requested ref.
+  const candidates = currentLaneGitFacts(
+    facts,
+    { stageId: input.stage, sliceId: input.slice, workId: currentWorkId },
+    'candidate',
+  );
+  if (candidates.length > 1) {
+    return refuse(
+      `finds ${candidates.length} durable candidate Git facts on current Work attempt ${JSON.stringify(
+        currentWorkId,
+      )} — an ambiguous candidate is never integrated`,
+    );
+  }
+  const candidate = candidates.length === 1 ? candidates[0] : undefined;
+  if (candidate === undefined || String(candidate.candidate_ref) !== input.candidate_ref) {
+    return refuse(
+      `candidate_ref ${JSON.stringify(input.candidate_ref)} is not the durable candidate of any CURRENT Work attempt (${JSON.stringify(
+        currentWorkId,
       )}) — an old/foreign candidate ref is never integrated`,
     );
   }
-  if (matches.length > 1) {
-    return refuse(
-      `candidate_ref ${JSON.stringify(input.candidate_ref)} is claimed by ${matches.length} current Work attempts (${matches
-        .map((match) => JSON.stringify(match.workId))
-        .join(', ')}) — an ambiguous lane identity is never integrated`,
-    );
-  }
-  const lane = matches[0];
   // (S95-C-T01 / PO-S95-C-01; contracts §4.7「冲突授权」) The accepted exact
   // conflict Finding closes this attempt's normal-write and queue eligibility
   // BEFORE any successor Work exists: the same lane must be rebuilt and a new
   // Work attempt opened, never re-integrated from the old candidate.
-  if (conflictClosedWorkIds(facts).has(lane.workId)) {
+  if (conflictClosedWorkIds(facts).has(currentWorkId)) {
     return refuse(
       `belongs to the Work attempt ${JSON.stringify(
-        lane.workId,
+        currentWorkId,
       )} whose exact conflict Finding the Brain already ACCEPTED — that attempt's normal-write and queue eligibility is closed, so its candidate is never integrated again`,
     );
   }
-  const recordedSha = String(lane.fact.commit_sha);
-  const recordedFiles = (lane.fact.changed_files ?? []).map(String).sort();
+  const recordedSha = String(candidate.commit_sha);
+  const recordedFiles = (candidate.changed_files ?? []).map(String).sort();
   if (recordedFiles.length === 0) {
-    return refuse(`durable candidate Git fact ${JSON.stringify(String(lane.fact.fact_id))} carries no changed-path set`);
+    return refuse(`durable candidate Git fact ${JSON.stringify(String(candidate.fact_id))} carries no changed-path set`);
   }
   let candidateEvidence: CommitEvidence;
   try {
@@ -906,7 +1084,7 @@ export function assertNormalIntegrationPrecondition(
   const digest = basisDigestOfCommit(parent, candidateEvidence.tree);
   const laneFacts = facts.filter(
     (fact) =>
-      !(fact.fact_kind === 'result' && typeof fact.work_id === 'string' && fact.work_id !== lane.workId),
+      !(fact.fact_kind === 'result' && typeof fact.work_id === 'string' && fact.work_id !== currentWorkId),
   );
   const reading = readCvBasis(laneFacts, {
     stage_id: input.stage,
@@ -916,7 +1094,7 @@ export function assertNormalIntegrationPrecondition(
   if (!reading.trustworthy) {
     return refuse(
       `cannot establish the current Work attempt ${JSON.stringify(
-        lane.workId,
+        currentWorkId,
       )} CV round on the candidate tree basis (head ${JSON.stringify(parent)} + digest ${JSON.stringify(
         digest,
       )}): ${reading.reason} — only ONE trustworthy durable CV record may back the integration`,
@@ -924,12 +1102,12 @@ export function assertNormalIntegrationPrecondition(
   }
   if (reading.verdict !== 'PASS') {
     return refuse(
-      `the current Work attempt ${JSON.stringify(lane.workId)} CV round is ${JSON.stringify(
+      `the current Work attempt ${JSON.stringify(currentWorkId)} CV round is ${JSON.stringify(
         reading.verdict,
       )} for the candidate tree — only a durable PASS may be integrated`,
     );
   }
-  return { applies: true, work_id: lane.workId, candidate_sha: candidateEvidence.commit, base_sha: parent };
+  return { applies: true, work_id: currentWorkId, candidate_sha: candidateEvidence.commit, base_sha: parent };
 }
 /**
  * (S95-C-T01 / PO-S95-C-02, PO-S95-C-03;
@@ -942,10 +1120,17 @@ export function assertNormalIntegrationPrecondition(
  * candidate commit — so the mechanical Git seam never re-derives (and never
  * trusts a caller-supplied) rebuild target.
  *
- * Read set: the durable MES relation only (`createMesSnapshotStore`), exactly
- * like `assertNormalIntegrationPrecondition`. An unreadable relation is NEVER
- * "no conflict": it fails closed with the worktree family's typed
- * `WORKTREE.REBUILD_INVALID`, naming the missing input.
+ * Read set: the durable MES relation (`createMesSnapshotStore`) plus the
+ * CLI-side bounded read-only Planning assembly for the target pair — the SAME
+ * published-Planning + durable-snapshot merge as
+ * `assertNormalIntegrationPrecondition` (S133-D-T02 reuses the T01 assembly;
+ * the read itself stays in `cli/proofloop.ts`, STATIC-50 S4). The existing
+ * open-cycle and current-accepted-generation owners prove the target scope's
+ * current generation; `resolveConflictRebuildBasis` then proves the Finding
+ * and its ACCEPTED disposition belong to that generation's unique current
+ * Work attempt. Missing PA, unreadable relation, wrong/superseded generation
+ * and old/non-tip attempts all fail closed with `WORKTREE.REBUILD_INVALID`
+ * before any Git write.
  */
 export interface LaneRebuildPreconditionInput {
   /** Canonical Project Root — the owner of the durable MES relation. */
@@ -954,6 +1139,13 @@ export interface LaneRebuildPreconditionInput {
   readonly slice: string;
   /** The exact durable conflict Finding fact the rebuild continues. */
   readonly conflict_finding_ref: string;
+  /**
+   * CLI-side read-only merge of the proven target pair's published Planning
+   * views with the SAME durable snapshot pass (S133-D-T02; the T01 bounded
+   * assembly reused). Absent ⇒ the current accepted generation is unprovable
+   * ⇒ typed WORKTREE.REBUILD_INVALID, zero Git write.
+   */
+  readonly readCurrentFacts?: NormalIntegrationCurrentFactsReader;
 }
 
 export interface LaneRebuildPrecondition {
@@ -968,16 +1160,104 @@ export interface LaneRebuildPrecondition {
 
 export function assertLaneRebuildPrecondition(input: LaneRebuildPreconditionInput): LaneRebuildPrecondition {
   const laneLabel = `stage ${JSON.stringify(input.stage)} slice ${JSON.stringify(input.slice)}`;
+  const refuse = (message: string): never => {
+    throw new GitWorktreeError('WORKTREE.REBUILD_INVALID', `same-lane rebuild ${laneLabel} ${message} — no Git write`);
+  };
+  let durableFacts: readonly MesFactEnvelope[];
+  try {
+    durableFacts = createMesSnapshotStore(input.project_root).read();
+  } catch (error) {
+    return refuse(
+      `cannot read the durable MES relation at ${JSON.stringify(input.project_root)} (${
+        error instanceof Error ? error.message : String(error)
+      }) — an unreadable relation never authorizes a rebuild`,
+    );
+  }
+  const laneScope = (fact: MesFactEnvelope): boolean =>
+    fact.scope?.stage_id === input.stage &&
+    fact.scope?.slice_id === input.slice &&
+    fact.scope?.task_id === undefined;
+  const laneWorkFacts = durableFacts.filter((fact) => fact.fact_kind === 'work' && laneScope(fact));
+  if (laneWorkFacts.length === 0) {
+    return refuse(
+      'has no durable Work attempt for this lane — the target scope delivery cycle and its current accepted Plan generation cannot be located',
+    );
+  }
+  const locatedCycles = new Set<string>();
+  const unlocatable = new Set<string>();
+  for (const fact of laneWorkFacts) {
+    const cycle = fact.plan_binding?.delivery_cycle_id;
+    if (typeof cycle === 'string' && cycle.length > 0) locatedCycles.add(cycle);
+    else unlocatable.add(String(fact.work_id));
+  }
+  if (unlocatable.size > 0) {
+    return refuse(
+      `has durable Work attempt(s) naming no delivery cycle (${[...unlocatable]
+        .sort()
+        .map((workId) => JSON.stringify(workId))
+        .join(', ')}) — the target scope's accepted generation cannot be located`,
+    );
+  }
+  if (locatedCycles.size !== 1) {
+    return refuse(
+      `has durable Work attempts naming ${locatedCycles.size} delivery cycles (${[...locatedCycles]
+        .sort()
+        .map((cycle) => JSON.stringify(cycle))
+        .join(', ')}) — the target scope's (stage, delivery cycle) is not unique`,
+    );
+  }
+  const targetCycle = [...locatedCycles][0];
+  if (input.readCurrentFacts === undefined) {
+    return refuse(
+      `has no provided read of the published Planning Evidence of target scope ${input.stage}/${targetCycle} — the current accepted generation cannot be proven and is never skipped`,
+    );
+  }
   let facts: readonly MesFactEnvelope[];
   try {
-    facts = createMesSnapshotStore(input.project_root).read();
+    facts = input.readCurrentFacts(durableFacts, {
+      stage_id: input.stage,
+      delivery_cycle_id: targetCycle,
+    });
   } catch (error) {
-    throw new GitWorktreeError(
-      'WORKTREE.REBUILD_INVALID',
-      `same-lane rebuild ${laneLabel} cannot read the durable MES relation at ${JSON.stringify(
-        input.project_root,
-      )} (${error instanceof Error ? error.message : String(error)}) — an unreadable relation never authorizes a rebuild`,
+    return refuse(
+      `cannot read the published Planning Evidence of target scope ${input.stage}/${targetCycle} (${
+        error instanceof Error ? error.message : String(error)
+      }) — the current accepted generation cannot be proven`,
     );
+  }
+  const openCycleFacts = targetScopeOpenCycleFacts(facts, {
+    stage_id: input.stage,
+    delivery_cycle_id: targetCycle,
+  });
+  let openCycle: string;
+  try {
+    openCycle = resolveCurrentOpenCycle(
+      'worktree rebuild',
+      openCycleFacts,
+      openCycleDurabilityOfContext({
+        current: openCycleFacts,
+        durableFactIds: new Set(durableFacts.map((fact) => fact.fact_id)),
+      }),
+      GIT_TEXTS,
+    );
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      return refuse(`cannot establish the unique open delivery cycle of target scope ${input.stage}/${targetCycle} (${error.message})`);
+    }
+    throw error;
+  }
+  if (openCycle !== targetCycle) {
+    return refuse(`located delivery cycle ${JSON.stringify(targetCycle)} is not the unique current open delivery cycle ${JSON.stringify(openCycle)}`);
+  }
+  try {
+    resolveCurrentAcceptedGeneration('worktree rebuild', facts, input.stage, targetCycle, GIT_TEXTS);
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      return refuse(
+        `cannot resolve the current accepted Plan generation of target scope ${input.stage}/${targetCycle} (${error.message})`,
+      );
+    }
+    throw error;
   }
   let basis: ConflictRebuildBasis;
   try {
@@ -988,7 +1268,7 @@ export function assertLaneRebuildPrecondition(input: LaneRebuildPreconditionInpu
     });
   } catch (error) {
     if (error instanceof IntegrationStateError) {
-      throw new GitWorktreeError('WORKTREE.REBUILD_INVALID', `same-lane rebuild ${laneLabel} ${error.message}`);
+      return refuse(error.message);
     }
     throw error;
   }

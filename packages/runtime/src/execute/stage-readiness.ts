@@ -80,24 +80,35 @@ import { readGitHead } from '../git-source';
 import {
   describeExecutionReadyForReview,
   deriveNarrowCarryObservations,
+  deriveNarrowCarrySliceConclusions,
   LaneProgressionError,
   type ExecutionReadinessSliceView,
   type NarrowCarrySliceObservation,
 } from './lane';
 import type { AcceptedPlanTaskGraph } from './plan-task-graph';
 import {
+  buildSlicePrerequisitePlanProjection,
   isLaneBasisWorktreeReality,
+  planTaskObligationsOf,
   resolveDependencyEvidenceInConsumerBasis,
+  resolveSlicePrerequisitesInConsumerBasis,
   SuccessorBarrierError,
   type PlanTaskObligationInput,
+  type SlicePrerequisiteEvaluation,
+  type SlicePrerequisitePlanProjection,
 } from './successor-barrier';
+import {
+  deriveSliceProofImpact,
+  SliceProofProjectionError,
+} from './slice-proof-projection';
+import { EffectiveOutcomeError } from './effective-outcome';
+import type { ClassifySliceProofImpactInput } from './slice-proof-binding';
 import type { MesSliceExecuteState } from '../mes/status';
 import type {
   RunnableSlicePlan,
   RunnableSlicePlanEntry,
   RunnableTaskFrontierEntry,
 } from '../mes/work-item-query';
-
 /** The query's own event-kind tag (it never changes a decision; owners word their refusals with it). */
 const STAGE_READINESS_EVENT_KIND = 'stage.readiness';
 
@@ -162,6 +173,94 @@ export interface StageReadinessAnswer extends StageReadinessBasis {
   readonly slices: readonly ExecutionReadinessSliceView[];
 }
 
+/** The shared derived inputs every Execute consumer (readiness / work-item / lane.start / task.start / JIT) consumes. */
+export interface SharedSlicePrerequisiteInputs {
+  readonly plan: SlicePrerequisitePlanProjection;
+  readonly obligations: Record<string, PlanTaskObligationInput>;
+  readonly projectedReplanImpact: ClassifySliceProofImpactInput | undefined;
+  readonly narrowCarriedSlices: readonly string[];
+}
+
+/**
+ * (S133-B-T01) The ONE projected-replan-impact derivation entry shared by the
+ * Execute transaction and readiness assembly. An unprovable derivation is never
+ * fabricated; callers keep the existing fail-closed gap.
+ */
+export function deriveProjectedReplanImpactFor(args: {
+  readonly gitRoot: string;
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly cycle: string;
+}): ClassifySliceProofImpactInput | undefined {
+  try {
+    return deriveSliceProofImpact({
+      gitRoot: args.gitRoot,
+      facts: args.facts,
+      stageId: args.stageId,
+      cycleId: args.cycle,
+    }).impact;
+  } catch (error) {
+    if (error instanceof SliceProofProjectionError || error instanceof EffectiveOutcomeError) return undefined;
+    throw error;
+  }
+}
+
+/** (S133-B-T01) The ONE narrow-carry conclusion derivation at an ACTUAL consumer basis. */
+export function deriveNarrowCarriedSlicesFor(args: {
+  readonly gitRoot: string;
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly acceptedPlanRef: string;
+  readonly acceptedPlanDigest: string;
+  readonly consumerBasis: { readonly head: string; readonly worktree: string };
+}): readonly string[] {
+  return [
+    ...deriveNarrowCarrySliceConclusions({
+      facts: args.facts,
+      stageId: args.stageId,
+      gitRoot: args.gitRoot,
+      acceptedPlanRef: args.acceptedPlanRef,
+      acceptedPlanDigest: args.acceptedPlanDigest,
+      consumerBasis: args.consumerBasis,
+    }),
+  ];
+}
+
+/** (S133-B-T01) Build the SAME prerequisite projection / obligations / impact / narrow-carry inputs for one consumer basis. */
+export function deriveSharedSlicePrerequisiteInputs(input: {
+  readonly gitRoot: string;
+  readonly facts: readonly MesFactEnvelope[];
+  readonly stageId: string;
+  readonly cycleId: string;
+  readonly acceptedPlanRef: string;
+  readonly acceptedPlanDigest: string;
+  readonly fingerprints: AcceptedPlanObligationFingerprints;
+  readonly consumerBasis: { readonly head: string; readonly worktree: string };
+  readonly projectedReplanImpact?: ClassifySliceProofImpactInput;
+}): SharedSlicePrerequisiteInputs {
+  const plan = buildSlicePrerequisitePlanProjection(input.fingerprints);
+  return {
+    plan,
+    obligations: planTaskObligationsOf(plan),
+    projectedReplanImpact:
+      input.projectedReplanImpact ??
+      deriveProjectedReplanImpactFor({
+        gitRoot: input.gitRoot,
+        facts: input.facts,
+        stageId: input.stageId,
+        cycle: input.cycleId,
+      }),
+    narrowCarriedSlices: deriveNarrowCarriedSlicesFor({
+      gitRoot: input.gitRoot,
+      facts: input.facts,
+      stageId: input.stageId,
+      acceptedPlanRef: input.acceptedPlanRef,
+      acceptedPlanDigest: input.acceptedPlanDigest,
+      consumerBasis: input.consumerBasis,
+    }),
+  };
+}
+
 /**
  * Derive the existing readiness judgement's inputs from the current relation and
  * run the SAME judgement once.
@@ -222,6 +321,23 @@ export function readStageReadiness(query: StageReadinessQuery): StageReadinessAn
     }
     throw error;
   }
+  let fingerprints: AcceptedPlanObligationFingerprints;
+  try {
+    fingerprints = readAcceptedPlanSliceObligationFingerprints({
+      gitRoot,
+      acceptedPlanRef,
+      expectedPlanDigest: planDigest,
+      gitBasisHead: planGitBasisHead,
+    });
+  } catch (error) {
+    if (error instanceof MesMaterializationError) {
+      throw new LaneProgressionError(
+        error.code === 'binding-mismatch' ? 'RESULT_BINDING_MISMATCH' : 'PLAN_GAP',
+        `stage readiness cannot read the exact accepted Plan Slice fingerprints ${JSON.stringify(acceptedPlanRef)} at ${planGitBasisHead}: ${error.message}`,
+      );
+    }
+    throw error;
+  }
 
   // (3) The COMPLETE planned Slice set — every Slice the accepted Plan itself
   //     classifies for this Stage. A Slice that never appeared in a fact is still
@@ -231,6 +347,7 @@ export function readStageReadiness(query: StageReadinessQuery): StageReadinessAn
   // (4) The ACTUAL integration basis: the real checked-out HEAD of the canonical
   //     project root (never a caller basis, never a historical / orphan commit).
   const integratedHead = readGitHead(gitRoot);
+  const consumerBasis = { head: integratedHead, worktree: '.' };
 
   // (5) The EXISTING judgement, once. Its per-Slice answer is reported as-is.
   const view = describeExecutionReadyForReview({
@@ -238,18 +355,61 @@ export function readStageReadiness(query: StageReadinessQuery): StageReadinessAn
     durableFacts: facts,
     taskGraph: graph,
     gitRoot,
-    integratedBasis: { head: integratedHead, worktree: '.' },
+    integratedBasis: consumerBasis,
   });
 
+  // (5a) (S133-B-T01) New-plan Slice prerequisites are evaluated from the SAME
+  //      shared construction (task ids / obligations / actual consumer basis /
+  //      projected impact / narrow carry) the work-item and Execute entries use.
+  //      A waiting or unprovable prerequisite can never report a consumer Slice
+  //      ready; existing original reasons are preserved verbatim.
+  const sharedInputs = deriveSharedSlicePrerequisiteInputs({
+    gitRoot,
+    facts,
+    stageId,
+    cycleId,
+    acceptedPlanRef,
+    acceptedPlanDigest: planDigest,
+    fingerprints,
+    consumerBasis,
+  });
+  const slices =
+    sharedInputs.plan.has_legacy_task_edges
+      ? view.slices
+      : view.slices.map((sliceView) => {
+          const evaluation = resolveSlicePrerequisitesInConsumerBasis({
+            sliceId: sliceView.slice_id,
+            plan: sharedInputs.plan,
+            durableFacts: facts,
+            acceptedPlanRef,
+            planDigest,
+            consumerBasis,
+            obligations: sharedInputs.obligations,
+            gitRoot,
+            projectedReplanImpact: sharedInputs.projectedReplanImpact,
+            narrowCarriedSlices: sharedInputs.narrowCarriedSlices,
+          });
+          if (evaluation.satisfied) return sliceView;
+          if (!sliceView.ready && sliceView.reason === 'IMPACTED') return sliceView;
+          const marker = evaluation.unprovable.length > 0 ? 'prerequisite unprovable' : 'prerequisite waiting';
+          const detail = `${marker}: ${evaluation.detail ?? ''}${sliceView.detail === undefined ? '' : ` | existing: ${sliceView.detail}`}`;
+          return {
+            slice_id: sliceView.slice_id,
+            ready: false as const,
+            reason: 'PENDING_INTEGRATION' as const,
+            detail,
+          };
+        });
+
   return {
-    state: view.ready ? 'ready' : 'not-ready',
+    state: slices.every((slice) => slice.ready) ? 'ready' : 'not-ready',
     stage_id: stageId,
     cycle_id: cycleId,
     accepted_plan_ref: acceptedPlanRef,
     accepted_plan_digest: planDigest,
     plan_git_basis_head: planGitBasisHead,
     integrated_head: integratedHead,
-    slices: view.slices,
+    slices,
   };
 }
 
@@ -341,69 +501,92 @@ interface TaskDependencyConclusion {
  * decision from the ONE owner. An unprovable edge is a NAMED conclusion, never
  * a guess.
  */
+interface ConsumerBasisResolution {
+  readonly ok: boolean;
+  readonly basis?: TaskConsumerBasis;
+  readonly unproven?: string;
+}
+
+interface ConsumerBasisContext {
+  readonly gitRoot: string;
+  readonly lanes: ReadonlyMap<string, Pick<MesSliceExecuteState, 'slice_id' | 'state' | 'current_work_ref'>>;
+  readonly workFacts: ReadonlyMap<string, MesFactEnvelope>;
+  readonly coldStartBasis: TaskConsumerBasis;
+}
+
+function makeConsumerBasisContext(query: RunnableSliceObservationQuery): ConsumerBasisContext {
+  const lanes = new Map<string, Pick<MesSliceExecuteState, 'slice_id' | 'state' | 'current_work_ref'>>(
+    (query.lanes ?? []).map((lane) => [lane.slice_id, lane]),
+  );
+  const workFacts = new Map<string, MesFactEnvelope>();
+  for (const fact of query.facts) {
+    if (fact.fact_kind === 'work') workFacts.set(fact.fact_id, fact);
+  }
+  return {
+    gitRoot: query.gitRoot,
+    lanes,
+    workFacts,
+    coldStartBasis: { head: readGitHead(query.gitRoot), worktree: '.' },
+  };
+}
+
+function resolveConsumerBasisForSlice(context: ConsumerBasisContext, sliceId: string): ConsumerBasisResolution {
+  const workRef = context.lanes.get(sliceId)?.current_work_ref;
+  if (workRef === undefined) return { ok: true, basis: context.coldStartBasis };
+  const recorded = context.workFacts.get(workRef)?.git_basis;
+  if (recorded === undefined) {
+    return {
+      ok: false,
+      unproven: `the unique current-generation Work ${JSON.stringify(workRef)} of Slice ${sliceId} carries no readable git_basis — the consumer basis is unproven`,
+    };
+  }
+  const basis: TaskConsumerBasis = { head: recorded.head, worktree: recorded.worktree };
+  if (!isLaneBasisWorktreeReality(context.gitRoot, basis)) {
+    return {
+      ok: false,
+      basis,
+      unproven: `the consumer basis ${recorded.head} @ ${JSON.stringify(recorded.worktree)} of the unique current-generation Work ${JSON.stringify(workRef)} of Slice ${sliceId} is not the REAL checked-out lane (canonical worktree / actual HEAD unproven)`,
+    };
+  }
+  return { ok: true, basis };
+}
+
 function deriveTaskFrontierEntries(input: {
   readonly query: RunnableSliceObservationQuery;
   readonly fingerprints: AcceptedPlanObligationFingerprints;
   readonly planRef: string;
   readonly planDigest: string;
-  readonly narrowCarriedSlices: readonly string[];
+  readonly plan: SlicePrerequisitePlanProjection;
+  readonly obligations: Readonly<Record<string, PlanTaskObligationInput>>;
+  readonly projectedReplanImpact?: ClassifySliceProofImpactInput;
 }): readonly RunnableTaskFrontierEntry[] {
-  const { query, fingerprints, planRef, planDigest } = input;
+  const { query, fingerprints, planRef, planDigest, plan, obligations, projectedReplanImpact } = input;
   const gitRoot = query.gitRoot;
   const facts = query.facts;
-  const lanes = new Map((query.lanes ?? []).map((lane) => [lane.slice_id, lane]));
-  const workFacts = new Map<string, MesFactEnvelope>();
-  for (const fact of facts) {
-    if (fact.fact_kind === 'work') workFacts.set(fact.fact_id, fact);
-  }
-  // The legal cold-start basis: with NO current-generation Work the only real
-  // basis is the project root worktree `.` at its ACTUAL checked-out HEAD.
-  const coldStartBasis: TaskConsumerBasis = { head: readGitHead(gitRoot), worktree: '.' };
-  // The accepted-Plan obligation classification the ONE availability owner
-  // consumes (an `EXISTING_SEAM` dependency is proven by its own seam refs).
-  const obligations: Record<string, PlanTaskObligationInput> = {};
-  for (const slice of Object.values(fingerprints.slices)) {
-    for (const task of slice.tasks) {
-      obligations[task.task_id] = {
-        obligation_state: task.obligation_state,
-        verification_refs: [...task.verification_refs],
-      };
-    }
-  }
-  const narrowCarriedSlices = [...input.narrowCarriedSlices];
+  const basisContext = makeConsumerBasisContext(query);
+  const narrowCache = new Map<string, readonly string[]>();
+  const narrowForBasis = (basis: TaskConsumerBasis): readonly string[] => {
+    const key = `${basis.head}@${basis.worktree}`;
+    const cached = narrowCache.get(key);
+    if (cached !== undefined) return cached;
+    const derived = deriveNarrowCarriedSlicesFor({
+      gitRoot,
+      facts,
+      stageId: query.stageId,
+      acceptedPlanRef: planRef,
+      acceptedPlanDigest: planDigest,
+      consumerBasis: basis,
+    });
+    narrowCache.set(key, derived);
+    return derived;
+  };
   const memo = new Map<string, TaskDependencyConclusion>();
 
-  const basisOf = (
-    sliceId: string,
-  ):
-    | { readonly ok: true; readonly basis: TaskConsumerBasis }
-    | { readonly ok: false; readonly basis?: TaskConsumerBasis; readonly unproven: string } => {
-    const workRef = lanes.get(sliceId)?.current_work_ref;
-    // No current-generation Work for this lane: the cold-start basis is the
-    // only one the contract allows, and it names its own ACTUAL HEAD.
-    if (workRef === undefined) return { ok: true, basis: coldStartBasis };
-    const recorded = workFacts.get(workRef)?.git_basis;
-    if (recorded === undefined) {
-      return {
-        ok: false,
-        unproven: `the unique current-generation Work ${JSON.stringify(workRef)} of Slice ${sliceId} carries no readable git_basis — the consumer basis is unproven`,
-      };
-    }
-    const basis: TaskConsumerBasis = { head: recorded.head, worktree: recorded.worktree };
-    if (!isLaneBasisWorktreeReality(gitRoot, basis)) {
-      return {
-        ok: false,
-        basis,
-        unproven: `the consumer basis ${recorded.head} @ ${JSON.stringify(recorded.worktree)} of the unique current-generation Work ${JSON.stringify(workRef)} of Slice ${sliceId} is not the REAL checked-out lane (canonical worktree / actual HEAD unproven)`,
-      };
-    }
-    return { ok: true, basis };
-  };
-
-  const proveDependency = (dependencyTaskId: string, basis: TaskConsumerBasis): TaskDependencyConclusion => {
-    const key = `${dependencyTaskId}@${basis.head}@${basis.worktree}`;
+  const proveDependency = (dependencyTaskId: string, basis: TaskConsumerBasis, sliceId: string): TaskDependencyConclusion => {
+    const key = `${dependencyTaskId}@${basis.head}@${basis.worktree}@${sliceId}`;
     const cached = memo.get(key);
     if (cached !== undefined) return cached;
+    const narrowCarriedSlices = narrowForBasis(basis);
     let conclusion: TaskDependencyConclusion;
     try {
       const evidence = resolveDependencyEvidenceInConsumerBasis({
@@ -414,8 +597,10 @@ function deriveTaskFrontierEntries(input: {
         consumerBasis: basis,
         obligations,
         gitRoot,
+        projectedReplanImpact,
+        taskOrder: fingerprints.slices[sliceId]?.tasks.map((task) => task.task_id) ?? [],
         narrowCarriedSlices,
-      });
+      }, { sliceId });
       conclusion = evidence.satisfied
         ? { proved: true }
         : {
@@ -424,8 +609,6 @@ function deriveTaskFrontierEntries(input: {
           };
     } catch (error) {
       if (!(error instanceof SuccessorBarrierError)) throw error;
-      // The ONE owner's own typed refusal is a NAMED unprovable input here; it
-      // never becomes a second availability judgement and never a licence.
       conclusion = {
         proved: false,
         unproven: `the accepted dependency ${JSON.stringify(dependencyTaskId)} cannot be judged in the consumer basis ${basis.head} @ ${JSON.stringify(basis.worktree)}: ${error.message}`,
@@ -437,13 +620,33 @@ function deriveTaskFrontierEntries(input: {
 
   const entries: RunnableTaskFrontierEntry[] = [];
   for (const sliceId of Object.keys(fingerprints.slices)) {
-    const basis = basisOf(sliceId);
+    const basisResult = resolveConsumerBasisForSlice(basisContext, sliceId);
+    let slicePrerequisiteUnproven: string | undefined;
+    if (!basisResult.ok) {
+      slicePrerequisiteUnproven = basisResult.unproven;
+    } else if (basisResult.basis !== undefined && !plan.has_legacy_task_edges) {
+      const evaluation = resolveSlicePrerequisitesInConsumerBasis({
+        sliceId,
+        plan,
+        durableFacts: facts,
+        acceptedPlanRef: planRef,
+        planDigest,
+        consumerBasis: basisResult.basis,
+        obligations,
+        gitRoot,
+        projectedReplanImpact,
+        narrowCarriedSlices: narrowForBasis(basisResult.basis),
+      });
+      if (!evaluation.satisfied) {
+        slicePrerequisiteUnproven = evaluation.detail ?? `Slice ${sliceId} prerequisites are not satisfied in the consumer basis`;
+      }
+    }
     for (const task of fingerprints.slices[sliceId].tasks) {
       const dependsOn = task.dependencies === null ? [] : [...task.dependencies];
-      let unproven: string | undefined = basis.ok ? undefined : basis.unproven;
-      if (unproven === undefined && basis.basis !== undefined) {
+      let unproven: string | undefined = slicePrerequisiteUnproven ?? (basisResult.ok ? undefined : basisResult.unproven);
+      if (unproven === undefined && basisResult.basis !== undefined) {
         for (const dependency of dependsOn) {
-          const conclusion = proveDependency(dependency, basis.basis);
+          const conclusion = proveDependency(dependency, basisResult.basis, sliceId);
           if (conclusion.proved) continue;
           unproven = conclusion.unproven;
           break;
@@ -452,7 +655,7 @@ function deriveTaskFrontierEntries(input: {
       entries.push({
         task_id: task.task_id,
         depends_on_task_ids: dependsOn,
-        ...(basis.basis === undefined ? {} : { consumer_basis: basis.basis }),
+        ...(basisResult.basis === undefined ? {} : { consumer_basis: basisResult.basis }),
         dependencies_proved: unproven === undefined,
         ...(unproven === undefined ? {} : { unproven }),
       });
@@ -500,6 +703,38 @@ export function readRunnableSliceObservations(query: RunnableSliceObservationQue
     }
     throw error;
   }
+  // (S133-B-T01) The SAME shared prerequisite construction (Plan projection,
+  // obligations, projected replan impact) every Execute consumer reads. The
+  // narrow-carry conclusion is derived per ACTUAL consumer basis below.
+  const shared = deriveSharedSlicePrerequisiteInputs({
+    gitRoot: query.gitRoot,
+    facts: query.facts,
+    stageId: query.stageId,
+    cycleId: query.cycleId,
+    acceptedPlanRef: answer.accepted_plan_ref,
+    acceptedPlanDigest: answer.accepted_plan_digest,
+    fingerprints,
+    consumerBasis: { head: answer.integrated_head, worktree: '.' },
+  });
+  const basisContext = makeConsumerBasisContext(query);
+  const narrowCache = new Map<string, readonly string[]>([
+    [`${basisContext.coldStartBasis.head}@${basisContext.coldStartBasis.worktree}`, shared.narrowCarriedSlices],
+  ]);
+  const narrowForBasis = (basis: TaskConsumerBasis): readonly string[] => {
+    const key = `${basis.head}@${basis.worktree}`;
+    const cached = narrowCache.get(key);
+    if (cached !== undefined) return cached;
+    const derived = deriveNarrowCarriedSlicesFor({
+      gitRoot: query.gitRoot,
+      facts: query.facts,
+      stageId: query.stageId,
+      acceptedPlanRef: answer.accepted_plan_ref,
+      acceptedPlanDigest: answer.accepted_plan_digest,
+      consumerBasis: basis,
+    });
+    narrowCache.set(key, derived);
+    return derived;
+  };
   const readiness = new Map(answer.slices.map((slice) => [slice.slice_id, slice]));
   const declared = Object.keys(fingerprints.slices);
   const declaredSet = new Set(declared);
@@ -530,6 +765,45 @@ export function readRunnableSliceObservations(query: RunnableSliceObservationQue
         `planned Slice ${JSON.stringify(sliceId)} declares depends_on ${JSON.stringify(dependency)}, which is not a Slice of the current accepted Plan ${JSON.stringify(answer.accepted_plan_ref)} — the Slice dependency cannot be proven`,
       );
     }
+    const sliceDependencySatisfied = dependsOn.every((dependency) => {
+      if (readiness.get(dependency)?.ready === true) return true;
+      const dependencyLane = basisContext.lanes.get(dependency);
+      return dependencyLane !== undefined && (dependencyLane.state === 'CARRIED' || dependencyLane.state === 'CLEANED');
+    });
+    const hasCurrentWork = basisContext.lanes.get(sliceId)?.current_work_ref !== undefined;
+    const basisResult = resolveConsumerBasisForSlice(basisContext, sliceId);
+    let prerequisiteFields: { readonly prerequisite_satisfied?: false; readonly prerequisite_gap?: string; readonly prerequisite_verified?: boolean } = {};
+    if (!shared.plan.has_legacy_task_edges || (sliceDependencySatisfied && !hasCurrentWork)) {
+      if (basisResult.ok && basisResult.basis !== undefined) {
+        const evaluation = resolveSlicePrerequisitesInConsumerBasis({
+          sliceId,
+          plan: shared.plan,
+          durableFacts: query.facts,
+          acceptedPlanRef: answer.accepted_plan_ref,
+          planDigest: answer.accepted_plan_digest,
+          consumerBasis: basisResult.basis,
+          obligations: shared.obligations,
+          gitRoot: query.gitRoot,
+          projectedReplanImpact: shared.projectedReplanImpact,
+          narrowCarriedSlices: narrowForBasis(basisResult.basis),
+        });
+        if (!evaluation.satisfied) {
+          prerequisiteFields = {
+            prerequisite_satisfied: false,
+            prerequisite_gap: evaluation.detail ?? `Slice ${sliceId} prerequisites are not satisfied in the consumer basis`,
+          };
+        } else if (dependsOn.length > 0) {
+          prerequisiteFields = { prerequisite_verified: true };
+        }
+      } else if (!shared.plan.has_legacy_task_edges) {
+        prerequisiteFields = {
+          prerequisite_satisfied: false,
+          prerequisite_gap: `unprovable: ${basisResult.unproven ?? `Slice ${sliceId} consumer basis is unproven`}`,
+        };
+      }
+    } else if (dependsOn.length > 0 && sliceDependencySatisfied) {
+      prerequisiteFields = { prerequisite_verified: true };
+    }
     return {
       slice_id: sliceId,
       depends_on: [...dependsOn],
@@ -545,6 +819,7 @@ export function readRunnableSliceObservations(query: RunnableSliceObservationQue
       // decided-unavailable Tasks; the work-item frontier offers their redo through
       // the existing execute.task.start item (OUTPUT_UNAVAILABLE_REDO).
       ...(conclusion.redo_task_ids === undefined ? {} : { redo_task_ids: [...conclusion.redo_task_ids] }),
+      ...prerequisiteFields,
     };
   });
   // (S107-B-T01 / `tech-spec/contracts.md#/entities/work-item-query-contract`
@@ -557,22 +832,14 @@ export function readRunnableSliceObservations(query: RunnableSliceObservationQue
   // ONE availability owner still has to prove its produced output usable here.
   let taskFrontiers: readonly RunnableTaskFrontierEntry[] | undefined;
   if (query.lanes !== undefined) {
-    let narrowCarriedSlices: readonly string[] = [];
-    try {
-      narrowCarriedSlices = readNarrowCarryObservations(query).map((observation) => observation.slice_id);
-    } catch (error) {
-      // An unprovable narrow carry leg is NOT a carried Slice (§1.6 narrow
-      // carry leg 第 8 条): the dependency then stays unproven and the query
-      // reports its named gap. Nothing is guessed and nothing is written.
-      if (!(error instanceof LaneProgressionError)) throw error;
-      narrowCarriedSlices = [];
-    }
     taskFrontiers = deriveTaskFrontierEntries({
       query,
       fingerprints,
       planRef: answer.accepted_plan_ref,
       planDigest: answer.accepted_plan_digest,
-      narrowCarriedSlices,
+      plan: shared.plan,
+      obligations: shared.obligations,
+      projectedReplanImpact: shared.projectedReplanImpact,
     });
   }
   return {

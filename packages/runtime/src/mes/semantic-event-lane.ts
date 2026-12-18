@@ -80,20 +80,30 @@ import { verifyProjectReadySupportError } from './terminal';
 // (S95-H-T01 / PO-S95-C-05) The ONE durable marker of an accepted real
 // conflict (the same invalid-history owner the integration/status gates read).
 import { conflictClosedWorkIds, isIntegrationConflictFinding } from './history-oracle';
-import { readAcceptedPlanExecutionGraph } from './accepted-plan-reader';
+import {
+  readAcceptedPlanExecutionGraph,
+  readAcceptedPlanSliceObligationFingerprints,
+} from './accepted-plan-reader';
 import { materializeFail } from './materialization-error';
-import { buildLaneWorkFact, deriveNarrowCarrySliceConclusions } from '../execute/lane';
+import { buildLaneWorkFact } from '../execute/lane';
 import { buildTaskFact } from '../execute/lane';
 import { IntegrationStateError, resolveConflictRebuildBasis } from '../execute/integration-state';
 import {
   describeReadySelection,
   isDependencySatisfiedInConsumerBasis,
   isLaneBasisActuallyCheckedOut,
+  resolveDependencyEvidenceInConsumerBasis,
+  resolveSlicePrerequisitesInConsumerBasis,
   SuccessorBarrierError,
+  type PlanTaskObligationInput,
+  type SlicePrerequisitePlanProjection,
 } from '../execute/successor-barrier';
+import {
+  deriveNarrowCarriedSlicesFor,
+  deriveProjectedReplanImpactFor,
+  deriveSharedSlicePrerequisiteInputs,
+} from '../execute/stage-readiness';
 import type { ClassifySliceProofImpactInput } from '../execute/slice-proof-binding';
-import { deriveSliceProofImpact, SliceProofProjectionError } from '../execute/slice-proof-projection';
-import { EffectiveOutcomeError } from '../execute/effective-outcome';
 import { AUTHORIZED_EXECUTION_BASIS_FIELDS, MES_TASK_ID_RE } from './types';
 import type { AcceptedPlanTaskGraph } from '../execute/plan-task-graph';
 import type {
@@ -462,6 +472,7 @@ function resolveCitedDependencyTask(
   ref: string,
   current: readonly MesFactEnvelope[],
   graph: AcceptedPlanTaskGraph,
+  obligations?: Readonly<Record<string, PlanTaskObligationInput>>,
 ): string | undefined {
   if (MES_TASK_ID_RE.test(ref)) {
     if (Object.prototype.hasOwnProperty.call(graph.task_obligations, ref)) return ref;
@@ -479,7 +490,13 @@ function resolveCitedDependencyTask(
       fact.result_ref === ref &&
       typeof fact.scope?.task_id === 'string',
   );
-  return typeof byResultRef?.scope?.task_id === 'string' ? byResultRef.scope.task_id : undefined;
+  if (typeof byResultRef?.scope?.task_id === 'string') return byResultRef.scope.task_id;
+  if (obligations !== undefined) {
+    for (const [taskId, obligation] of Object.entries(obligations)) {
+      if (obligation.obligation_state === 'EXISTING_SEAM' && obligation.verification_refs.includes(ref)) return taskId;
+    }
+  }
+  return undefined;
 }
 /**
  * The ONE mechanical Execute lane-start family handler.
@@ -497,27 +514,6 @@ function resolveCitedDependencyTask(
  * keeps the EXISTING E2E-39 Case K minimal derivation byte-identically. The
  * derivation is read-only and never degrades an unprovable input to `unknown`.
  */
-function projectedReplanImpactFor(args: {
-  readonly gitRoot: string;
-  readonly facts: readonly MesFactEnvelope[];
-  readonly stageId: string;
-  readonly cycle: string;
-}): ClassifySliceProofImpactInput | undefined {
-  try {
-    return deriveSliceProofImpact({
-      gitRoot: args.gitRoot,
-      facts: args.facts,
-      stageId: args.stageId,
-      cycleId: args.cycle,
-    }).impact;
-  } catch (error) {
-    // An unprovable derivation (unreadable / digest-mismatched blob, unsupported
-    // marker, ambiguous relation) is NOT fabricated: the barrier keeps the
-    // EXISTING Case K minimal derivation and fails closed on its own terms.
-    if (error instanceof SliceProofProjectionError || error instanceof EffectiveOutcomeError) return undefined;
-    throw error;
-  }
-}
 
 /**
 /**
@@ -554,11 +550,18 @@ function assertLaneBasisDependencies(input: {
   /** Pre-derived in the same transaction (S102-A-T02): the SAME inputs the readiness guard consumes. */
   readonly projectedReplanImpact?: ClassifySliceProofImpactInput;
   readonly narrowCarriedSlices?: readonly string[];
+  /** (S133-B-T01) The SAME shared Slice-prerequisite projection / obligations construction. */
+  readonly plan: SlicePrerequisitePlanProjection;
+  readonly obligations: Readonly<Record<string, PlanTaskObligationInput>>;
+  /** (S133-B-T04) True when this event replays an already-stored Work attempt. */
+  readonly isReplay: boolean;
 }): void {
   const {
     eventKind,
     current,
     graph,
+    plan,
+    obligations,
     implementationTaskIds,
     sliceId,
     acceptedPlanRef: accepted_plan_ref,
@@ -569,6 +572,7 @@ function assertLaneBasisDependencies(input: {
     gitBasis,
     gitRoot,
     authorizedBasis,
+    isReplay,
   } = input;
   // (S97-B-T01 / PO-S97-B-02) The cross-generation pairwise proof is derived by
   // the SAME public entry the readiness seam consumes (durable facts + the two
@@ -577,7 +581,7 @@ function assertLaneBasisDependencies(input: {
   // derivation, never a fabricated projection.
   const projectedReplanImpact =
     precomputedProjectedReplanImpact ??
-    projectedReplanImpactFor({
+    deriveProjectedReplanImpactFor({
       gitRoot,
       facts: current,
       stageId: sliceId.slice(0, sliceId.indexOf('-')),
@@ -594,7 +598,7 @@ function assertLaneBasisDependencies(input: {
   const narrowCarriedSlices =
     precomputedNarrowCarriedSlices ??
     [
-      ...deriveNarrowCarrySliceConclusions({
+      ...deriveNarrowCarriedSlicesFor({
         facts: current,
         stageId: sliceId.slice(0, sliceId.indexOf('-')),
         gitRoot,
@@ -636,6 +640,36 @@ function assertLaneBasisDependencies(input: {
   //    INPUT, not an output this lane will create. Only a same-Slice
   //    IMPLEMENTATION_MISSING dependency is a FUTURE intra-lane output and
   //    stays task.start territory (the barrier gates it in ready-order).
+  // (S133-B-T01) New-plan Slice-level prerequisites (Slice depends_on) are the
+  // WHOLE predecessor Slice and are decided by the ONE shared evaluator on the
+  // ACTUAL lane execution basis. Waiting and unprovable reasons each keep their
+  // own named wording; zero Work/Task facts are minted on refusal. Legacy plans
+  // keep their original task-edge path (including cross-Slice old edges).
+  let newPlanEvaluation: ReturnType<typeof resolveSlicePrerequisitesInConsumerBasis> | undefined;
+  if (!plan.has_legacy_task_edges) {
+    const evaluation = resolveSlicePrerequisitesInConsumerBasis({
+      sliceId,
+      plan,
+      durableFacts: current,
+      acceptedPlanRef: accepted_plan_ref,
+      planDigest: plan_digest,
+      consumerBasis: { head: gitBasis.head, worktree: gitBasis.worktree },
+      obligations,
+      gitRoot,
+      replanImpact: authorizedBasis?.replan_impact as ClassifySliceProofImpactInput | undefined,
+      projectedReplanImpact,
+      narrowCarriedSlices,
+    });
+    newPlanEvaluation = evaluation;
+    if (!evaluation.satisfied) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} lane-start Slice prerequisite refused: ${evaluation.detail ?? `Slice ${sliceId} prerequisites are not satisfied`} — no-write`,
+        eventKind,
+      );
+    }
+  }
+  const evidenceSet = new Set<string>(newPlanEvaluation?.evidence_refs ?? []);
   const requiredBasisDeps = new Set<string>();
   for (const taskId of implementationTaskIds) {
     for (const edge of graph.edges) {
@@ -659,7 +693,7 @@ function assertLaneBasisDependencies(input: {
   for (const dependencyTaskId of requiredBasisDeps) {
     let satisfiedDependency = false;
     try {
-      satisfiedDependency = isDependencySatisfiedInConsumerBasis({
+      const evidence = resolveDependencyEvidenceInConsumerBasis({
         dependencyTaskId,
         durableFacts: current,
         acceptedPlanRef: accepted_plan_ref,
@@ -671,6 +705,8 @@ function assertLaneBasisDependencies(input: {
         projectedReplanImpact,
         narrowCarriedSlices,
       });
+      satisfiedDependency = evidence.satisfied;
+      if (satisfiedDependency) for (const ref of evidence.evidence_refs) evidenceSet.add(ref);
     } catch (error) {
       if (error instanceof SuccessorBarrierError) {
         materializeFail(
@@ -692,9 +728,9 @@ function assertLaneBasisDependencies(input: {
   // 2) Brain-cited dependency outputs (business-judgement refs) — only carried
   //    by an explicit `authorized_execution_basis`; same owner, same physical
   //    verification; never a substitute for the required set.
-  if (authorizedBasis !== undefined) {
+  if (authorizedBasis !== undefined && plan.has_legacy_task_edges) {
     for (const ref of authorizedBasis.dependency_output_refs) {
-      const dependencyTaskId = resolveCitedDependencyTask(ref, current, graph);
+      const dependencyTaskId = resolveCitedDependencyTask(ref, current, graph, graph.task_obligations);
       let satisfied = false;
       if (dependencyTaskId !== undefined) {
         try {
@@ -737,12 +773,18 @@ function assertLaneBasisDependencies(input: {
   //    either side). Placed after the satisfaction gates: an unsatisfiable
   //    citation keeps its own refusal, a satisfiable EXTRA one is refused here.
   if (authorizedBasis !== undefined) {
-    const derivedCitations = [...requiredBasisDeps].sort();
+    const derivedCitations = [...evidenceSet].sort();
+    const legacyTaskCitations = [...requiredBasisDeps].sort();
     const submittedCitations = [...authorizedBasis.dependency_output_refs];
-    if (canonicalStringify(submittedCitations) !== canonicalStringify(derivedCitations)) {
+    const matchesDerived = canonicalStringify(submittedCitations) === canonicalStringify(derivedCitations);
+    const matchesLegacyReplay =
+      isReplay &&
+      plan.has_legacy_task_edges &&
+      canonicalStringify(submittedCitations) === canonicalStringify(legacyTaskCitations);
+    if (!matchesDerived && !matchesLegacyReplay) {
       materializeFail(
         'invalid-field',
-        `semantic event ${eventKind} authorized_execution_basis.dependency_output_refs ${JSON.stringify(submittedCitations)} must equal this lane's derived required basis dependency set (canonical order: ${JSON.stringify(derivedCitations)}) — the same member is judged by the same rule on a NEW binding and on the replay of a stored attempt, so an extra / missing / reordered citation is refused where it is first submitted instead of becoming unverifiable later (no-write; §2.1.7 / §5.3)`,
+        `semantic event ${eventKind} authorized_execution_basis.dependency_output_refs ${JSON.stringify(submittedCitations)} must equal this lane's derived required evidence refs (canonical order: ${JSON.stringify(derivedCitations)}${isReplay && plan.has_legacy_task_edges ? `; legacy stored Task refs: ${JSON.stringify(legacyTaskCitations)}` : ''}) — the same member is judged by the same rule on a NEW binding and on the replay of a stored attempt, so an extra / missing / reordered / Task-id-only / foreign citation is refused where it is first submitted instead of becoming unverifiable later (no-write; §2.1.7 / §5.3)`,
         eventKind,
       );
     }
@@ -1446,26 +1488,39 @@ export const laneStartHandler: MesSemanticEventHandler = (event, context): MesSe
   let projectedReplanImpact: ClassifySliceProofImpactInput | undefined;
   let narrowCarriedSlices: readonly string[] = [];
   if (storedWork === undefined || authorizedBasis !== undefined) {
-    projectedReplanImpact = projectedReplanImpactFor({
+    let fingerprints;
+    try {
+      fingerprints = readAcceptedPlanSliceObligationFingerprints({
+        gitRoot,
+        acceptedPlanRef,
+        expectedPlanDigest: acceptedPlanDigest,
+        gitBasisHead,
+      });
+    } catch (error) {
+      materializeFail(
+        'binding-mismatch',
+        `semantic event ${eventKind} cannot read the accepted Plan Slice prerequisites for ${JSON.stringify(sliceId)}: ${error instanceof Error ? error.message : String(error)} — no-write`,
+        eventKind,
+      );
+    }
+    const shared = deriveSharedSlicePrerequisiteInputs({
       gitRoot,
       facts: context.current,
       stageId,
-      cycle: acceptedBinding.delivery_cycle_id as string,
+      cycleId: acceptedBinding.delivery_cycle_id as string,
+      acceptedPlanRef,
+      acceptedPlanDigest,
+      fingerprints,
+      consumerBasis: { head: gitBasis.head, worktree: gitBasis.worktree },
     });
-    narrowCarriedSlices = [
-      ...deriveNarrowCarrySliceConclusions({
-        facts: context.current,
-        stageId,
-        gitRoot,
-        acceptedPlanRef,
-        acceptedPlanDigest,
-        consumerBasis: { head: gitBasis.head, worktree: gitBasis.worktree },
-      }),
-    ];
+    projectedReplanImpact = shared.projectedReplanImpact;
+    narrowCarriedSlices = shared.narrowCarriedSlices;
     assertLaneBasisDependencies({
       eventKind,
       current: context.current,
       graph,
+      plan: shared.plan,
+      obligations: shared.obligations,
       implementationTaskIds,
       sliceId,
       acceptedPlanRef,
@@ -1473,6 +1528,7 @@ export const laneStartHandler: MesSemanticEventHandler = (event, context): MesSe
       gitBasis,
       gitRoot,
       authorizedBasis,
+      isReplay: storedWork !== undefined,
       cycle: acceptedBinding.delivery_cycle_id as string,
       projectedReplanImpact,
       narrowCarriedSlices,

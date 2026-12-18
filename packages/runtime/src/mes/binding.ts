@@ -1382,16 +1382,18 @@ export function isCycleBearingWork(fact: MesFactEnvelope): boolean {
  * cycle, verification_result_ref). Two restart attempts under the same accepted
  * generation share a lineage key (they chain); a superseded generation differs
  * by `verification_result_ref` and is a separate (older) lineage.
+ *
+ * `sliceId` omitted / empty selects the Stage-only Review lineage key.
  */
-export function workLineageKeyOf(
-  fact: MesFactEnvelope,
+function workLineageKeyForParts(
+  stageId: string,
+  sliceId: string | undefined,
+  binding: MesPlanBinding,
 ): string | undefined {
-  if (!isCycleBearingWork(fact)) return undefined;
-  const binding = fact.plan_binding;
-  if (binding === undefined || binding.binding_stage !== 'accepted') return undefined;
-  const stageId = fact.scope!.stage_id as string;
-  const cycle = binding.delivery_cycle_id as string;
-  const sliceId = fact.scope?.slice_id;
+  if (binding.binding_stage !== 'accepted') return undefined;
+  if (typeof stageId !== 'string' || stageId.length === 0) return undefined;
+  const cycle = binding.delivery_cycle_id;
+  if (typeof cycle !== 'string' || cycle.length === 0) return undefined;
   const execute = typeof sliceId === 'string' && sliceId.length > 0;
   return canonicalStringify([
     execute ? 'execute-work' : 'review-work',
@@ -1400,6 +1402,63 @@ export function workLineageKeyOf(
     cycle,
     binding.verification_result_ref ?? undefined,
   ]);
+}
+
+/** One durable Work fact's lineage key (existing single owner). */
+export function workLineageKeyOf(
+  fact: MesFactEnvelope,
+): string | undefined {
+  if (!isCycleBearingWork(fact)) return undefined;
+  const binding = fact.plan_binding;
+  if (binding === undefined || binding.binding_stage !== 'accepted') return undefined;
+  const stageId = fact.scope!.stage_id as string;
+  const sliceId = fact.scope?.slice_id;
+  return workLineageKeyForParts(
+    stageId,
+    typeof sliceId === 'string' && sliceId.length > 0 ? sliceId : undefined,
+    binding,
+  );
+}
+
+/**
+ * The exact Work-lineage key of ONE accepted Plan generation of a lane
+ * (stage + [slice] + delivery cycle + verified generation identity).
+ *
+ * Derived from the generation's OWN accepted binding through the SAME rule
+ * `workLineageKeyOf` applies to a durable Work fact. Because the verified
+ * `verification_result_ref` is part of the key, two accepted generations
+ * carrying the SAME Plan content (same ref + digest) but independently
+ * verified never share a lineage: consumers select the Work of the verified
+ * generation, never by Plan digest alone
+ * (`tech-spec/contracts.md#/entities/accepted-generation-consumption`).
+ */
+export function workLineageKeyForAcceptedGeneration(
+  stageId: string,
+  sliceId: string | undefined,
+  binding: MesPlanBinding | undefined,
+): string | undefined {
+  if (binding === undefined) return undefined;
+  return workLineageKeyForParts(stageId, sliceId, binding);
+}
+
+/**
+ * Exact generation agreement between a downstream accepted binding and ONE
+ * accepted Plan generation binding: accepted Plan ref, Plan digest, delivery
+ * cycle and `verification_result_ref` all equal. The digest alone is content
+ * identity only; a missing member never matches a complete generation.
+ */
+export function acceptedGenerationBindingMatches(
+  binding: MesPlanBinding | undefined,
+  generation: MesPlanBinding | undefined,
+): boolean {
+  if (binding === undefined || binding.binding_stage !== 'accepted') return false;
+  if (generation === undefined || generation.binding_stage !== 'accepted') return false;
+  return (
+    binding.accepted_plan_ref === generation.accepted_plan_ref &&
+    binding.plan_digest === generation.plan_digest &&
+    binding.delivery_cycle_id === generation.delivery_cycle_id &&
+    binding.verification_result_ref === generation.verification_result_ref
+  );
 }
 
 /** Group cycle-bearing Work attempts into per-lineage groups. */
