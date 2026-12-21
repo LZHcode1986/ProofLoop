@@ -60,10 +60,10 @@ Do not:
    - Include why it matters and recommended default.
    - Mark severity as `critical` or `optional`.
 
-4. **Create or update glossary**
-   - Use `references/glossary-and-domain-checks.md` when terms may be overloaded.
-   - Explain necessary technical words in one sentence.
-   - Keep business terms and technical terms separate when useful.
+4. **澄清项目用语，按需核验外部术语**
+   - 先读 PRD Glossary 和相关需求；有歧义时读 `references/glossary-and-domain-checks.md`。通用技术词用一句白话解释；项目语义不清，用具体场景提问。
+   - 外部术语或标准的含义不明，且会影响设计或验收时，先复用当前适用的可靠来源。仍需核验且 packet 的 `required_skills` 已列 `professional-terminology-router` 时，读取本仓 `.agents/skills/professional-terminology-router/SKILL.md`，仅做术语核验或来源路由。未列时用现有 `escalation` 信封（`blocker_class: ROUTING_NEEDED`）向 Brain 提出有界授权请求，不自行加载。
+   - 核验不可实施或证据不足，标记未核验及实际影响；只有真实阻塞才走现有澄清或升级路径。把结论、来源、项目映射和未决项交给同一 Propose 的设计输入简报；术语证据先随简报交接，不默认写入 `tech-spec/terminology.md`——该页由 tech-spec 只按需消费、不维护，归档责任明确并获授权后才登记，且区分已采纳与待核验；产品定义要变更则回 `prd`，技术规范定义留在对应技术条款。本步骤不新增阶段、验收门槛或完成信号。
 
 5. **Run scenario pressure tests when needed**
    - Use concrete examples instead of vague questions.
