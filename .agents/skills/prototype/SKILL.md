@@ -6,9 +6,18 @@ disable-model-invocation: true
 
 # prototype
 
-Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并在隔离 worktree 中运行最小实验。本 Skill 是
+正式 Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并在隔离 worktree 中运行最小实验。本 Skill 是
 `prototype` 角色的 runtime-neutral 唯一流程来源；Contract 定义字段/结果，本 Skill 只规定实验顺序、边界与完成
-标准。
+标准。获准的独立探索与正式派发分开，见 [独立探索模式](#独立探索模式)；其余章节只适用于正式角色。
+
+## 独立探索模式
+
+仅用于用户明确选择 `breakthrough` 并授权运行探针的情况。Brain 协调实际可用的独立隔离会话（如用户在授权目录开的普通编码会话）；该会话借用本节方法，不作为正式 `prototype` 角色派发。没有可用的获准会话，报告具体缺口，不自行开启其他执行入口。
+
+- **位置与隔离**：所有探针都在本次探索专属的 Git worktree `.proofloop/prototypes/<id>` 中运行，分支为基于钉住的基线 commit 创建的 `proto/<id>`；主树只作基线来源，不运行探针。
+- **创建与清理**：Brain 只在用户明确授权的范围内创建和清理该探索 worktree 与分支（使用 raw `git worktree` 操作）；它是非正式探索 worktree，不是正式 lane，不经 `proofloop worktree` 机械面。收口交付结论后即可清理过程文件。
+- **任务写明**：问题、已验证基线、同条件对照、探索 worktree 的位置、允许写入范围、资源/时间盒与停止判据。只在该范围内执行最小探针；记录命令、实际输出、证据位置与限制。
+- **边界**：不经正式角色的 configured start、首包、`prototype_dispatch` 或正式 continuation；无需登记 Hard Part 或预先冻结 Tech Spec，也不填空壳字段。记录只是探索证据，不产生正式 Result，不写 Authority/MES、不改主树、不合并或发布。缺用户授权或必要范围时写明缺口和最小解除条件。正式任务缺少字段时仍按下文退回，不能改走独立探索规避正式要求。
 
 ## Goal
 
@@ -64,7 +73,7 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 - 使用 packet 指定的 worktree/Base Ref/Branch，不自行创建或选择 worktree；不调用 Runtime CLI、不写
   Runtime-owned 制品、不创建 Git boundary。
 - 不把 `ASSUMPTION_REJECTED`/`PROTOTYPE_INCONCLUSIVE`/`RESEARCH_REQUIRED`/`RUNTIME_BLOCKER` 直接写成 Authority、Plan 或 MES status；这些结果先回 Brain。
-- 跨 Agent/pane 只使用 Herdr Link；不用其他 transport、不自动 retry。
+- 正式派发跨 Agent/pane 只使用 Herdr Link；不用其他 transport、不自动 retry。
 
 ## Capability skills
 
@@ -85,5 +94,5 @@ Prototype 只回答 dispatch packet 指定的一个技术可行性问题，并�
 - Result 字段、枚举和 route code 只读 Prototype Contract，不发明第二份 schema。
 - 机械接口：Prototype Dispatch/Result（normal completion 与三类 route）的发送前构造/校验与接收端校验经 `packages/runtime/src/envelope/research-prototype-message.ts` 同源入口（同一 schema 驱动 construct/validate；字段闭集、status 枚举与路由对见 `.agents/contracts/brain/shared/prototype.md`，本 Skill 不复制）。
 - `actionToken` 与当前 dispatch 一致；不自行发明、复用旧 token 或用 message id 代替。
-- 跨 Agent 只经 Herdr Link 回复原 dispatch；Link envelope 保持 `herdr-link/1` opaque，Agent Name、pane/session
+- 正式结果跨 Agent 只经 Herdr Link 回复原 dispatch；Link envelope 保持 `herdr-link/1` opaque，Agent Name、pane/session
   与 Link message id 只用于临时路由，不写入 Runtime-owned authority。

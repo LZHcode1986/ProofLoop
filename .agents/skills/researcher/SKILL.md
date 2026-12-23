@@ -42,6 +42,8 @@ Researcher 处理 Brain 指定的一个 bounded 技术研究任务，输出可�
 | External source research | 需要外部技术事实、规范或成熟实现 | [`references/external-source-research.md`](references/external-source-research.md) |
 | Combined research | 需要本地与外部对照、以及项目适配判断 | 同时加载上述两个 reference |
 
+External 或 Combined 路径已明确要求从外部候选准备可验证方案，或 Brain 转交 `ScoutBrief` 时，按 [CandidateCard](references/external-source-research.md#candidatecard) 整理候选；普通研究不填卡。
+
 一条路径给不出结论时，把缺口写进 `remaining_unknowns`；需要真实运行才能确认时返回 `RESEARCH_REQUIRES_PROTOTYPE`，不用推断补上实验结果。
 
 ## Ordered procedure

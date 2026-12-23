@@ -41,8 +41,9 @@ discovery path.
 
 ## Capability Skill
 
-Reusable techniques any role may invoke on demand. A Capability Skill owns its
-own procedure and completion criteria; roles reach for it, they do not copy it.
+Reusable techniques any role may invoke on demand, plus user-selected independent
+method tracks (e.g. `breakthrough`). A Capability Skill owns its own procedure and
+completion criteria; roles reach for it, they do not copy it.
 
 | Skill | Purpose |
 |---|---|
@@ -54,6 +55,7 @@ own procedure and completion criteria; roles reach for it, they do not copy it.
 | `handoff` | Compact a conversation into a handoff document |
 | `frontend-execute` | Frontend handoff → self-verified production UI implementation |
 | `frontend-review` | Independent read-only frontend quality review against handoff and runtime evidence |
+| `breakthrough` | 仅由用户明确选择：用小实验比较方向、迭代并交付结构化探索结论 |
 
 ## Brain phase capabilities
 
@@ -107,3 +109,5 @@ Brain may load Brain capability/phase Skills on demand; Role Skills are loaded o
 dispatched Role instances — never by the Brain's own context — and no `.opencode/` or
 `.pi/` role file restates role procedure. Keep each meaning in one place: change a role's
 its Role Skill, a runtime/model/placement configuration in `.agents/agent_config.json`, a dispatch rule in `.agents/contracts/brain/automation/workflow.md`, and a lifecycle rule in `.agents/contracts/brain/automation/agent-lifecycle.md`.
+
+用户明确授权并点名的 `breakthrough` 独立探索会话不是角色实例：它只读取 `prototype/SKILL.md` 中明确标出的「独立探索模式」方法节，不成为 `prototype` 角色、不产生正式 Result；Brain 自身的上下文也不因此加载该 Role Skill。

@@ -24,10 +24,10 @@ exact pure rename set and commits it.
   canonical source path, closed two-digit `<NN>` shape) and commits it with the
   stable message `map-archive: <NN>`.
 
-No other Agent may run any write Git command. Every other boundary type keeps the
+No other Agent may run any write Git command (the user-authorized `breakthrough` exploration worktree exception is stated below). Every other boundary type keeps the
 Runtime as the sole owner of all Git writes.
 Candidate-basis verification fixtures (SPV `EXISTING_SEAM` actual seam rerun) are NOT project Git write boundaries: fixture-local Git state lives only in the independent disposable verification fixture/sandbox and never touches the canonical/common repository or its shared common Git metadata. Inside the disposable fixture the current public seam may be exercised — fixture-local `boundary close`/worktree/commit/ref calls are simulated fixture-local operations under the isolation policy and establish no candidate or operational boundary for the actual reviewed project; the write-boundary prohibition applies to the canonical/project repository only. The single Runtime owner of project Git write boundaries and the two pre-staged-rename exceptions (`artifact-archive` legacy form, `map-archive`) remain unchanged. The verification-fixture boundary rule (isolation preconditions, allowed fixture activity, typed-blocker semantics, observation-only status) is single-authority at `.agents/contracts/brain/automation/planning-owner.md#/entities/verification-validity-criterion`; this Contract only references it and does not duplicate it.
-- NORMAL Brain/Agent 不得自行运行 `git worktree add/remove/prune`，也不得自行拼接 `.pi/git/worktrees/...` 等 worktree path；NORMAL worktree lifecycle mutation 只经 public mechanical worktree seam（`proofloop worktree create|list|remove`）执行；Worker/CV/Prototype 不拥有 worktree lifecycle mutation；
+- NORMAL Brain/Agent 不得自行运行 `git worktree add/remove/prune`，也不得自行拼接 `.pi/git/worktrees/...` 等 worktree path；NORMAL worktree lifecycle mutation 只经 public mechanical worktree seam（`proofloop worktree create|list|remove`）执行；Worker/CV/Prototype 不拥有 worktree lifecycle mutation。例外：用户明确授权的 `breakthrough` 独立探索 worktree（`.proofloop/prototypes/<id>`、分支 `proto/<id>`）不属于 NORMAL lane 或任何 boundary type；Brain 可在该授权范围内手工运行 `git worktree add/remove` 创建、清理该探索 worktree 与分支，此例外不改变正式 lane 的机械所有权。
 
 For `artifact-archive`, Brain also owns WHAT is archived and WHY:
 the CLI never interprets the archive's business rationale or credential — it
