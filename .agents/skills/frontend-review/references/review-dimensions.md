@@ -105,8 +105,7 @@ Check:
 - hierarchy follows actual information priority;
 - spacing, alignment, type, radius, color, and icon language are internally coherent;
 - components belong to one design system;
-- binding prototype decisions are preserved;
-- reference-only prototype intent is respected without false pixel obligations;
+- the user-confirmed aesthetic direction is preserved; functionality and layout are not judged against the design prototype;
 - decoration has a communicative role;
 - interaction states look like the same product;
 - generic defaults do not erase product-specific hierarchy or identity.

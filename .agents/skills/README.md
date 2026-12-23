@@ -55,6 +55,7 @@ completion criteria; roles reach for it, they do not copy it.
 | `handoff` | Compact a conversation into a handoff document |
 | `frontend-execute` | Frontend handoff → self-verified production UI implementation |
 | `frontend-review` | Independent read-only frontend quality review against handoff and runtime evidence |
+| `frontend-tech` | 用户加载的前端独立轨：补全 `tech-spec/frontend.md` 前端技术规范与用户确认的 Design prototype |
 | `breakthrough` | 仅由用户明确选择：用小实验比较方向、迭代并交付结构化探索结论 |
 
 ## Brain phase capabilities
@@ -68,7 +69,6 @@ only by the dispatched role instance, never by the Brain's own context.
 | Skill | Phase |
 |---|---|
 | `prd-to-tech-design-prep` | Post-PRD technical clarification |
-| `frontend-tech` | Conditional frontend technical handoff → `tech-spec/frontend.md` |
 | `wayfinder` | Chart and work a shared map for an oversized effort |
 
 ## Brain Flow Contracts

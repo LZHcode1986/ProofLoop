@@ -1,6 +1,6 @@
 ---
 name: frontend-review
-description: Independent read-only frontend review workflow for judging implemented user-facing UI against tech-spec/frontend.md, its canonical Technical Authority refs, optional design-prototype evidence, and the actual implementation/runtime. Use after frontend execution or bounded frontend repair to challenge product fidelity, contract/state behavior, accessibility, responsiveness, visual coherence, and material runtime quality. Do not use to implement fixes, author frontend Authority, or replace the host review lifecycle/result schema.
+description: Independently review implemented frontend behavior against the frontend handoff and runtime evidence.
 disable-model-invocation: true
 ---
 
@@ -18,7 +18,7 @@ For ProofLoop frontend review, treat `tech-spec/frontend.md` as the frontend rev
 
 This review is started by the USER as an independent read-only track. Brain never dispatches, reminds, or performs the review, and the review creates no Plan / JIT / Work Packet / lane / CV / Stage Review / MES fact.
 
-Bind the exact review basis from the Brain's presented handoff:
+Bind the exact review basis from the frontend handoff binding Brain presented:
 
 - `delivery_cycle_id` and `tech-spec/frontend.md` at its exact acceptance commit with its blob sha256.
 - The review baseline (the configured main branch commit) and the batch HEAD.
@@ -35,14 +35,14 @@ Use these sources in this order:
 1. authorized review scope and exact implementation snapshot;
 2. `tech-spec/frontend.md`;
 3. canonical refs named by `frontend.md` when needed;
-4. the design prototype named by `frontend.md`, with its declared normative/reference-only role;
+4. the user-confirmed design prototype referenced by `frontend.md` (aesthetic direction only);
 5. incumbent design-system/code reality needed to judge consistency;
 6. actual rendered/runtime/code/test evidence;
 7. execution-stage evidence only as supporting evidence after independent observation.
 
 Treat implementation evidence as evidence, not Authority.
 
-A normative design prototype is binding only for the visible decisions that `frontend.md` says it establishes. A reference-only prototype informs intent, not pixel-level conformity. When no prototype exists, review against the handoff, incumbent design system, and general quality floor without inventing an absent visual brief.
+The user-confirmed design prototype is binding only for the aesthetic direction. It is not a functionality or layout specification; review functionality and flows against Authority and `frontend.md`, and keep any visible structure or flow obligation already established by Authority or `frontend.md` binding. If `frontend.md` lacks a user-confirmed design prototype (including a legacy handoff written before the current template or one still using the old `Role` / `Binding interpretation` fields), return BLOCKED for the handoff; do not review a partial scope or invent a visual brief.
 
 ## Core workflow: Ground → Observe → Challenge → Verify → Verdict
 
@@ -58,7 +58,7 @@ Identify for the review scope:
 - backend bindings and cross-boundary constraints;
 - required UI-visible states;
 - responsive or accessibility constraints already made explicit;
-- design-prototype role, if any;
+- user-confirmed design prototype aesthetic direction;
 - open handoff gaps that could limit reviewability;
 - exact implementation snapshot being reviewed.
 
@@ -105,7 +105,7 @@ Challenge at least:
 
 One strong dimension must not mask a failure in another. Do not average quality into a generic score.
 
-Use the binding prototype for fidelity challenges only to the degree declared in `frontend.md`.
+Use the user-confirmed design prototype only for aesthetic-direction challenges; do not require layout or functionality conformance to it.
 
 **Completion criterion:** every applicable dimension has been actively challenged with at least one concrete observation, scenario, or counterexample rather than inferred from implementation intent.
 
@@ -144,7 +144,7 @@ If no host schema exists, use these semantic outcomes:
 
 - **PASS** — all applicable dimensions were independently challenged, evidence was sufficient, and no material finding remains;
 - **FINDINGS** — at least one material implementation defect is supported;
-- **BLOCKED** — required Authority, prototype evidence, runtime evidence, or review snapshot is missing/contradictory enough that a material conclusion cannot be made.
+- **BLOCKED** — required Authority, runtime evidence, or review snapshot is missing/contradictory enough that a material conclusion cannot be made; a legacy handoff without a user-confirmed design prototype blocks the whole review regardless of scope.
 
 Do not create a new lifecycle, persistence mechanism, route code, or acceptance fact. The host review workflow owns those semantics.
 
@@ -163,7 +163,7 @@ A material finding changes at least one of:
 - ability to understand or complete the primary job;
 - accessibility of an in-scope interaction;
 - responsive preservation of the job;
-- fidelity to a binding prototype/design system;
+- fidelity to the user-confirmed aesthetic direction or the incumbent design system;
 - a measured performance requirement;
 - a quality-floor defect severe enough to make the interface misleading, unusable, or visibly incoherent.
 
@@ -189,7 +189,7 @@ On recheck:
 4. inspect directly affected neighboring behavior;
 5. return the host verdict for that bounded scope.
 
-Require a fresh full review when material Authority, prototype binding, review scope, or reviewed surface intent changes. This is review methodology only; the host lifecycle decides how a fresh reviewer is created.
+Require a fresh full review when material Authority, the user-confirmed design prototype, review scope, or reviewed surface intent changes. This is review methodology only; the host lifecycle decides how a fresh reviewer is created.
 
 ## Progressive references
 
@@ -205,7 +205,7 @@ Require a fresh full review when material Authority, prototype binding, review s
 - the exact implementation snapshot is bound;
 - all applicable quality dimensions were challenged without score averaging;
 - runtime/rendered claims use evidence appropriate to those claims;
-- design-prototype fidelity follows its declared normative/reference-only role;
+- design-prototype fidelity is limited to the user-confirmed aesthetic direction;
 - every material finding is observable, grounded, and verifiable;
 - executor evidence remains supporting rather than authoritative;
 - the reviewer stayed read-only and returned no mandatory implementation HOW;

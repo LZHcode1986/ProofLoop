@@ -30,7 +30,7 @@ original owner continues
 <!-- dup:tu-origin-L30 -->
 | Origin | Result owner | Required next action |
 |---|---|---|
-| Propose | `tech-spec` (or `prd` when the product decision changes) | Absorb verified constraints into the relevant canonical owner; continue the same unified Propose; emit only `PROPOSE_READY` when all four core owners are current and consistent and any frontend-scope conditional handoff required by the Propose flow is closed. |
+| Propose | `tech-spec` (or `prd` when the product decision changes) | Absorb verified constraints into the relevant canonical owner; continue the same unified Propose; emit only `PROPOSE_READY` when all four core owners are current and consistent and the conditional `tech-spec/frontend.md` backend handoff part required for frontend scope is delivered. |
 | Planning | `planner` | Brain routes the structural premise to Researcher (evidence: local code, external sources, or both) or Prototype (behaviour that needs a real run), returns the conclusion, then Planner continues TRACE and revises the candidate Thin Plan. If the conclusion changes Architecture/Contracts/Acceptance, return `AUTHORITY_GAP` to the corresponding Propose owner before replanning. |
 | Execute | Brain → `worker`, `planner`, or the relevant Authority owner according to the verified impact | Keep the current work blocked or replan only the bounded affected scope; do not create a fifth phase. |
 | Review | Brain → bounded repair, Replan, Researcher/Prototype, or the relevant Authority owner according to the finding | Preserve the finding and integrated facts; do not let technical research directly produce a review verdict. |

@@ -6,7 +6,7 @@
 | `general` | `one-shot` | 一个 bounded direct request 返回一次 Result |
 | `researcher` | `continuation` | 同一研究任务内（local code / external source / combined）持续调查，可就输入充分性向 Brain 请求补充，返回一个带 sources 的 Result |
 | `prd` | `continuation` | Propose 第一段 HITL：pane 直连用户产出 PRD Context 与 `PRD.md`，向 Brain 只发三类信封；contribution 被接纳后 Propose 进入 `tech-spec` 段 |
-| `tech-spec` | `continuation` | Propose 第二段 HITL：pane 直连用户产出 `tech-spec/` 三件套（frontend scope 时含条件性 `frontend.md`）；发现 PRD 缺口时向 Brain 发信封触发 rollback |
+| `tech-spec` | `continuation` | Propose 第二段 HITL：pane 直连用户产出 `tech-spec/` 三件套（frontend scope 时含条件性 `frontend.md` 后端交接部分）；发现 PRD 缺口时向 Brain 发信封触发 rollback |
 | `worker` | `continuation` | 同一 Slice lane 内执行被投影的 current Task，必要时 bounded repair；`MES_MAINTENANCE` 下只交付 Git/Link evidence，不写 MES |
 | `prototype` | `continuation` | 同一 Prototype/Hard Part 绑定下继续，必要时调用 Researcher |
 | `code-verifier` | `review-loop` | Slice 独立初审、finding、repair 后有界复查；`MES_MAINTENANCE` 下 evidence-only CV |
@@ -46,7 +46,7 @@ Only a Brain-confirmed real `USER_DECISION_REQUIRED` creates a local human pause
 | `general` | legal Result 被 Brain 接纳 | —（one-shot） | legal Result 经 schema/binding 校验并被接纳 | binding、identity 或 Result 失败 |
 | `researcher` | 当前研究任务被 Brain 接纳或终止 | 同一研究任务内的信息补充（`research_input_request` / `research_input_response`）、或该任务内已经授权的进一步研究要求；不重新派发、不换 token | legal Result 或 typed terminal route 经 schema/binding 校验并被接纳 | 研究目标、Hard Part、business binding 或必要 code basis 实质变化 |
 | `prd` | 整个 Propose 第一段的 pane 会话：contribution 被接纳、或 rollback 期间 | 用户继续回答、PRD Context 更新，或 Brain 把 route 指回 PRD（`tech-spec` 发现 PRD 缺口、用户要求改 PRD）；同一 Propose 内继续 | Brain 接纳该段 contribution 且 `tech-spec` 段已接手，或显式 cancel/reset/binding invalidation | 产品 basis（用户方向、已有 `PRD.md`/PRD Context 依据）、identity/pane 或结果无法重读失效 |
-| `tech-spec` | 整个 Propose 第二段的 pane 会话：四件套与条件性 frontend handoff 产出到 Brain 接纳 `PROPOSE_READY` | PRD 被接纳后继续产出；bounded Authority update（`AUTHORITY_GAP`）；frontend handoff gap 定向闭合 | Brain 接纳 current `PROPOSE_READY`，或显式 cancel/reset/binding invalidation | Technical Authority/Git basis、identity/pane 或结果无法重读失效 |
+| `tech-spec` | 整个 Propose 第二段的 pane 会话：四件套与条件性 `frontend.md` 后端交接部分产出到 Brain 接纳 `PROPOSE_READY` | PRD 被接纳后继续产出；bounded Authority update（`AUTHORITY_GAP`）；frontend 后端交接 gap 定向闭合 | Brain 接纳 current `PROPOSE_READY`，或显式 cancel/reset/binding invalidation | Technical Authority/Git basis、identity/pane 或结果无法重读失效 |
 | `planner` | Brain 接纳 `PLAN_READY`/accepted Plan，或 Planning cancel/reset/binding 失效 | bounded Planning/revision；SPV `FINDINGS` 被归类且语义 basis 仍 current | 仅 retain 终点成立时关闭 | 语义 Planning basis、identity 或 snapshot 失效 |
 | `worker` | 整个 Slice：Task loop、candidate ready、CV finding/repair/recheck 直到当前 mode 的 CV PASS 被接纳且 candidate ref durable | 每个 accepted Task Result/ACK，在同一 Slice lane 内继续至 `SLICE_CANDIDATE_READY`；CV dispatch、finding 和 bounded repair 不关闭 Worker lifecycle；`MES_MAINTENANCE` 的 ACK/Result 只接纳 evidence | Brain 接纳 CV PASS、candidate ref durable，达到对应 mode 的 `READY_TO_INTEGRATE`，且无 pending repair/recovery；maintenance 不写 MES；或显式 cancel/reset/binding invalidation | binding、identity、snapshot 或 maintenance tuple 失效 |
 | Execute Flow Contract（`MES_MAINTENANCE`） | maintenance branch：全部 evidence-only Slice lifecycle 到 maintenance Review | dependency-ready Slice lane；Worker/CV/Integration/cleanup 均按 maintenance binding 继续 | Brain 接纳全部 maintenance Review evidence，且无 pending Slice/repair/recovery；随后进入 controlled-recovery decision，不写 MES | recovery tuple、Plan/Authority/Git basis、quarantine 或 Brain authorization 失效 |

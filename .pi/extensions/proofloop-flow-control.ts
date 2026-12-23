@@ -3165,7 +3165,7 @@ function registerFrontendHandoffTool(
     }
     if (action === 'read') {
       // An independent frontend session has no copied record on its own branch:
-      // when it presents the accepted binding from PROPOSE_READY (exact 40-hex
+      // when it presents the accepted frontend handoff binding (exact 40-hex
       // acceptance commit, optionally the presented blob sha256), verify it
       // directly from read-only Git facts. Nothing is frozen or written.
       if (params.acceptance_commit !== undefined || params.blob_sha256 !== undefined) {
@@ -3184,14 +3184,14 @@ function registerFrontendHandoffTool(
           return {
             status: 'refused',
             code: 'FRONTEND_HANDOFF.INVALID_INPUT',
-            reason: 'acceptance_commit must be the exact 40-hex acceptance commit presented at PROPOSE_READY',
+            reason: 'acceptance_commit must be the exact 40-hex commit of the presented frontend handoff binding',
           };
         }
         if (params.blob_sha256 !== undefined && typeof params.blob_sha256 !== 'string') {
           return {
             status: 'refused',
             code: 'FRONTEND_HANDOFF.INVALID_INPUT',
-            reason: 'blob_sha256 must be the exact 64-hex blob sha256 presented at PROPOSE_READY',
+            reason: 'blob_sha256 must be the exact 64-hex blob sha256 of the presented frontend handoff binding',
           };
         }
         return verify({

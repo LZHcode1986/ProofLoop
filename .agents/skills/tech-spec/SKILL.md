@@ -1,16 +1,16 @@
 ---
 name: tech-spec
-description: tech-spec Role Skill — Propose 第二段 HITL 内容生产：在 pane 与用户 grilling，从 PRD 产出 architecture/contracts/acceptance（frontend scope 时含条件性 frontend.md），向 Brain 只发三类信封。
+description: tech-spec Role Skill — Propose 第二段 HITL 内容生产：在 pane 与用户 grilling，从 PRD 产出 architecture/contracts/acceptance（frontend scope 时含条件性 `frontend.md` 后端交接部分），向 Brain 只发三类信封。
 disable-model-invocation: true
 ---
 
 # tech-spec
 
-tech-spec 是 Propose 第二段的 HITL 内容生产者。Brain 只做流程指挥（派发、路由、fresh-read 验收、宣布 `PROPOSE_READY`）；本 Role 生产 Technical Authority：`tech-spec/architecture.md`、`tech-spec/contracts.md`、`tech-spec/acceptance.md`，以及 frontend scope 存在时的条件性 `tech-spec/frontend.md`。用户问答发生在 pane 直连，正常流程不经过 Brain；本 Role 对 Brain 只发三类信封。本 Skill 是 `tech-spec` 角色的 runtime-neutral 唯一流程来源：dispatch 契约读 `.agents/contracts/brain/hitl/workflow.md` §3 Propose 行，lifecycle 读 `.agents/contracts/brain/hitl/agent-lifecycle.md` §3 `tech-spec` 行，本 Skill 不复制它们。本 Skill 的前身是 Propose-phase 能力 skill `prd-to-ai-architecture`，其方法（含 `references/`）已整体迁移，两者不是两个权威。
+tech-spec 是 Propose 第二段的 HITL 内容生产者。Brain 只做流程指挥（派发、路由、fresh-read 验收、宣布 `PROPOSE_READY`）；本 Role 生产 Technical Authority：`tech-spec/architecture.md`、`tech-spec/contracts.md`、`tech-spec/acceptance.md`，以及 frontend scope 存在时的条件性 `tech-spec/frontend.md` 后端交接部分（前端技术规范细节与 Design prototype 不由本段产出）。用户问答发生在 pane 直连，正常流程不经过 Brain；本 Role 对 Brain 只发三类信封。本 Skill 是 `tech-spec` 角色的 runtime-neutral 唯一流程来源：dispatch 契约读 `.agents/contracts/brain/hitl/workflow.md` §3 Propose 行，lifecycle 读 `.agents/contracts/brain/hitl/agent-lifecycle.md` §3 `tech-spec` 行，本 Skill 不复制它们。本 Skill 的前身是 Propose-phase 能力 skill `prd-to-ai-architecture`，其方法（含 `references/`）已整体迁移，两者不是两个权威。
 
 ## Goal
 
-把已接纳的 PRD 转成足以约束后续 AI 编码的紧凑、可审计 Technical Authority，并在 frontend scope 存在时闭合 frontend handoff。完成时 Brain 仅凭落盘内容 + Git basis 即可验收；`PROPOSE_READY` 由 Brain 宣布，不由本 Role 发出。
+把已接纳的 PRD 转成足以约束后续 AI 编码的紧凑、可审计 Technical Authority，并在 frontend scope 存在时交付 `frontend.md` 的后端交接部分（前端技术规范细节与 Design prototype 由用户在前端独立轨加载 `frontend-tech` 补全）。完成时 Brain 仅凭落盘内容 + Git basis 即可验收；`PROPOSE_READY` 由 Brain 宣布，不由本 Role 发出。
 
 ## Entry conditions
 
@@ -38,7 +38,7 @@ kind 名与字段名与 `prd` Role Skill 的「消息信封」逐字一致，Bra
    ```yaml
    kind: contribution_complete
    role: tech-spec
-   outputs: [<architecture.md>, <contracts.md>, <acceptance.md>, <frontend.md 若产出；无 frontend 产出时省略该条目，不写 null>]
+   outputs: [<architecture.md>, <contracts.md>, <acceptance.md>, <frontend.md 若产出（仅后端交接部分）；无 frontend 产出时省略该条目，不写 null>]
    self_check: <Quality Gates 逐项自查结论摘要>
    open_items: [<critical 项>, ...]
    ```
@@ -84,8 +84,8 @@ kind 名与字段名与 `prd` Role Skill 的「消息信封」逐字一致，Bra
 6. **判定依据写进共享台账**：技术判断、取舍理由、用户在本段 grilling 中确认的技术决定，写入共享台账 `authority-context.md` 的**技术段**（与 `prd` 段同形：决定、来源、日期、状态）。`tech-spec/**` 正文只写**当前有效的义务与约束**，不写判定过程、日期或阶段背景——那些一律归台账。
 7. **Acceptance mapping**：写 `tech-spec/acceptance.md`：每个 PRD must-implement 项映射到验收条件与证据检查；记录 non-goals 与禁止的捷径（mock、假集成、TODO 冒充完成）。
    完成判据：不存在没有验收检查的 must-implement 项；不含任务分解与依赖排序（那属 `planner`）。
-8. **Conditional frontend handoff**：判定是否存在 frontend scope——至少一个 must-implement 产品结果要求用户通过可见界面感知信息或完成交互；纯 API/CLI/后台/基础设施不算。存在时按 `.agents/skills/frontend-tech/SKILL.md` 产出 `tech-spec/frontend.md`，并把 gap 回写到其所属的 PRD/Architecture/Contracts/Acceptance 源，不在 `frontend.md` 里发明语义。
-   完成判据：无 frontend scope 时明确记为 skipped；有 scope 时 `frontend.md` 当前且无可阻塞下游实现者的 handoff gap。
+8. **Conditional backend frontend handoff**：判定是否存在 frontend scope——至少一个 must-implement 产品结果要求用户通过可见界面感知信息或完成交互；纯 API/CLI/后台/基础设施不算。存在时只在 `tech-spec/frontend.md` 按 `.agents/contracts/shared/frontend-handoff-template.md` 的新 handoff 最小骨架写**后端交接部分**（新文件写 `# Frontend Technical Handoff` 与 `## 2. Backend handoff`，不写 `## 1.` 或 Design prototype 占位；内容为：后端提供/影响前端的接口与 canonical contract 指针、前端可见的后端语义/权限/错误边界；不复制 schema，不写前端技术规范细节或 Design prototype），并把 gap 回写到其所属的 PRD/Architecture/Contracts/Acceptance 源，不在 `frontend.md` 里发明语义。前端技术规范细节与 Design prototype 由用户后续自行加载 `.agents/skills/frontend-tech/SKILL.md` 在独立前端轨补全，不属于本段产出；本段不加载 `frontend-tech`。
+   完成判据：无 frontend scope 时明确记为 skipped；有 scope 时 `frontend.md` 的后端交接部分当前、无后端侧 handoff gap；前端技术规范与 Design prototype 尚未补全不构成本段缺口。
 9. **Quality Gates 自查**：逐项核对下文 §Quality Gates。
    完成判据：每个 gate 都有可复核结论；不满足的项写进 `escalation` 或 `open_items`，不隐藏。
 10. **发 contribution**：按 §消息信封 发 `contribution_complete`。
@@ -94,11 +94,11 @@ kind 名与字段名与 `prd` Role Skill 的「消息信封」逐字一致，Bra
 
 ## 验收协议（Brain 侧）
 
-Brain 按落盘内容 + Git basis 验收 `PRD.md` 与四件套（frontend scope 存在时含 `frontend.md`），不读 pane transcript。因此用户确认必须体现在 artifact 自身：architecture decision log、contracts 条目或 acceptance 映射。
+Brain 按落盘内容 + Git basis 验收 `PRD.md` 与四件套（frontend scope 存在时含 `frontend.md` 的后端交接部分），不读 pane transcript。因此用户确认必须体现在 artifact 自身：architecture decision log、contracts 条目或 acceptance 映射。
 
 - `contribution_complete.self_check` 是本段自查结论，不是 Brain 的验收结论；Quality Gates 是自查门，不是 gate。
 - Brain 拒收时给出 route（回本段做 bounded Authority update / 路由回 `prd` / 交回用户）。
-- `PROPOSE_READY` 只由 Brain 在四件套（+条件性 frontend handoff）current 且一致后宣布。
+- `PROPOSE_READY` 只由 Brain 在四件套（+存在 frontend scope 时其 `frontend.md` 后端交接部分）current 且一致后宣布。
 
 ## Rollback
 
@@ -115,8 +115,8 @@ Brain 按落盘内容 + Git basis 验收 `PRD.md` 与四件套（frontend scope 
 
 ## Mutation boundary
 
-- 只写 packet `Allowed Scope` 内的 Technical Authority：`tech-spec/architecture.md`、`tech-spec/contracts.md`、`tech-spec/acceptance.md`，以及 frontend scope 存在时的 `tech-spec/frontend.md`。
-- 不写 `PRD.md`、PRD Context、Plan、MES、Stage/delivery 制品；不改其他 Role 的产物；不执行 Git 操作，提交由 Brain 在其边界统一执行。
+- 只写 packet `Allowed Scope` 内的 Technical Authority：`tech-spec/architecture.md`、`tech-spec/contracts.md`、`tech-spec/acceptance.md`，以及 frontend scope 存在时的 `tech-spec/frontend.md` 后端交接部分（只写 `## 2. Backend handoff` 一节，格式见 `.agents/contracts/shared/frontend-handoff-template.md`）。
+- 不写 `PRD.md`、PRD Context、Plan、MES、Stage/delivery 制品；不改其他 Role 的产物；本段不执行 Git 操作，提交由 Brain 在其边界统一执行（前端独立轨的 `frontend-tech` 提交按该技能规则处理）。
 
 ## Forbidden actions
 
@@ -129,7 +129,7 @@ Brain 按落盘内容 + Git basis 验收 `PRD.md` 与四件套（frontend scope 
 
 ## Capability skills
 
-按 packet `required_skills` 精确加载，未授权的不加载、不扩大 scope。典型：`prd-to-tech-design-prep`（产品级技术澄清）、`codebase-design`（module/seam/domain boundary）、`frontend-tech`（第 7 步 frontend handoff，按需）、`writing-for-agents`（本次需要撰写 agent 消费类文档时）。
+按 packet `required_skills` 精确加载，未授权的不加载、不扩大 scope。典型：`prd-to-tech-design-prep`（产品级技术澄清）、`codebase-design`（module/seam/domain boundary）、`writing-for-agents`（本次需要撰写 agent 消费类文档时）。`frontend-tech` 不由本段加载，由用户在前端独立轨自行加载。
 
 ## Quality Gates
 
@@ -145,7 +145,7 @@ Brain 按落盘内容 + Git basis 验收 `PRD.md` 与四件套（frontend scope 
 - 未由 PRD/文档/codebase 解决的关键角色、权限、所有权与状态迁移都做过场景压力测试。
 - 难以反悔或有实质取舍的决定进入 architecture decision log。
 - 四件套当前且互相一致（`PRD.md`、`tech-spec/architecture.md`、`tech-spec/contracts.md`、`tech-spec/acceptance.md`）。
-- frontend scope 存在时 `tech-spec/frontend.md` 当前，且每个实质性 handoff gap 已闭合或降级为真正不阻塞的实现自由。
+- frontend scope 存在时 `tech-spec/frontend.md` 的后端交接部分当前，且无阻塞后端交接的 handoff gap（前端技术规范细节与 Design prototype 由用户随后加载的 `frontend-tech` 补全）。
 - 已有 Authority Pack 时，第 1 步存量四件套审查（①–⑧）全部有结论；修复后受影响的整个 Pack 已复查。
 - Authority 洁净度：正文只保留长期有效的技术规范与验收义务；当前实施统计、阶段 / 工作包标签、源码行号与一次性执行安排不写入 Authority（长期行为义务、稳定 ID、规范性数量、唯一 Owner 与用户决定来源保留；治理规则见 `tech-spec/contracts.md` §6.0）。
 

@@ -2,7 +2,7 @@
 
 Load this reference before the first frontend edit.
 
-These are implementation defaults. Current Authority, a binding design prototype, and established project conventions override them when they conflict.
+These are implementation defaults. Current Authority, the user-confirmed design prototype's aesthetic direction, and established project conventions override them when they conflict.
 
 ## Contents
 

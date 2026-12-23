@@ -31,19 +31,7 @@ Capture stable evidence pointers when the host supports them.
 
 ## Prototype comparison
 
-When a normative design prototype exists, compare the implementation to the binding interpretation recorded in `tech-spec/frontend.md`.
-
-Focus on the decisions declared binding:
-
-- surface structure;
-- hierarchy;
-- navigation/flow;
-- core interaction;
-- other explicitly named visible constraints.
-
-Do not invent pixel-perfect obligations that the handoff did not establish.
-
-For a reference-only prototype, use differences as prompts for investigation, not automatic findings.
+Compare the implementation's aesthetic direction to the user-confirmed design prototype recorded in `tech-spec/frontend.md`. Focus only on the confirmed aesthetic direction (look, feel, tone, visual character, and what to avoid); do not treat the prototype as a layout or functionality specification, and do not invent pixel-perfect obligations the handoff did not establish.
 
 ## Runtime absence
 

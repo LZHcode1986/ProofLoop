@@ -1,8 +1,8 @@
 # Frontend Visual Quality
 
-Load this reference only when the scope creates or materially reshapes a visual surface, or meaningful visual direction remains open after reading the binding prototype and incumbent design system.
+Load this reference only when the scope creates or materially reshapes a visual surface, or meaningful visual direction remains open after reading the user-confirmed design prototype and incumbent design system.
 
-This reference governs free visual HOW. It does not override Product/Technical Authority, a normative design prototype, or an established design system.
+This reference governs free visual HOW. It does not override Product/Technical Authority, a user-confirmed design prototype's aesthetic direction, or an established design system.
 
 ## 1. Read the surface before styling it
 
@@ -22,7 +22,7 @@ Derive visual decisions from:
 - the actual user and task;
 - domain objects and information priority;
 - brand/design-system material already present;
-- the binding or reference-only prototype;
+- the user-confirmed design prototype's aesthetic direction;
 - real content and interaction states.
 
 Treat generic visual conventions as candidates, not defaults. A familiar pattern is good when it serves the job; it is weak when it appears only because the model reaches for it automatically.
@@ -85,7 +85,7 @@ After the surface works, inspect the actual implementation once for:
 - weak interaction feedback;
 - narrow-screen loss of the primary job;
 - decorative choices unsupported by the product;
-- divergence from the binding prototype or incumbent visual system.
+- divergence from the user-confirmed aesthetic direction or incumbent visual system.
 
 Fix the material issues together. Stop when the remaining differences are optional taste, not defects in the intended experience.
 

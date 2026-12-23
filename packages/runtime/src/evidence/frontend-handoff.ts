@@ -2,12 +2,12 @@
  * @proofloop/runtime — frontend handoff and independent batch traceability
  * (S125-A-T01, PO-S125-A-01 / PO-S125-A-02).
  *
- * This module is the ONE read-only mechanism behind the Brain's PROPOSE_READY
- * frontend presentation:
+ * This module is the ONE read-only mechanism behind the Brain's frontend
+ * handoff presentation and independent batch traceability:
  *
  *   - A frontend handoff exists only when the accepted `tech-spec/frontend.md`
- *     is readable from the exact acceptance commit supplied by the unified
- *     PROPOSE_READY handoff. A worktree file that was never accepted — or a
+ *     is readable from the exact accepted commit recorded for the current
+ *     delivery cycle. A worktree file that was never accepted — or a
  *     draft that differs from that commit's blob — is never presented as
  *     scope; a project with no handoff yields a plain `none` and the ordinary
  *     Propose flow stays untouched.
@@ -91,7 +91,7 @@ export interface FrontendIndependentEntry {
   readonly automatedReview: false;
 }
 
-/** What the Brain presents to the user at PROPOSE_READY. */
+/** What the Brain presents to the user for an accepted frontend handoff. */
 export interface FrontendHandoffPresentation {
   readonly scope: FrontendHandoffScope;
   readonly origin: string;
@@ -310,12 +310,12 @@ function refusedFromGit(error: unknown, context: string): FrontendHandoffRefused
 }
 
 /**
- * Record the frontend handoff for one completed unified Propose acceptance.
+ * Record the frontend handoff for an accepted handoff commit whose exact blob
+ * is the user-confirmed frontend handoff.
  *
- * The ONLY acceptance input is the exact 40-hex acceptance commit recorded by
- * the unified PROPOSE_READY handoff: the file is read from that commit's blob.
- * A commit ref such as `HEAD` is not an acceptable stand-in. A worktree file
- * absent from the commit is `unaccepted`; a worktree draft that differs from
+ * The ONLY acceptance input is the exact 40-hex commit handed to Brain for the
+ * frontend handoff binding: the file is read from that commit's blob.
+ * A worktree file absent from the commit is `unaccepted`; a worktree draft that differs from
  * the accepted blob is also `unaccepted` (a committed old copy plus a newer
  * unaccepted draft is never accepted); absent in both places is a plain `none`.
  * Any Git failure is a typed refusal, never a guessed scope.
@@ -331,7 +331,7 @@ export function recordFrontendHandoff(input: {
   if (!isNonEmptyString(input.acceptanceCommit) || !FULL_GIT_OBJECT_ID.test(input.acceptanceCommit)) {
     return refusal(
       'FRONTEND_HANDOFF.INVALID_INPUT',
-      'acceptanceCommit must be the exact 40-hex acceptance commit recorded by the unified PROPOSE_READY frontend handoff',
+      'acceptanceCommit must be the exact 40-hex commit recorded for the current frontend handoff',
     );
   }
   const acceptanceCommit = input.acceptanceCommit;
@@ -346,7 +346,7 @@ export function recordFrontendHandoff(input: {
       return {
         status: 'unaccepted',
         path: FRONTEND_HANDOFF_PATH,
-        reason: `${FRONTEND_HANDOFF_PATH} exists only in the worktree; a completed Propose acceptance must contain it in the acceptance commit ${JSON.stringify(acceptanceCommit)}`,
+        reason: `${FRONTEND_HANDOFF_PATH} exists only in the worktree; the recorded frontend handoff commit must contain it at ${JSON.stringify(acceptanceCommit)}`,
       };
     }
     return { status: 'none', reason: `no ${FRONTEND_HANDOFF_PATH} exists at the acceptance commit ${JSON.stringify(acceptanceCommit)}` };
@@ -441,7 +441,7 @@ export function resolveFrontendHandoff(input: {
  * Verify an explicitly presented accepted handoff binding from Git facts.
  *
  * An independent frontend session does not share the Brain session's branch
- * record; the binding presented at PROPOSE_READY is `(delivery_cycle_id,
+ * record; the presented frontend handoff binding is `(delivery_cycle_id,
  * acceptance commit, blob sha256)`. This read-only verification re-reads the
  * exact commit's blob (never the worktree as acceptance), checks the presented
  * digest when supplied, and requires the worktree copy to equal the accepted
@@ -461,14 +461,14 @@ export function verifyFrontendHandoffBinding(input: {
     return {
       status: 'refused',
       code: 'FRONTEND_HANDOFF.INVALID_INPUT',
-      reason: 'acceptanceCommit must be the exact 40-hex acceptance commit presented at PROPOSE_READY',
+      reason: 'acceptanceCommit must be the exact 40-hex commit of the presented frontend handoff binding',
     };
   }
   if (input.blobSha256 !== undefined && (!isNonEmptyString(input.blobSha256) || !SHA256_RE.test(input.blobSha256))) {
     return {
       status: 'refused',
       code: 'FRONTEND_HANDOFF.INVALID_INPUT',
-      reason: 'blobSha256 must be the exact 64-hex blob sha256 presented at PROPOSE_READY',
+      reason: 'blobSha256 must be the exact 64-hex blob sha256 of the presented frontend handoff binding',
     };
   }
   let read: ReturnType<typeof readHandoffBlob>;

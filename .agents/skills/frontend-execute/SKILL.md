@@ -1,6 +1,6 @@
 ---
 name: frontend-execute
-description: Frontend implementation workflow for turning an authorized frontend handoff into production UI. Use when implementing or modifying user-facing frontend behavior from tech-spec/frontend.md, a bounded frontend task, optional design-prototype evidence, and current code reality. Covers implementation choices, UI states, accessibility, responsive behavior, visual quality, runtime self-check, and delivery evidence. Do not use to author frontend Technical Authority, plan work, redefine backend contracts, or issue an independent review verdict.
+description: Implement and self-verify authorized frontend behavior from the frontend handoff.
 disable-model-invocation: true
 ---
 
@@ -16,9 +16,9 @@ For ProofLoop frontend delivery, treat `tech-spec/frontend.md` as the primary fr
 
 This Skill is started by the USER as an independent track. Brain never dispatches, reminds, or reviews it, and frontend work never becomes a Plan / JIT / Work Packet / lane / CV / Stage Review / MES fact.
 
-The only entry fact is the handoff binding presented at `PROPOSE_READY`:
+The only entry fact is the handoff binding Brain recorded for the user-confirmed frontend handoff (`proofloop_frontend_handoff`):
 
-- `delivery_cycle_id` and `tech-spec/frontend.md` at its exact acceptance commit with the blob sha256 the Brain displayed.
+- `delivery_cycle_id` and `tech-spec/frontend.md` at its exact acceptance commit with the blob sha256 Brain presented.
 - If there is no such binding, the binding belongs to another cycle, or its digest / commit cannot be verified, stop and report the gap. A worktree-only `tech-spec/frontend.md` is not an authorized handoff.
 - Work one independently reviewable outcome per batch branch `fe/<batch-id>` in its dedicated worktree (see below).
 - Before delivery, bind the batch HEAD, the review baseline (the configured main branch commit), and the actual file set computed by `git diff <main>...fe/<batch-id>`. Never substitute a hand-written file list.
@@ -41,21 +41,19 @@ Start every frontend batch in its own git worktree on branch `fe/<batch-id>`, cr
 Read the smallest current basis needed for the authorized scope:
 
 1. authorized task/scope from the host workflow;
-2. `tech-spec/frontend.md` for frontend scope, flows, backend bindings, UI-visible states, cross-boundary constraints, design-prototype role, and open handoff gaps;
+2. `tech-spec/frontend.md` for frontend scope, flows, backend bindings, UI-visible states, cross-boundary constraints, user-confirmed design prototype (aesthetic direction), and open handoff gaps;
 3. canonical refs named by `frontend.md` when exact backend or architecture semantics matter;
-4. the design prototype when `frontend.md` names one;
+4. the user-confirmed design prototype referenced by `frontend.md` (aesthetic direction only);
 5. current frontend code, routes, components, design system, tokens, dependencies, tests, and runtime conventions needed to decide implementation HOW.
 
 Use this precedence:
 
 - Product/Technical Authority owns required behavior and system boundaries.
-- A normative design prototype owns the visible decisions that `frontend.md` says it establishes.
+- The user-confirmed design prototype owns the aesthetic direction only; it does not define functionality or layout.
 - Current code reality owns project-native implementation conventions unless Authority explicitly requires a change.
 - This Skill supplies execution method and quality defaults only where higher authority leaves freedom.
 
-When a design prototype is reference-only, preserve its useful structure and intent without treating every pixel as binding.
-
-When no design prototype exists, implement from `frontend.md` and the incumbent design system. Choose only the visual/interaction HOW needed to make the authorized behavior coherent.
+Layout, component structure, interaction details, and implementation HOW remain yours to choose, guided by the user-confirmed aesthetic direction and the incumbent design system. Existing visible structure or flow requirements already established by Product/Technical Authority remain binding; the Design prototype adds aesthetic direction only. If `frontend.md` lacks a user-confirmed design prototype (including a legacy handoff written before the current template or one still using the old `Role` / `Binding interpretation` fields), treat the whole handoff as an unresolved Authority gap and stop before editing rather than inventing an aesthetic direction.
 
 ## Core workflow: Ground → Translate → Build → Exercise → Refine → Deliver
 
@@ -67,12 +65,12 @@ Identify:
 
 - in-scope surfaces, flows, actions, reads, and UI-visible states;
 - backend bindings and cross-boundary constraints;
-- the design prototype's role, if any;
+- the user-confirmed design prototype's aesthetic direction (not a functionality or layout spec);
 - open handoff gaps that intersect the current scope;
 - existing routes, components, primitives, tokens, data/state patterns, and dependencies that should be reused;
 - existing tests and runnable checks that can prove the change.
 
-Treat a material open handoff gap as unresolved Authority, not as implementation freedom. Continue past unrelated gaps.
+Treat a material open handoff gap as unresolved Authority, not as implementation freedom. Continue past unrelated gaps, except a missing user-confirmed Design prototype: that makes the whole handoff incomplete for every scope.
 
 **Completion criterion:** every in-scope user-visible behavior has a current Authority basis and an identifiable implementation seam, or the blocking gap is explicitly reported before mutation.
 
@@ -95,7 +93,7 @@ Keep this translation local to the implementation. Do not turn it into a new pla
 
 Read `references/implementation-quality.md` before the first UI edit.
 
-Read `references/visual-quality.md` only when the scope creates or materially reshapes a visual surface, or when meaningful visual direction remains open after reading the prototype/design system. A narrow behavior-only patch inside an established surface does not need that reference.
+Read `references/visual-quality.md` only when the scope creates or materially reshapes a visual surface, or when meaningful visual direction remains open after reading the user-confirmed design prototype and incumbent design system. A narrow behavior-only patch inside an established surface does not need that reference.
 
 **Completion criterion:** every in-scope requirement has an implementation path that fits the current stack and does not require new product behavior, backend semantics, or unrelated architecture.
 
@@ -147,7 +145,7 @@ Refine only observable issues that affect the user's job or the established visu
 - content clarity;
 - interaction feedback;
 - responsive preservation of the primary job;
-- visual consistency with the incumbent system or binding prototype;
+- visual consistency with the user-confirmed aesthetic direction or incumbent system;
 - obvious generated/default-looking choices where Authority left visual freedom.
 
 Keep product-specific simplicity when it already works. Refinement must not become redesign by momentum.
@@ -167,7 +165,7 @@ Report:
 - implemented surfaces/actions/states;
 - canonical contract refs actually exercised;
 - commands/tests/runtime checks and actual outcomes;
-- prototype/design-system fidelity notes when relevant;
+- user-confirmed design-prototype/design-system fidelity notes when relevant;
 - remaining unknowns or blocked gaps;
 - known pre-existing failures kept outside scope.
 
@@ -177,13 +175,13 @@ Return implementation evidence, not a review verdict. Independent review owns PA
 
 ## Gap discipline
 
-Stop implementation for the affected behavior when safe execution would require inventing any of these:
+Stop implementation when safe execution would require inventing any of these:
 
 - a missing backend capability or contract;
 - product behavior absent from the handoff;
 - permission/error semantics that change user outcomes;
 - a required surface/flow decision;
-- a binding design decision that a normative prototype was supposed to provide.
+- a missing user-confirmed Design prototype (including a legacy handoff with the old `Role` / `Binding interpretation` fields) — blocks the whole handoff before editing.
 
 Use the host workflow's existing blocker/Authority-gap mechanism. This Skill defines no new workflow status or error enum.
 
@@ -201,7 +199,7 @@ Keep backend contract changes out of this Skill. A required backend change is a 
 
 - Always load `references/implementation-quality.md` before the first frontend edit.
 - Load `references/visual-quality.md` only for material visual creation/reshaping or meaningful open visual direction.
-- Do not load either reference merely to restate rules already fixed by a normative design prototype or incumbent design system.
+- Do not load either reference merely to restate rules already fixed by the user-confirmed design prototype or incumbent design system.
 
 ## Completion criteria
 
